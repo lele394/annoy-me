@@ -257,22 +257,42 @@ function resolveServiceUser() {
 	return (ownerUid !== 0 ? usernameForUid(ownerUid) : null) ?? 'root';
 }
 
-function systemdContext(generated) {
-	return generated
-		? {
-				kind: 'systemd',
-				label: 'systemd (system service)',
-				unitPath: generated.unitPath,
-				logs: `journalctl -u ${generated.unit} -f`,
-				restart: `sudo systemctl restart ${generated.unit}`
-			}
-		: {
-				kind: 'systemd-user',
-				label: 'systemd (user service)',
-				unitPath: generated.unitPath,
-				logs: `journalctl --user -u ${generated.unit} -f`,
-				restart: `systemctl --user restart ${generated.unit}`
-			};
+function systemdContext(unit, unitPath, user) {
+	return {
+		kind: user ? 'systemd-user' : 'systemd',
+		label: user ? 'systemd (user service)' : 'systemd (system service)',
+		unit,
+		unitPath,
+		userScope: user,
+		status: user ? `systemctl --user status ${unit}` : `systemctl status ${unit}`,
+		logs: user ? `journalctl --user -u ${unit} -f` : `journalctl -u ${unit} -f`,
+		restart: user ? `systemctl --user restart ${unit}` : `sudo systemctl restart ${unit}`
+	};
+}
+
+function localProbeHost(host) {
+	if (!host || host === '0.0.0.0' || host === '::' || host === '[::]') return '127.0.0.1';
+	if (host.includes(':') && !host.startsWith('[')) return `[${host}]`;
+	return host;
+}
+
+/** Poll the app's own health endpoint through the local listener (not through the tunnel). */
+async function waitForHealth(host, port, timeoutMs = 10_000) {
+	const url = `http://${localProbeHost(host)}:${port}/api/v1/health`;
+	const deadline = Date.now() + timeoutMs;
+	let last = 'no response';
+	for (;;) {
+		try {
+			const res = await fetch(url, { signal: AbortSignal.timeout(1500) });
+			if (res.ok) return { ok: true, url };
+			last = `HTTP ${res.status}`;
+		} catch (err) {
+			const code = err?.cause?.code ?? err?.name ?? '';
+			last = `${err instanceof Error ? err.message : String(err)}${code ? ` (${code})` : ''}`;
+		}
+		if (Date.now() >= deadline) return { ok: false, url, error: last };
+		await new Promise((resolve) => setTimeout(resolve, 300));
+	}
 }
 
 function showJournal(unit, userScope) {
@@ -300,6 +320,13 @@ function installSystemdSystem(name) {
 	}
 	if (capture('systemctl', ['--version']).status !== 0) {
 		fail('systemd (systemctl) was not found on this machine — re-run with --no-service and start the app with "npm start"');
+	}
+	// `systemctl --version` works even without systemd as PID 1 (containers); talk to the manager.
+	if (capture('systemctl', ['show-environment']).status !== 0) {
+		fail(
+			'systemd is not running as this machine\'s init system (PID 1), so a systemd service cannot be installed here.\n' +
+				'  Re-run with --no-service and start the app with "npm start" (or run the app in a container that has systemd).'
+		);
 	}
 	const unit = `${name}.service`;
 	const unitPath = path.join('/etc/systemd/system', unit);
@@ -332,9 +359,9 @@ function installSystemdSystem(name) {
 	run('systemctl', ['restart', unit]);
 	if (!waitForSystemd(unit, false)) {
 		showJournal(unit, false);
-		fail(`Service ${unit} did not become active. Check the logs above (${'journalctl -u ' + unit + ' -f'}).`);
+		fail(`Service ${unit} did not become active. Check the logs above (journalctl -u ${unit} -f).`);
 	}
-	return systemdContext({ unit, unitPath });
+	return systemdContext(unit, unitPath, false);
 }
 
 function installSystemdUser(name) {
@@ -344,6 +371,15 @@ function installSystemdUser(name) {
 	}
 	if (capture('systemctl', ['--user', '--version']).status !== 0) {
 		fail('systemd user services (systemctl --user) are not available here — re-run with --no-service and use "npm start"');
+	}
+	// `--version` works without a bus; make sure this session can actually talk to the user manager.
+	if (capture('systemctl', ['--user', 'show-environment']).status !== 0) {
+		fail(
+			'systemctl --user cannot reach the per-user systemd manager from this session (no user bus).\n' +
+				'  For a system-wide service (in the normal "systemctl" list and started at boot) re-run with sudo:\n' +
+				'    sudo ./install.sh   (with the same options)\n' +
+				'  Or log in as this user over a normal SSH session and run ./install.sh again, or use --no-service.'
+		);
 	}
 	const unit = `${name}.service`;
 	const unitDir = path.join(os.homedir(), '.config', 'systemd', 'user');
@@ -362,16 +398,19 @@ function installSystemdUser(name) {
 		showJournal(unit, true);
 		fail(`User service ${unit} did not become active. Check: journalctl --user -u ${unit} -f`);
 	}
-	// Lingering lets the user service start at boot without an interactive login.
+	// Lingering lets the user service start at boot without an interactive login. Without it,
+	// the service is stopped as soon as this login session ends.
 	const username = os.userInfo().username;
 	const linger = capture('loginctl', ['enable-linger', username]);
+	const lingerState = capture('loginctl', ['show-user', username, '-p', 'Linger']).stdout.trim();
+	const lingerOn = linger.status === 0 && lingerState === 'Linger=yes';
 	return {
-		...systemdContext({ unit, unitPath }),
-		linger: linger.status === 0,
-		lingerHint:
-			linger.status === 0
-				? null
-				: `Run "sudo loginctl enable-linger ${username}" once so the service also starts at boot without logging in.`
+		...systemdContext(unit, unitPath, true),
+		username,
+		linger: lingerOn,
+		lingerHint: lingerOn
+			? null
+			: `Enable it once with:  sudo loginctl enable-linger ${username}   (or install a system-wide service:  sudo ./install.sh)`
 	};
 }
 
@@ -409,6 +448,7 @@ function installLaunchd(name) {
 		kind: 'launchd',
 		label: 'launchd (LaunchAgent)',
 		unitPath: plistPath,
+		status: `launchctl print ${domain}/${label}`,
 		logs: `tail -f ${path.join(logDir, `${name}.out.log`)}`,
 		restart: `launchctl kickstart -k ${domain}/${label}`
 	};
@@ -488,10 +528,26 @@ async function main() {
 		service = installSystemdUser(opts.name);
 		step(`Service registered and started: ${opts.name}.service (${service.label})`);
 		step(`  unit: ${service.unitPath}`);
-		if (service.lingerHint) step(service.lingerHint);
 	} else if (kind === 'launchd') {
 		service = installLaunchd(opts.name);
 		step(`Service registered and started: ${service.label} (${service.unitPath})`);
+	}
+
+	// Confirm the running service actually answers on its local listener.
+	if (service) {
+		const health = await waitForHealth(env.host, env.port);
+		if (health.ok) {
+			step(`Health check: ${health.url} answered 200 — the app is up`);
+		} else {
+			if (service.kind === 'systemd' || service.kind === 'systemd-user') {
+				showJournal(service.unit, service.userScope);
+			}
+			fail(
+				`The service is registered, but the app did not answer on ${health.url} (${health.error}).\n` +
+					`  Check the logs: ${service.logs}\n` +
+					`  Common causes: port ${env.port} already in use, a bad .env value, or ORIGIN not matching.`
+			);
+		}
 	}
 
 	// 7. Summary
@@ -506,9 +562,23 @@ async function main() {
 	step(`Local listener: ${localUrl}  (point your Cloudflare Tunnel here)`);
 	step(`Data: ${path.relative(ROOT, database.dataDir) || '.'}/  ·  Backups: ${(process.env.BACKUP_DIR || './backups').trim()}`);
 	if (service) {
-		step(`Service: ${service.kind} — running`);
+		step(`Service: ${service.label} — running and answering`);
+		step(`Check it: ${service.status}`);
 		step(`Logs: ${service.logs}`);
 		step(`Restart after .env / code changes: ${service.restart}`);
+	}
+
+	if (service && service.kind === 'systemd-user') {
+		console.log('\nNote');
+		step(
+			`"${opts.name}" is a per-user service: it appears in "${service.status}", not in the system-wide "systemctl" list.`
+		);
+		if (service.lingerHint) {
+			step(
+				`Linger is OFF for "${service.username}": this service stops when you log out and will not start at boot.`
+			);
+			step(service.lingerHint);
+		}
 	}
 
 	if (!isHttps) {
