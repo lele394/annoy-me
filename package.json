@@ -1,6 +1,6 @@
 {
 	"name": "gem-annoy-me",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"private": true,
 	"type": "module",
 	"imports": {
@@ -16,7 +16,9 @@
 		"preview": "vite preview",
 		"start": "node --env-file-if-exists=.env build",
 		"install:app": "node scripts/install.mjs",
-		"prepare": "svelte-kit sync || echo ''",
+		"prepare": "(svelte-kit sync || echo '') && node scripts/install-hooks.mjs",
+		"hooks:install": "node scripts/install-hooks.mjs",
+		"version:bump": "node scripts/bump-version.mjs",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"test": "vitest run",

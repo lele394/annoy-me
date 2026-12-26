@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { ROOT, dataDirFromEnv, loadEnv } from './_lib.mjs';
+import { getBuildInfo } from './build-info.mjs';
 
 loadEnv();
 
@@ -50,7 +51,18 @@ if (fs.existsSync(uploadsDir)) {
 }
 fs.writeFileSync(
 	path.join(setDir, 'manifest.json'),
-	JSON.stringify({ createdAt: new Date().toISOString(), pages, counts, mediaFiles, appVersion: '0.1.0' }, null, 2)
+	JSON.stringify(
+		{
+			createdAt: new Date().toISOString(),
+			pages,
+			counts,
+			mediaFiles,
+			appVersion: getBuildInfo().version,
+			appCommit: getBuildInfo().commit
+		},
+		null,
+		2
+	)
 );
 
 // Prune old backup sets (keep newest 14).

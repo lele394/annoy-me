@@ -212,7 +212,8 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 
 | Method | Path | Auth | Role | Purpose |
 |---|---|---|---|---|
-| GET | `/health` | — | — | Liveness/version |
+| GET | `/health` | — | — | Liveness check + the build the server is running (`version`, `commit`, `buildId`) |
+| GET | `/version` | ✓ | any | What the server is running (version, commit, subject, build time, `buildId`) vs the git checkout on the server (`rebuildNeeded`) |
 | POST | `/auth/redeem` | — | — | Redeem invite code → device + session cookie (person invite: once ever; device link: adds a device, no rename) |
 | GET | `/auth/invite?code=` | — | — | Preview whether a link is a `person` invite or a `device` link (for the join page) |
 | GET | `/auth/state` | — | — | Fresh-install check `{ firstAccountAvailable }` (drives `/join`; no names or counts) |
@@ -256,7 +257,31 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 ## 4. Endpoint details
 
 ### 4.1 `GET /health` (public)
-`200 { "status": "ok", "time": "2026-12-25T18:00:00.000Z", "version": "0.1.0" }`. No DB details, no uptime.
+`200 { "status": "ok", "time": "2026-12-25T18:00:00.000Z", "version": "0.1.1", "commit": "1fb8fa7", "buildId": "my526ttl" }`. No DB details, no uptime. `version` is the `package.json` version baked in at build time (the pre-commit hook bumps its patch part on every commit), `commit` is the short git commit the build was made from (`""` when built without git) and `buildId` is a unique id per build shared by the client bundle, the server and the service worker. The open app polls this endpoint to notice a new deployment.
+
+### 4.1a `GET /version` (any signed-in member)
+What the server is running next to what the checkout on the server is at — powers Settings → Version and the "new version" prompt:
+
+```json
+{
+  "running": {
+    "version": "0.1.1",
+    "commit": "1fb8fa7",
+    "commitSubject": "feat(history): show drawings on the timeline like pictures",
+    "commitDate": "2026-12-27T00:19:15+01:00",
+    "builtAt": "2026-12-26T23:34:18.536Z",
+    "buildId": "my523emi",
+    "dirty": false
+  },
+  "checkout": { "commit": "f05ec5e", "commitSubject": "chore: bump", "commitDate": "2026-12-26T23:36:00+01:00" },
+  "rebuildNeeded": true
+}
+```
+
+- `running` is baked into the server build (`APP_BUILD`; `dirty` = built from a checkout with uncommitted tracked changes).
+- `checkout` is `git log -1` in the server's working directory (`null` when the server does not run from a git checkout or git is unavailable). `git` is looked up on `PATH` first, then at the standard Git for Windows paths.
+- `rebuildNeeded` is `true` when `checkout.commit` differs from `running.commit` — e.g. `git pull` + service restart without re-running the build / `./install.sh`.
+- The client compares `running.buildId` with the `buildId` baked into its own bundle: equal → this app is up to date; different → the server has a newer build and the app offers **Reload**.
 
 ### 4.2 `POST /auth/redeem`
 Request: `{ "code": "<url-code>", "deviceName": "Her iPhone", "platform": "ios", "displayName": "Sam" }` (`deviceName` 1–60 trimmed; `platform` ∈ `ios|android|other`, optional — default from UA; `displayName` optional 1–40, updates the joining user's display name — this is how she sets what he'll see on notifications).

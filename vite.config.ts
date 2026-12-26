@@ -2,10 +2,14 @@ import adapter from '@sveltejs/adapter-node';
 import { sveltekit } from '@sveltejs/kit/vite';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig, loadEnv } from 'vite';
+import { getBuildInfo } from './scripts/build-info.mjs';
 
 export default defineConfig(({ mode }) => {
 	const env = loadEnv(mode, process.cwd(), '');
 	const isProd = mode === 'production';
+	// Version + commit baked into the client, server and service-worker bundles (shown in
+	// Settings → Version and compared with the running server build).
+	const build = getBuildInfo();
 	return {
 		plugins: [
 			tailwindcss(),
@@ -47,6 +51,12 @@ export default defineConfig(({ mode }) => {
 		],
 		define: {
 			__BUILD_ID__: JSON.stringify(Date.now().toString(36)),
+			__APP_VERSION__: JSON.stringify(build.version),
+			__APP_COMMIT__: JSON.stringify(build.commit),
+			__APP_COMMIT_SUBJECT__: JSON.stringify(build.commitSubject),
+			__APP_COMMIT_DATE__: JSON.stringify(build.commitDate),
+			__APP_DIRTY__: JSON.stringify(build.dirty),
+			__APP_BUILT_AT__: JSON.stringify(build.builtAt),
 			__VAPID_PUBLIC_KEY__: JSON.stringify(env.VAPID_PUBLIC_KEY ?? '')
 		}
 	};

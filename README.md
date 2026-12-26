@@ -30,7 +30,8 @@ Then point your Cloudflare Tunnel at `http://127.0.0.1:3000`, open the origin, c
 | `--name annoy-me` | Service name |
 | `--skip-install` · `--skip-build` | Skip `npm ci` / `npm run build` (quick config-only re-runs) |
 
-- **Updating later:** `git pull && ./install.sh` — rebuilds and restarts; `.env`, `data/` and `backups/` are kept.
+- **Updating later:** `git pull && ./install.sh` — rebuilds and restarts; `.env`, `data/` and `backups/` are kept. Restarting the service alone does **not** rebuild, so it keeps running the old `build/`. Settings → **Version** shows what this app is running next to what the server is running (version + commit) and warns when the checkout is ahead of the running build or when your phone needs a Reload.
+- **Versions bump themselves:** every commit increments the patch version in `package.json` via the `.githooks/pre-commit` hook (`npm install` / `npm run hooks:install` enables it; `SKIP_VERSION_BUMP=1 git commit …` skips one); the short commit hash and subject are added at build time.
 - **No root?** `./install.sh` without `sudo` sets up the per-user systemd service and asks for nothing else.
 - **Full runbook** (tunnel, backups, restore, upgrades, logs, troubleshooting): [`design_docs/10-operations-deployment.md`](./design_docs/10-operations-deployment.md).
 
@@ -64,7 +65,7 @@ Node 26 · SvelteKit 3 (adapter-node) · Svelte 5 · TypeScript · Tailwind CSS 
 $env:Path = "C:\Program Files\nodejs;$env:Path"
 cd C:\Users\leo\Downloads\gem-annoy-me
 
-npm install
+npm install                          # also enables the git version-bump hook (prepare)
 npm run setup                        # .env with VAPID keys, data/app.db, two empty accounts (nobody joined yet)
 npm run dev                          # http://localhost:5173 → "You're first. This is your account."
 ```
@@ -91,7 +92,9 @@ For real deployments set `ORIGIN` to your HTTPS origin, set `BODY_SIZE_LIMIT=13M
 | `npm run dev` | Vite dev server on `http://localhost:5173` (no service worker) |
 | `npm run build` / `npm start` | Build with adapter-node → `build/`; `npm start` runs `node --env-file-if-exists=.env build` (loads `.env` before adapter-node reads `PORT` / `HOST` / `BODY_SIZE_LIMIT`) |
 | `npm run check` | `svelte-kit sync` + `svelte-check` (expects 0 errors / 0 warnings) |
-| `npm test` | Vitest service + installer + trips tests (temp SQLite per file; 97 tests) |
+| `npm test` | Vitest service + installer + trips + version tests (temp SQLite per file; 101 tests) |
+| `npm run hooks:install` | Point git's `core.hooksPath` at `.githooks` so commits bump the patch version (already done by `npm install` via `prepare`) |
+| `npm run version:bump` | Bump the patch version in `package.json` + `package-lock.json` yourself (the pre-commit hook does this on every commit) |
 | `npm run setup` | Create `.env` (+ VAPID keys), data dir, DB, seed the two accounts (unclaimed, neutral placeholders "Me" / "Partner") and default sharing. Safe to re-run |
 | `npm run map:style` | Optional: regenerate `src/lib/client/map/style-{light,dark}.json` from OpenFreeMap Liberty with the app palette |
 | `npm run invite -- --role owner\|partner [--hours 24] [--kind person\|device]` | Print a one-time invite URL (single use, hashed at rest). Default: a **person** invite while that account has never joined, a **device** link afterwards. `--kind person` is refused once the person has joined |
@@ -155,9 +158,9 @@ src/lib/components/  Icon, Pip, BottomNav (Home · History · Settings), Sheet, 
 src/lib/shared/      API types, constants, Zod schemas
 src/routes/          (app) Home / History / Live map (page) / Settings (+ legacy /inbox & /sent redirects), join, help, and /api/v1 endpoints
 src/service-worker.ts
-scripts/             install, install-lib, setup, invite, backup, reset, reset-push, make-icons, build-map-style
+scripts/             install, install-lib, setup, invite, backup, reset, reset-push, make-icons, build-map-style, build-info, bump-version, install-hooks  ·  .githooks/pre-commit
 deploy/              cloudflared-config.yml.example  ·  .github/workflows/ci.yml
-tests/               10 Vitest files (97 tests)
+tests/               11 Vitest files (101 tests)
 design_docs/         00–13 + adr/
 ```
 
@@ -177,8 +180,10 @@ design_docs/         00–13 + adr/
 - **Old notes disappeared?** That is interaction retention: the newest `MESSAGE_RETENTION_COUNT` text interactions (default 200) are kept; pictures and drawings are kept forever. Raise the value (or set 0) in `.env` and restart.
 - **Service exits right after `sudo ./install.sh` (status=1/FAILURE):** usually root-owned files: earlier builds ran `npm ci` / build / DB creation as root while the service runs as the checkout owner (`.env` mode 0600, `data/`, `build/` unreadable → `EACCES` in `journalctl -u annoy-me`). The installer now hands those files to the service user (`chown`) at the end of a sudo run; `git pull && sudo ./install.sh --origin https://…` fixes an existing broken install (or `sudo chown -R $USER: build node_modules data .env`).
 - **`annoy-me` is not in `systemctl`, or the tunnel shows 502:** without `sudo`, `./install.sh` installs a **per-user** systemd service (`~/.config/systemd/user/annoy-me.service`) — it never appears in the system-wide `systemctl` list. Check it with `systemctl --user status annoy-me` and `journalctl --user -u annoy-me -n 50 --no-pager`. A per-user service also stops when you log out unless lingering is on (`sudo loginctl enable-linger $USER`). For a system-wide unit (`/etc/systemd/system/annoy-me.service`, shown by `systemctl status annoy-me`) run `sudo ./install.sh --origin https://…`. The installer now waits for `http://127.0.0.1:3000/api/v1/health` and fails with the last log lines if the app does not answer; point your tunnel at `http://127.0.0.1:3000` (not `localhost`, which can resolve to IPv6 `::1` while the app listens on IPv4).
-- **"A new version is ready" banner:** a deploy replaced the service worker under an open app. Tap **Reload** (or dismiss and reload later); drafts in the composer are not saved, so send/copy anything important first.
+- **Restarted the service after `git pull` but nothing changed?** A restart runs the existing `build/`; it does not rebuild. Run `git pull && ./install.sh` (or `npm run build` then restart). Settings → **Version** tells you which side is stale: "The server checkout is ahead of its running build" means the repo was pulled without a rebuild; "New version on the server" / "A newer version is on the server" means the server is rebuilt and this app just needs **Reload to update**. "Built without git info" means the build ran where git was not found — rebuild on the checkout.
+- **"A new version is ready" banner:** a newer build is on the server than the one this page loaded — either the service worker swapped under the open app, or the 60-second `/api/v1/health` build check noticed the new server build. Tap **Reload** (or **Reload to update** in Settings → Version, or dismiss and reload later); drafts in the composer are not saved, so send/copy anything important first.
 - **"Your invite link expired / was replaced" popup:** only the newest unexpired link for your person works, and a link can only be shown once — tap **Create a new 24-hour link** and send the fresh URL.
 - **Export my data:** there is no export command yet (deferred); for now copy/zip the `data/` folder (`app.db` + `uploads/`) or run `npm run backup`.
+- **Version history / what am I running?** Settings → **Version**: "This app · on this device" (version · short commit, commit subject, dirty note) vs "Server · running build"; pill "Up to date" / "New version on the server" / "Server needs a rebuild". Version numbers come from `package.json` (patch bumped by the pre-commit hook on every commit), the commit from git at build time; `GET /api/v1/health` and `GET /api/v1/version` expose the same info.
 - **Installing / `./install.sh` and Node:** it needs Node 26+; if the current `node` is missing or older and **nvm** is installed (`NVM_DIR`, `~/.nvm`, XDG config, `/usr/local/share/nvm`, Homebrew), it installs the latest LTS with `nvm install --lts` and makes it the nvm default (`nvm alias default 'lts/*'`). Under `sudo` it uses the invoking user's nvm so the service can run it; if the latest LTS is still below 26 it stops with `nvm install 26` instructions. Without nvm it prints install hints and changes nothing. On Linux `sudo ./install.sh` writes a system unit running as the checkout owner (or run without `sudo` for a per-user unit), and `--service` must be `systemd`, `systemd-user`, `launchd` or `none`. Re-running is safe: `.env`, `data/` and `backups/` are kept; only the keys you pass (`--origin`, `--port`, `--host`) change. After editing `ORIGIN`, restart the service (`sudo systemctl restart annoy-me`).
 - **Start over:** owner: Settings → Data & backups → **Reset install…** (type `RESET`), or on the server: stop the app, then `npm run reset -- --yes`. Both move the database + uploads into `${BACKUP_DIR}/reset-<stamp>/` (never auto-pruned) and return the app to "You're first. This is your account." — `.env` (VAPID keys, ORIGIN, retention) stays. Every device is signed out; push subscriptions re-register on the next sign-in.

@@ -11,6 +11,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { ROOT, dataDirFromEnv, loadEnv, openAppDb, seedInstall } from './_lib.mjs';
+import { getBuildInfo } from './build-info.mjs';
 
 loadEnv();
 
@@ -149,7 +150,14 @@ try {
 	fs.writeFileSync(
 		path.join(set.dir, 'manifest.json'),
 		JSON.stringify(
-			{ createdAt: new Date().toISOString(), reason: 'install-reset', appVersion: '0.1.0', counts, mediaFiles },
+			{
+				createdAt: new Date().toISOString(),
+				reason: 'install-reset',
+				appVersion: getBuildInfo().version,
+				appCommit: getBuildInfo().commit,
+				counts,
+				mediaFiles
+			},
 			null,
 			2
 		)

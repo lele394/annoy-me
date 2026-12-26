@@ -42,6 +42,20 @@ export function formatClock(iso: string): string {
 	return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+/** "27 Dec 2026, 00:42" — used for build timestamps (Settings → Version). */
+export function formatDateTime(iso: string | null | undefined): string {
+	if (!iso) return '';
+	const date = new Date(iso);
+	if (Number.isNaN(date.getTime())) return '';
+	return date.toLocaleString([], {
+		day: 'numeric',
+		month: 'short',
+		year: 'numeric',
+		hour: '2-digit',
+		minute: '2-digit'
+	});
+}
+
 export function dayLabel(iso: string, nowMs = Date.now()): string {
 	const date = new Date(iso);
 	const now = new Date(nowMs);

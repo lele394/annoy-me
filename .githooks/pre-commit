@@ -1,0 +1,24 @@
+#!/bin/sh
+# Annoy Me — pre-commit hook.
+# Bumps the patch version in package.json (+ package-lock.json) and stages it with the commit, so
+# the version shown in Settings / /api/v1/health / /api/v1/version increments automatically. The
+# short commit hash (and subject) is added separately at build time.
+#
+# Enable once per clone:  npm run hooks:install   (sets core.hooksPath = .githooks)
+# Skip for one commit:    SKIP_VERSION_BUMP=1 git commit …   (or git commit --no-verify)
+[ "${SKIP_VERSION_BUMP:-0}" = "1" ] && exit 0
+
+root="$(git rev-parse --show-toplevel)" || exit 0
+
+node_bin="$(command -v node 2>/dev/null || true)"
+if [ -z "$node_bin" ] && [ -x "/c/Program Files/nodejs/node.exe" ]; then
+	node_bin="/c/Program Files/nodejs/node.exe"
+fi
+if [ -z "$node_bin" ]; then
+	echo "pre-commit: node not found — skipping the automatic version bump." >&2
+	echo "pre-commit: enable it once with Node on PATH (npm run hooks:install; SKIP_VERSION_BUMP=1 skips)." >&2
+	exit 0
+fi
+
+"$node_bin" "$root/scripts/bump-version.mjs" || exit 1
+git -C "$root" add package.json package-lock.json || exit 1

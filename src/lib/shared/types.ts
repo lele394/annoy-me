@@ -237,6 +237,39 @@ export interface InstallResetResponse {
 	mediaFiles: number;
 }
 
+/** Version + commit info baked into a build (client bundle or server build). */
+export interface BuildInfo {
+	/** package.json version — the pre-commit hook bumps its patch part on every commit. */
+	version: string;
+	/** Short commit hash the build was made from ('' when built without git). */
+	commit: string;
+	commitSubject: string;
+	/** Commit date (ISO). */
+	commitDate: string;
+	/** When the build ran (ISO). */
+	builtAt: string;
+	/** Unique id of this build (same in the client bundle, server and service worker). */
+	buildId: string;
+	/** True when the build was made from a checkout with uncommitted tracked changes. */
+	dirty: boolean;
+}
+
+/** Latest commit of the git checkout on the server. */
+export interface CheckoutInfo {
+	commit: string;
+	commitSubject: string;
+	commitDate: string;
+}
+
+/** `GET /api/v1/version` — what the server is running vs what the repo checkout on the server is. */
+export interface VersionResponse {
+	running: BuildInfo;
+	/** null when the server runs without a git checkout (or git is unavailable). */
+	checkout: CheckoutInfo | null;
+	/** True when the checkout's HEAD differs from the commit the running server build was made from. */
+	rebuildNeeded: boolean;
+}
+
 export interface ApiErrorBody {
 	error: { code: string; message: string; details?: Array<{ path: string; message: string }> };
 }

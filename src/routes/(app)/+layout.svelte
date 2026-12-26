@@ -2,10 +2,14 @@
 	import { onMount } from 'svelte';
 	import type { Snippet } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { api } from '#lib/client/api.ts';
+	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
 	import { unread } from '#lib/client/unread.svelte.ts';
+	import { update } from '#lib/client/update.svelte.ts';
 	import { syncPush } from '#lib/client/push.ts';
+	import { APP_BUILD } from '#lib/shared/version.ts';
 	import BottomNav from '#lib/components/BottomNav.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Pip from '#lib/components/Pip.svelte';
@@ -47,10 +51,26 @@
 		}
 	}
 
+	/**
+	 * Notice a new deployment: `/api/v1/health` reports the build the server is running. When it
+	 * differs from the build baked into this page (APP_BUILD.buildId), flip the update banner —
+	 * this catches updates even when the service worker has not swapped yet.
+	 */
+	async function checkServerBuild() {
+		if (navigator.onLine === false) return;
+		try {
+			const health = await api.get<{ status: string; buildId?: string }>('/api/v1/health');
+			if (health.buildId && health.buildId !== APP_BUILD.buildId) update.markReady(health.buildId);
+		} catch {
+			// offline / server restarting — the next poll retries
+		}
+	}
+
 	onMount(() => {
 		const handleOnline = () => {
 			offline = false;
 			void session.boot(true).then(afterBoot);
+			void checkServerBuild();
 		};
 		const handleOffline = () => {
 			offline = true;
@@ -70,7 +90,12 @@
 		window.addEventListener('am:unauthorized', handleUnauthorized);
 		navigator.serviceWorker?.addEventListener('message', handleServiceWorkerMessage);
 		void session.boot().then(afterBoot);
+		// Poll the server build while the app is visible (every 60 s + on foregrounding).
+		const buildPoller = createVisiblePoller(() => void checkServerBuild(), 60_000);
+		void checkServerBuild();
+		buildPoller.start();
 		return () => {
+			buildPoller.stop();
 			window.removeEventListener('online', handleOnline);
 			window.removeEventListener('offline', handleOffline);
 			window.removeEventListener('am:unauthorized', handleUnauthorized);

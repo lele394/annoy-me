@@ -5,10 +5,13 @@
 	import { clearLocalData } from '#lib/client/idb.ts';
 	import { freshInvites, inviteUrlForClient } from '#lib/client/invites.svelte.ts';
 	import { disablePush } from '#lib/client/push.ts';
+	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
-	import { formatClock, timeAgo } from '#lib/client/format.ts';
+	import { update } from '#lib/client/update.svelte.ts';
+	import { formatClock, formatDateTime, timeAgo } from '#lib/client/format.ts';
+	import { APP_BUILD, formatBuild } from '#lib/shared/version.ts';
 	import Icon from '#lib/components/Icon.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import PushControls from '#lib/components/PushControls.svelte';
@@ -20,7 +23,8 @@
 		InviteKind,
 		InviteListItem,
 		SharingSettings,
-		StatusResponse
+		StatusResponse,
+		VersionResponse
 	} from '#lib/shared/types.ts';
 
 	let me = $derived(session.me);
@@ -60,6 +64,39 @@
 	let resetting = $state(false);
 	let resetError = $state<string | null>(null);
 
+	// ---- version: this app's build vs the server's running build vs the repo checkout
+	// `APP_BUILD` is baked into this page's bundle when it was built; `/api/v1/version` reports
+	// the build the server is running right now.
+	let version = $state<VersionResponse | null>(null);
+	let versionError = $state<string | null>(null);
+	let versionLoading = $state(true);
+	/** True when the server is running exactly this build (same buildId). */
+	let sameBuild = $derived(version !== null && version.running.buildId === APP_BUILD.buildId);
+	/** The server's build differs from the one this app loaded → reload picks it up. */
+	let updateAvailable = $derived(version !== null && !sameBuild);
+
+	async function loadVersion() {
+		if (navigator.onLine === false || session.readOnly) {
+			versionLoading = false;
+			return;
+		}
+		try {
+			const res = await api.get<VersionResponse>('/api/v1/version');
+			version = res;
+			versionError = null;
+			// A different server build → the app-wide "A new version is ready" banner too.
+			if (res.running.buildId !== APP_BUILD.buildId) update.markReady(res.running.buildId);
+		} catch (err) {
+			versionError = errorMessage(err, "Couldn't check the server version.");
+		} finally {
+			versionLoading = false;
+		}
+	}
+
+	function reloadForUpdate() {
+		update.reload();
+	}
+
 	async function load(initial = true) {
 		if (!me) return;
 		if (!navigator.onLine || session.readOnly) {
@@ -91,7 +128,16 @@
 		mapLimitInput = String(me?.config.historyMapLimit ?? 30);
 		const ticker = window.setInterval(() => (nowMs = Date.now()), 20_000);
 		void load(true);
-		return () => clearInterval(ticker);
+		void loadVersion();
+		const versionPoller = createVisiblePoller(() => void loadVersion(), 20_000);
+		versionPoller.start();
+		const onOnline = () => void loadVersion();
+		window.addEventListener('online', onOnline);
+		return () => {
+			clearInterval(ticker);
+			versionPoller.stop();
+			window.removeEventListener('online', onOnline);
+		};
 	});
 
 	// ---- sharing
@@ -673,6 +719,125 @@
 		{/if}
 	</section>
 
+	<!-- Version: this app vs the running server build vs the repo checkout (same for both people) -->
+	<section class="card mt-4 overflow-hidden" aria-labelledby="version-heading">
+		<div class="flex items-center justify-between gap-3 border-b-2 border-dashed border-[var(--hairline)] px-4 py-3.5">
+			<h2 id="version-heading" class="font-display text-[19px]">Version</h2>
+			{#if version}
+				<span class="pill {!sameBuild ? 'pill-coral' : version.rebuildNeeded ? 'pill-butter' : 'pill-mint'}">
+					{#if !sameBuild}
+						<Icon name="refresh" size={13} /> New version on the server
+					{:else if version.rebuildNeeded}
+						<Icon name="alert" size={13} /> Server needs a rebuild
+					{:else}
+						<Icon name="check" size={13} /> Up to date
+					{/if}
+				</span>
+			{:else if versionLoading}
+				<div class="skeleton h-6 w-24 !rounded-full"></div>
+			{/if}
+		</div>
+
+		<div class="space-y-3 px-4 py-3.5">
+			<!-- This app (the bundle loaded on this device) -->
+			<div class="flex items-start gap-3">
+				<span
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				>
+					<Icon name="smartphone" size={19} />
+				</span>
+				<div class="min-w-0 flex-1">
+					<p class="eyebrow text-[10px]">This app · on this device</p>
+					<p class="font-display text-[17px] leading-tight">v{formatBuild(APP_BUILD)}</p>
+					<p class="break-words text-xs leading-snug text-[var(--ink-soft)]">
+						{APP_BUILD.commitSubject || 'Built without git info'}
+					</p>
+					{#if APP_BUILD.dirty}
+						<p class="text-[11px] font-semibold text-[var(--ink-soft)]">Built with uncommitted local changes</p>
+					{/if}
+				</div>
+			</div>
+
+			<hr class="dashed-divider !my-1" />
+
+			<!-- Server (the build the server is running right now) -->
+			<div class="flex items-start gap-3">
+				<span
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				>
+					<Icon name="shield" size={19} />
+				</span>
+				<div class="min-w-0 flex-1">
+					<p class="eyebrow text-[10px]">Server · running build</p>
+					{#if version}
+						<p class="font-display text-[17px] leading-tight">v{formatBuild(version.running)}</p>
+						<p class="break-words text-xs leading-snug text-[var(--ink-soft)]">
+							{version.running.commitSubject || 'Built without git info'}
+							{#if version.running.dirty} · local changes{/if}
+						</p>
+						{#if version.running.builtAt}
+							<p class="text-[11px] text-[var(--ink-soft)]">Built {formatDateTime(version.running.builtAt)}</p>
+						{/if}
+					{:else if versionError}
+						<p class="text-sm leading-snug text-[var(--ink-soft)]">{versionError}</p>
+						<button type="button" class="btn btn-sm mt-2" onclick={() => loadVersion()}>
+							<Icon name="refresh" size={15} /> Check again
+						</button>
+					{:else}
+						<p class="skeleton h-4 w-40"></p>
+					{/if}
+				</div>
+			</div>
+
+			{#if updateAvailable && version}
+				<div class="rounded-[18px] border-2 border-[var(--pop-border)] bg-[var(--butter-soft)] px-3.5 py-3 shadow-[2px_2px_0_0_var(--pop-shadow)]">
+					<p class="font-display text-[16px] leading-tight">A newer version is on the server</p>
+					<p class="mt-1 text-xs leading-relaxed text-[var(--ink-soft)]">
+						This app is running <span class="font-semibold text-[var(--ink)]">{formatBuild(APP_BUILD)}</span>, the server
+						is on <span class="font-semibold text-[var(--ink)]">{formatBuild(version.running)}</span>. Reload to pick up the
+						new version (your session stays signed in).
+					</p>
+					<button type="button" class="btn btn-sm btn-primary mt-2.5" onclick={reloadForUpdate}>
+						<Icon name="refresh" size={15} /> Reload to update
+					</button>
+				</div>
+			{/if}
+
+			{#if version && version.rebuildNeeded && version.checkout}
+				<div class="rounded-[18px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-3">
+					<p class="font-display text-[16px] leading-tight">The server checkout is ahead of its running build</p>
+					<p class="mt-1 text-xs leading-relaxed text-[var(--ink-soft)]">
+						Repo checkout: <span class="font-semibold text-[var(--ink)]">{version.checkout.commit}</span> ·
+						{version.checkout.commitSubject}<br />
+						Running build: <span class="font-semibold text-[var(--ink)]">{formatBuild(version.running)}</span> ·
+						{version.running.commitSubject}
+					</p>
+					<p class="mt-1.5 text-xs leading-relaxed">
+						The repo was updated (pulled) but the server is still running an older build. Rebuild and restart it:
+						<code class="mt-1 block rounded bg-[var(--sunken)] px-2 py-1 font-mono text-[11px]">git pull &amp;&amp; ./install.sh</code>
+					</p>
+				</div>
+			{/if}
+
+			{#if version && !version.checkout && version.running.commit}
+				<p class="text-[11px] leading-relaxed text-[var(--ink-soft)]">
+					Server checkout: not checked (the server isn't running from a git checkout, or git isn't available).
+				</p>
+			{/if}
+			{#if version && !version.running.commit}
+				<p class="text-[11px] leading-relaxed text-[var(--ink-soft)]">
+					The running server build was made without git info — rebuild it from the git checkout to see its commit.
+				</p>
+			{/if}
+
+			<p class="text-[11px] leading-relaxed text-[var(--ink-soft)]">
+				The version bumps automatically with every commit (pre-commit git hook, <code class="rounded bg-[var(--sunken)] px-1 font-mono text-[10px]">npm run hooks:install</code>);
+				the short commit hash and subject are added at build time. The app checks the server build while it is open
+				and offers Reload when it changes.
+			</p>
+		</div>
+	</section>
+
 	<!-- Help & about (same for both people) -->
 	<section class="card mt-4 overflow-hidden" aria-labelledby="help-heading">
 		<div class="flex items-center justify-between gap-3 border-b-2 border-dashed border-[var(--hairline)] px-4 py-3.5">
@@ -689,7 +854,7 @@
 				<Icon name="chevron-right" size={18} class="text-[var(--ink-soft)]" />
 			</a>
 			<div class="flex items-center justify-between gap-3 px-4 py-3.5 text-sm text-[var(--ink-soft)]">
-				<span>Annoy Me · v0.1.0</span>
+				<span>Annoy Me</span>
 				<span>made for two</span>
 			</div>
 		</div>
