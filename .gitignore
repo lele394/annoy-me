@@ -23,8 +23,9 @@ Thumbs.db
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 
-# App data, backups, test artifacts
+# App data, backups, logs, test artifacts
 /data/
 /backups/
+/logs/
 /test-results/
 /playwright-report/

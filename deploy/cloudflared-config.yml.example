@@ -1,0 +1,32 @@
+# Cloudflare Tunnel sample config for Annoy Me.
+#
+# One-time setup on the server (after ./install.sh has registered the app service):
+#   cloudflared tunnel login
+#   cloudflared tunnel create annoy-me
+#   cloudflared tunnel route dns annoy-me annoy.example.com
+#   sudo mkdir -p /etc/cloudflared
+#   sudo cp ~/.cloudflared/<TUNNEL-ID>.json /etc/cloudflared/
+#   sudo cp deploy/cloudflared-config.yml.example /etc/cloudflared/config.yml   # then edit it
+#   sudo cloudflared service install
+#   sudo systemctl enable --now cloudflared
+#
+# Or run it in the foreground for a test:  cloudflared tunnel --config /etc/cloudflared/config.yml run
+#
+# The hostname here MUST match ORIGIN in the app's .env (exact scheme + host, no trailing slash).
+# After changing either one:  sudo systemctl restart annoy-me
+#
+# Quick throwaway alternative (random https://….trycloudflare.com hostname, no account needed):
+#   cloudflared tunnel --url http://127.0.0.1:3000
+#   ./install.sh --origin https://<the-printed-hostname>     (updates .env + restarts the service)
+
+# Tunnel name (as passed to `cloudflared tunnel create`) or its UUID.
+tunnel: annoy-me
+# Credentials JSON written by `cloudflared tunnel create` (copied here for the service).
+credentials-file: /etc/cloudflared/<TUNNEL-ID>.json
+
+ingress:
+  # Public hostname → the app listening on loopback (HOST/PORT from .env, defaults 127.0.0.1:3000).
+  - hostname: annoy.example.com
+    service: http://127.0.0.1:3000
+  # Anything else gets a 404.
+  - service: http_status:404
