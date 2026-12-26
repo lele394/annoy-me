@@ -1,0 +1,423 @@
+# 04 — API Specification (`/api/v1`)
+
+Base URL: `https://annoy.example.com/api/v1` (same origin as the PWA).
+All request and response bodies are JSON (`Content-Type: application/json; charset=utf-8`, camelCase fields, ISO-8601 UTC timestamps) unless noted. Implemented as SvelteKit `+server.ts` handlers; this document is the contract for the PWA today and for a future native Android client tomorrow.
+
+---
+
+## 1. Conventions
+
+### 1.1 Authentication
+- Browser clients authenticate with the **`__Host-session`** cookie (`HttpOnly; Secure; Path=/; SameSite=Lax`, no `Domain`). The raw token is 32 random bytes (base64url); the DB stores only its SHA-256. **Sessions never expire**: they end only on `POST /auth/logout`, device removal or an explicit revoke. The cookie is set with `Max-Age=34560000` (400 days, the browser maximum) and re-issued by any request once the session has not been used for a day.
+- Every endpoint except `GET /health`, `POST /auth/redeem` and static PWA assets requires a valid, unexpired, unrevoked session. Missing/invalid ⇒ `401 unauthenticated`.
+- Role checks are per endpoint (table in §3). Wrong role ⇒ `403 forbidden`. Messaging and media are shared by the pair now; only admin/telemetry-upload endpoints remain owner-only.
+- No CORS: the API is same-origin only and sends no `Access-Control-Allow-*` headers.
+
+### 1.2 CSRF & request hygiene
+- Mutating requests (`POST`, `PATCH`, `DELETE`) with JSON bodies must have `Content-Type: application/json` (never `text/plain`/form encodings) **and** an `Origin` header equal to `ORIGIN` when the header is present; `Sec-Fetch-Site` must be `same-origin` when present. This is enforced in `hooks.server.ts` for `/api/*`.
+- Multipart uploads (`POST /media`) likewise require `Origin`/`Sec-Fetch-Site` same-origin.
+- API responses carry `Cache-Control: no-store` (media is the exception, §5.2).
+
+### 1.3 Error format
+
+```json
+{ "error": { "code": "validation_error", "message": "body must be at most 2000 characters", "details": [{ "path": "body", "message": "too long" }] } }
+```
+
+| HTTP | `error.code` | When |
+|---|---|---|
+| 400 | `validation_error` | Zod validation failed; malformed JSON |
+| 400 | `invite_invalid` | Unknown invite code |
+| 401 | `unauthenticated` | No/invalid/expired session |
+| 403 | `forbidden` | Valid session, wrong role |
+| 404 | `not_found` | Missing resource **or** resource the caller may not see (don't leak existence) |
+| 409 | `conflict` | State conflict (e.g. media already attached) |
+| 409 | `already_claimed` | A person invite was requested/redeemed for an account that has already joined — each person joins once, ever |
+| 410 | `invite_expired` / `invite_used` | Invite no longer redeemable |
+| 413 | `payload_too_large` | Body / upload over limit |
+| 415 | `unsupported_media_type` | Upload is not JPEG/PNG/WebP (after magic-byte sniffing) or JSON endpoint got another type |
+| 422 | `image_unprocessable` | Image decoded but invalid/corrupt or dimensions too large |
+| 429 | `rate_limited` | With `Retry-After` header |
+| 500 | `internal_error` | Unexpected; logged with request id, details never returned |
+
+### 1.4 Limits & defaults
+
+| Limit | Value |
+|---|---|
+| `silent`/`notify` body | 1–2000 chars after trim |
+| Caption (`picture`/`drawing` body) | ≤ 500 chars |
+| Media upload request | ≤ 12 MB; ≤ 25 MP source; output long edge ≤ 2560 px WebP (thumb 480 px) |
+| Telemetry batch | 1–500 samples; request ≤ 256 KB |
+| `GET /messages` limit | default 50, max 100 |
+| `GET /history/photos` limit | default 100, max 200 (returns `photos` + `hasMore`) |
+| History map limit (`users.history_map_limit`) | 1–100, default 30 — per-user setting (`Me.config.historyMapLimit`) |
+| Interaction retention (`MESSAGE_RETENTION_COUNT`, server) | 0–100 000, default **200** — only the newest N `silent`/`notify` messages are kept; `picture`/`drawing` messages are kept forever and never count; `0` = keep all |
+| First-account onboarding (`POST /auth/first-account`) | allowed only while **both** `users.claimed_at` are `NULL`; creates `owner` + a 24 h `person` invite for `partner` in one transaction; afterwards `409 already_claimed` |
+| Install reset (`POST /admin/reset` / `npm run reset`) | moves the whole `DATA_DIR` into `${BACKUP_DIR}/reset-<stamp>/data` (never deleted), then a fresh install (2 unclaimed accounts, 0 rows); `.env` untouched |
+| Invite links | single-use; TTL 1–168 h (default 24 h). `person`: only while the target account is unclaimed, one live link per account; `device`: own account only (CLI: either account) |
+| Picture `location` | `lat ∈ [-90, 90]`, `lon ∈ [-180, 180]`, `accuracyM ∈ [0, 1 000 000]` or `null`, `source ∈ exif｜device`; only allowed on `kind: "picture"` |
+| `GET /telemetry/locations` | ≤ 5000 samples returned (then `truncated: true`) |
+| Heartbeat interval | client sends every 60 s while visible; presence window 90 s |
+| Location sampling interval | 5 min default (server tells client via `/me` `config.locationIntervalMinutes`) |
+| Location retention | 30 days default (`LOCATION_RETENTION_DAYS`) |
+
+### 1.5 Idempotency
+- `POST /messages` requires `clientId` (UUID v4). Replaying the same `clientId` from the same sender returns `200` with the existing message (no duplicate, no new push jobs). Same `clientId` from a different sender ⇒ `409 conflict`.
+- `POST /telemetry/locations` dedupes on `(deviceId, clientId)`; duplicates are counted, not errors.
+- `POST /messages/read`, `PATCH /settings/sharing`, `POST /auth/logout`, `DELETE` endpoints are naturally idempotent.
+- `POST /push/subscriptions` upserts by `endpoint`.
+
+### 1.6 Rate limits (in-memory token buckets, per session or per IP)
+
+| Scope | Limit |
+|---|---|
+| `POST /auth/redeem` | 10 / hour / IP |
+| `GET /auth/state` (public install state) | 120 / hour / IP |
+| `POST /auth/first-account` (fresh install only) | 5 / hour / IP |
+| `POST /admin/reset` | 3 / hour / owner user |
+| `GET /auth/invite` (public link preview) | 60 / hour / IP |
+| `POST /invites` | 10 / hour / user (both roles) |
+| `POST /messages` | 60 / min / user |
+| `POST /media` | 20 / hour / user |
+| `POST /telemetry/locations` | 120 / hour / user |
+| `POST /push/test` | 10 / hour / user |
+| Heartbeats, status polls, reads, `/health` | not separately limited in v1 (Cloudflare / proxy limits apply at the edge) |
+
+Cloudflare rate limiting can add a coarse outer layer but is not required.
+
+---
+
+## 2. Resource shapes
+
+### `User`
+```json
+{ "id": "usr_partner", "role": "partner", "displayName": "Her" }
+```
+
+### `Me` — `GET /me`
+```json
+{
+  "user": { "id": "usr_partner", "role": "partner", "displayName": "Her" },
+  "device": { "id": "dev_7Qx…", "name": "Her iPhone", "platform": "ios" },
+  "partner": { "displayName": "Me", "claimed": true, "invite": null },
+  "config": {
+    "vapidPublicKey": "BNcRd…",
+    "pushEnabled": true,
+    "drawingEnabled": true,
+    "locationIntervalMinutes": 5,
+    "historyMapLimit": 30,
+    "maxTextLength": 2000,
+    "maxCaptionLength": 500,
+    "maxUploadBytes": 12582912,
+    "serverTime": "2026-12-25T18:00:00.000Z"
+  }
+}
+```
+`config` is what the PWA needs at boot (push key, limits, polling interval for telemetry, feature flag for the Draw tab, and `historyMapLimit` — how many of the newest located pictures the caller's History map shows, 1–100, default 30). `partner.displayName` is the other user's display name; `partner.claimed` = that person has joined at least once (`users.claimed_at IS NOT NULL`), i.e. their account is locked and only device links can be created for it. `partner.invite` = `{ "id": "inv_…", "expiresAt": "2026-12-27T01:13:07.413Z" }` for the current **live** (unused, unexpired) `person` invite while the other account is still unclaimed, otherwise `null` — id + expiry only, never the code. Home compares it with the link it holds to pop "Your invite link expired / was replaced" and to show "A link is already active" after a reload. Heart-rate fields and the `/telemetry/heart-rate` endpoint remain in the API, but the PWA hides the heart-rate UI for now ([13 DR-25](./13-design-review.md)).
+
+### `InstallState`, `FirstAccountResponse`, `InstallResetResponse`
+```json
+{ "firstAccountAvailable": true }                                  // GET /auth/state (public)
+{ "user": User, "device": DeviceInfo,                             // POST /auth/first-account
+  "invite": { "id": "inv_…", "url": "https://…/join/<code>", "expiresAt": "…", "role": "partner", "kind": "person" } }
+{ "backupName": "reset-20261226-004942", "backupPath": "backups/reset-20261226-004942",
+  "counts": { "users": 2, "devices": 2, "messages": 7, "media": 3, "location_samples": 0, "heart_rate_samples": 0 }, "mediaFiles": 4 }   // POST /admin/reset
+```
+
+### `Message`
+```json
+{
+  "seq": 42,
+  "clientId": "3f2c1a0e-8a1d-4c43-9f5e-2b0f0f7a9c11",
+  "sender": "partner",
+  "kind": "notify",
+  "body": "thinking of you 🙃",
+  "media": null,
+  "preview": true,
+  "createdAt": "2026-12-25T17:20:19.732Z",
+  "readAt": null,
+  "location": null
+}
+```
+- `kind: "picture"` example: `body` = caption or `null`; `media` = `{ "id": "med_…", "width": 2048, "height": 1536, "mime": "image/webp", "sizeBytes": 412345, "thumbUrl": "/api/v1/media/med_…?variant=thumb", "fullUrl": "/api/v1/media/med_…" }`. Its `location` is `null` when the picture was sent without a location (toggle off, or no EXIF GPS and no device position), otherwise:
+  ```json
+  { "lat": 48.85, "lon": 2.35, "accuracyM": null, "source": "exif" }
+  { "lat": 51.5, "lon": -0.12, "accuracyM": 22, "source": "device" }
+  ```
+  `source: "exif"` comes from the photo's own GPS tags (`accuracyM` is always `null`); `source: "device"` is the sender's current position at send time. `location` is `null` for every other kind.
+- `sender` is `"owner"` or `"partner"`; `readAt` is set once the other person has read it (each message has exactly one recipient). It is `null` on your own unread-sent messages and on unread incoming messages; visible to the sender as the "Read" indicator and to the recipient as the unread marker (`readAt === null && sender !== me`).
+
+### `SharingSettings`
+```json
+{ "locationEnabled": true, "shareBattery": true, "shareHeartRate": true, "telemetryEpoch": 0, "updatedAt": "2026-12-25T17:00:00.000Z" }
+```
+(Live-map tracks/`shareHistory`/`historyHours` were removed on 2026-12-26 — the app only shares each person's latest spot.)
+
+### `PersonStatus` (inside `GET /status` — one shape for both people)
+```json
+{
+  "displayName": "Alex",
+  "lastSeenAt": "2026-12-25T17:59:40.000Z",
+  "appState": "foreground",
+  "batteryPct": 78,
+  "charging": false,
+  "heartRate": { "bpm": 68, "recordedAt": "2026-12-25T17:40:00.000Z", "source": "manual" },
+  "location": { "lat": 47.322, "lon": 5.0415, "accuracyM": 8, "recordedAt": "2026-12-25T17:55:00.000Z" },
+  "sampleCount24h": 37,
+  "sharing": { "locationEnabled": true, "shareBattery": true, "shareHeartRate": true, "telemetryEpoch": 0, "updatedAt": "…" }
+}
+```
+**Symmetric model.** `GET /status` returns `{ "self": PersonStatus, "other": PersonStatus, "unreadCount": n, "serverTime": "…" }` to everyone: `self` is the caller's own status, raw/unfiltered; `other` is the other person's status, always filtered by **their** sharing settings (the same rules for both people — whether the viewer is the owner or the partner). Filtering for `other`: **when `locationEnabled=false` the whole card is paused — `location`, `batteryPct`, `charging`, `heartRate` are all `null` and `sampleCount24h` is `0`**, regardless of the individual share switches. Otherwise: `batteryPct/charging = null` when `shareBattery=false` or battery data is older than 30 min; `heartRate = null` when `shareHeartRate=false` or there is no sample; `location = null` when no sample exists yet. `sharing` is always returned (so the UI can explain "paused"). **`unreadCount` is per caller for both roles** (incoming messages with `readAt === null`).
+
+---
+
+## 3. Endpoint index
+
+| Method | Path | Auth | Role | Purpose |
+|---|---|---|---|---|
+| GET | `/health` | — | — | Liveness/version |
+| POST | `/auth/redeem` | — | — | Redeem invite code → device + session cookie (person invite: once ever; device link: adds a device, no rename) |
+| GET | `/auth/invite?code=` | — | — | Preview whether a link is a `person` invite or a `device` link (for the join page) |
+| GET | `/auth/state` | — | — | Fresh-install check `{ firstAccountAvailable }` (drives `/join`; no names or counts) |
+| POST | `/auth/first-account` | — | — | Fresh install only: create user one (`owner`) with name + device, and return a 24 h `person` invite link for user two |
+| POST | `/auth/logout` | ✓ | any | Revoke current session, clear cookie |
+| GET | `/me` | ✓ | any | Bootstrap payload for the PWA (includes `partner.claimed`) |
+| PATCH | `/me` | ✓ | any | Change own `displayName` and/or `historyMapLimit` |
+| GET | `/invites` | ✓ | any | List invites without codes (owner: all; partner: her account's) |
+| POST | `/invites` | ✓ | any | Mint an invite: device link for the caller's own account, or a person invite for the other person while they have never joined |
+| GET | `/devices` | ✓ | any | Devices, push counts, presence, push health (owner: all devices; partner: her own) |
+| DELETE | `/devices/{id}` | ✓ | owner or own | Revoke device (sessions + subscriptions): owner any device, partner her own |
+| POST | `/push/subscriptions` | ✓ | any | Register/refresh this browser's Web Push subscription |
+| DELETE | `/push/subscriptions` | ✓ | any | Remove a subscription (on unsubscribe / disable) |
+| POST | `/push/test` | ✓ | any | Send a test notification to caller's subscriptions |
+| GET | `/messages` | ✓ | any | Sync/list the shared thread (`after`, `before`, `limit`) + caller's unread count |
+| POST | `/messages` | ✓ | any | Create a message (`silent`, `notify`, `picture`, `drawing`; idempotent) |
+| GET | `/messages/{seq}` | ✓ | any | Single message |
+| POST | `/messages/read` | ✓ | any | Mark the other person's messages up to `upTo` as read (high-water mark) |
+| DELETE | `/messages/{seq}` | ✓ | owner or sender | Delete message (+ media if unreferenced) |
+| GET | `/history/photos` | ✓ | any | Picture history for the timeline + map (`before`, `limit`) |
+| POST | `/media` | ✓ | any | Upload image → processed WebP media |
+| GET | `/media/{id}` | ✓ | any signed-in member | Fetch `full` (default) or `thumb` variant |
+| GET | `/status` | ✓ | any | `{ self, other }` status cards + caller's unread count (`self` raw, `other` filtered by their sharing) |
+| PATCH | `/settings/sharing` | ✓ | any (own) | Update the caller's own sharing switches (both people share with each other) |
+| DELETE | `/telemetry/locations` | ✓ | any (own) | Delete the caller's own location history |
+| POST | `/telemetry/locations` | ✓ | any (own) | Batch upload the caller's own location samples (only the latest spot is shown) |
+| POST | `/telemetry/request` | ✓ | any | Ask the other person for a fresh location (sends them a "… has requested a location update" notification) |
+| POST | `/telemetry/heart-rate` | ✓ | owner | Add a manual HR sample (COROS slot; UI hidden) |
+| POST | `/devices/self/heartbeat` | ✓ | any | Presence + battery for either person; returns the caller's own sharing settings |
+| POST | `/admin/reset` | ✓ | owner | Move the data directory into a backup set, then bootstrap a fresh install (all sessions end, cookie cleared) |
+
+---
+
+## 4. Endpoint details
+
+### 4.1 `GET /health` (public)
+`200 { "status": "ok", "time": "2026-12-25T18:00:00.000Z", "version": "0.1.0" }`. No DB details, no uptime.
+
+### 4.2 `POST /auth/redeem`
+Request: `{ "code": "<url-code>", "deviceName": "Her iPhone", "platform": "ios", "displayName": "Sam" }` (`deviceName` 1–60 trimmed; `platform` ∈ `ios|android|other`, optional — default from UA; `displayName` optional 1–40, updates the joining user's display name — this is how she sets what he'll see on notifications).
+Behaviour: hash code → look up invite (with its `kind`) in a `BEGIN IMMEDIATE` transaction → verify `used_at IS NULL`, `expires_at > now`, the role's user exists → depending on `kind`:
+- **`person`** (first join, once ever): if `users.claimed_at` is already set → `409 already_claimed` ("Ask them for a device link…"). Otherwise set `claimed_at = now`, and if `displayName` was sent, update `display_name` (the joining person picks their own name; the invite creator can never set it).
+- **`device`** (adds a device to an existing account): **never** changes `display_name` — a `displayName` in the request is ignored. If the account was somehow unclaimed (a CLI device link redeemed before any person invite), `claimed_at` is set to now and the existing name is kept.
+Then: mark used → insert device → insert session (id = SHA-256 of the token, `expires_at = 0` = never expires) → set cookie.
+`200 { "user": User, "device": { "id", "name", "platform" }, "kind": "person" | "device" }` + `Set-Cookie: __Host-session=…; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000` (400 days; dev/test cookie is named `session` without `Secure`; the DB stores only the SHA-256 of the token). Sessions never expire; whenever a session has not been used for a day, the next response re-issues the cookie with a fresh `Max-Age`.
+Errors: `400 invite_invalid`, `410 invite_expired`, `410 invite_used`, `409 already_claimed`, `400 validation_error`, `429 rate_limited`.
+
+**Preview — `GET /auth/invite?code=<url-code>` (public, 60 / hour / IP):** `200 { "kind": "person" | "device", "role": "owner" | "partner", "expiresAt": "…" }`; same errors as redeem (`400 invite_invalid`, `410 invite_used`, `410 invite_expired`). Reveals nothing about names or codes; the join page uses it to show "You've got an invite." (person, with the optional name field) vs "Add this device." (device link, no name field; the button reads "Add this device").
+
+### 4.2a `GET /auth/state` (public, 120 / hour / IP)
+`200 { "firstAccountAvailable": boolean }` — `true` only while **both** accounts are unclaimed (fresh install or just reset). The `/join` page calls it on mount: `true` → the "You're first. This is your account." setup form; `false` → the invite-link form. Reveals nothing else (no names, counts or whether the person is online).
+
+### 4.2b `POST /auth/first-account` (public; fresh install only, 5 / hour / IP)
+Request: `{ "displayName": "Alex", "deviceName": "Pixel 9", "platform": "android" }` (`displayName` 1–40 trimmed, required; `deviceName` 1–60 trimmed; `platform` ∈ `ios|android|other`, optional — default from UA). Behaviour (one `BEGIN IMMEDIATE` transaction): ensure the two account rows exist → re-read both → if **either** is claimed → `409 already_claimed` ("This install already has its first account…") → otherwise set `usr_owner.display_name = displayName` and `claimed_at = now`, insert the device + a never-expiring session, and mint a 24-hour single-use `person` invite for `usr_partner` (a newer link replaces older unused partner invites). `201 { "user": { id: "usr_owner", role: "owner", displayName }, "device": { id, name, platform }, "invite": { "id", "url", "expiresAt", "role": "partner", "kind": "person" } }` + session cookie (`invite.id` = the `invites.id` row id, not a secret; the client uses it to match the link it holds with `partner.invite`). The raw code is only in `invite.url` (shown once); only its SHA-256 is stored. Errors: `409 already_claimed`, `400 validation_error`, `429 rate_limited`. The admin CLI `npm run invite -- --role owner` stays available as an alternative bootstrap/recovery path (the first-account endpoint is then refused because the owner is claimed).
+
+### 4.3 `POST /auth/logout`
+Revokes the current session (`revoked_at = now`), clears the cookie. `204`.
+
+### 4.4 `GET /me`
+Returns `Me` (§2). Also updates `devices.last_seen_at` opportunistically (throttled).
+
+### 4.5 `PATCH /me` (any role)
+Request (any subset, at least one): `{ "displayName": "Alex", "historyMapLimit": 30 }` — `displayName` 1–40 chars trimmed; `historyMapLimit` integer 1–100 (how many of the newest located pictures the caller's History map shows). `200 { "user": User, "config": MeConfig }`. Only the caller's own profile/config changes.
+
+### 4.6 `GET /invites` (any role)
+```json
+{ "invites": [ { "id": "inv_…", "role": "partner", "kind": "person", "createdAt": "…", "expiresAt": "…", "usedAt": null, "usedByDevice": null } ] }
+```
+Codes are never retrievable again. The **owner** sees every invite (both accounts); the **partner** sees only invites for her account (`role = partner`: her person invite history + her device links). Newest first, max 50. `kind` is `person` (claims an account once ever) or `device` (adds a device).
+
+### 4.7 `POST /invites` (any role)
+Request: `{ "role": "owner" | "partner" (optional), "kind": "person" | "device" (optional), "expiresInHours": 24 }` (`expiresInHours` 1–168, default 24). Defaults: `role` = caller's role; `kind` = `device` when `role` is the caller's role, `person` when it is the other role. The pair is locked to two people, ever:
+- **`device`** — adds one device to an existing account. In-app callers may only create device links for **their own** role (`role` = caller's role); asking for the other role with `kind: "device"` → `403 forbidden`. Device links never rename (see §4.2).
+- **`person`** — invites the **other** person (the only other role) for their first and only join. Allowed only while that account has never been claimed (`users.claimed_at IS NULL`); afterwards → `409 already_claimed` ("<name> has already joined. You can only create links to add devices to your own account."). Requesting a person invite for your own role → `400 validation_error`. Creating a new person invite deletes older unused person invites for that role, so only one live link exists.
+`201 { "id": "inv_…", "code": "<raw code, shown once>", "url": "https://annoy.example.com/join/<code>", "role": "partner", "kind": "person", "expiresAt": "…" }`.
+Examples: `POST /invites {}` → device link for the caller; `POST /invites { "kind": "device" }` → same; owner `POST /invites { "role": "partner" }` → person invite while the partner is unclaimed, else `409 already_claimed`. Rate limit: 10 / hour / user.
+The server CLI (`npm run invite -- --role owner|partner [--kind person|device]`) is the admin escape hatch: by default it picks `person` while the account is unclaimed and `device` afterwards (for **either** account — e.g. to recover a lost phone); an explicit `--kind person` on a claimed account exits with an error.
+
+### 4.8 `GET /devices` (any role)
+```json
+{ "devices": [
+  { "id": "dev_…", "userRole": "owner", "name": "My Pixel", "platform": "android", "createdAt": "…", "lastSeenAt": "…", "appState": "foreground",
+    "batteryPct": 78, "pushSubscriptions": 1, "pushHealthy": true, "pushLastError": null },
+  { "id": "dev_…", "userRole": "partner", "name": "Her iPhone", "platform": "ios", "createdAt": "…", "lastSeenAt": "…", "appState": "foreground",
+    "batteryPct": null, "pushSubscriptions": 0, "pushHealthy": false, "pushLastError": null }
+] }
+```
+`pushHealthy` = ≥ 1 enabled subscription with `failure_count = 0`. The **owner** (server admin) gets every device; the **partner** gets only her own devices. Used by Settings → Devices & notifications (owner) and Settings → Your devices (partner).
+
+### 4.9 `DELETE /devices/{id}` (owner or the device's own user)
+Deletes the device row (cascades sessions, push subscriptions, queued jobs, owner location samples from that device). `204`. The owner may delete any device; the partner may delete only her own devices (another account's device → `404`). If it was the caller's current device, the cookie is cleared too.
+
+### 4.10 `POST /push/subscriptions`
+Request:
+```json
+{ "endpoint": "https://fcm.googleapis.com/fcm/send/…", "keys": { "p256dh": "B…", "auth": "…" }, "platform": "android" }
+```
+Validation: `endpoint` is `https:` URL ≤ 2048 chars; `p256dh` base64url ≤ 200 chars; `auth` base64url ≤ 64 chars. Upsert on `endpoint` (reassign to caller's current device, update keys, clear `disabled_at`/`failure_count`).
+`201 { "id": "ps_…" }`.
+
+### 4.11 `DELETE /push/subscriptions`
+Request: `{ "endpoint": "…" }`. Only deletes a subscription belonging to the caller. `204` (also `204` if already gone).
+
+### 4.12 `POST /push/test` (any role)
+Sends `{ v: 1, type: "test" }` to all of the caller's non-disabled subscriptions right now (synchronous, 10 s timeout). `200 { "sent": 1, "failed": 0, "errors": [] }`. Errors are short codes (`gone`, `timeout`, `unauthorized`, `server_error`, `network_error`).
+
+### 4.13 `GET /messages`
+Query: `after` (integer seq, exclusive, for live sync) · `before` (optional seq, exclusive, for paging older) · `limit` (1–100, default 50). Never combine `after` and `before`. Three modes:
+
+| Query | Returns |
+|---|---|
+| neither `after` nor `before` | the **newest** `limit` messages (ascending within the page) — used for the first screen load |
+| `after=<seq>` | the next `limit` messages with `seq > after` (ascending) — used by the visible-tab sync loop, repeating while `hasMore` |
+| `before=<seq>` | the `limit` messages just older than `seq` (ascending) — the "Load older" button |
+
+Scope: **the thread is shared** — both roles see every message from both senders (reciprocal chat). The only role difference is the unread count, which is always computed for the caller.
+Response:
+```json
+{ "messages": [ Message, … ], "hasMore": false, "latestSeq": 42, "unreadCount": 3, "serverTime": "…" }
+```
+- `messages` ascending by `seq`, newest page last.
+- `hasMore` = more rows exist after the last returned row (for `after` paging) / before the first (for `before` paging).
+- `unreadCount` = messages from the other person with `readAt === null` for the **caller** (meaningful for both roles).
+- Sync loop: start with `after = lastSeq seen`; repeat while `hasMore`.
+
+### 4.14 `POST /messages`
+Request:
+```json
+{ "clientId": "uuid", "kind": "notify", "body": "thinking of you 🙃", "preview": true }
+{ "clientId": "uuid", "kind": "picture", "mediaId": "med_…", "body": "look at this dog", "preview": false, "location": { "lat": 48.85, "lon": 2.35, "accuracyM": null, "source": "exif" } }
+{ "clientId": "uuid", "kind": "silent", "body": "no rush, just saying hi" }
+```
+Rules:
+- **Any signed-in role** may create any kind; `sender` is taken from the session, never from the payload.
+- `kind ∈ silent | notify | picture | drawing`. `drawing` is **enabled** (`GET /me` → `config.drawingEnabled: true`) and follows the same rules as `picture` (the client exports a 1024×1024 PNG, which the media pipeline stores as WebP).
+- `silent`/`notify`: `body` required (1–2000 trimmed), `mediaId` forbidden, `preview` forced `false` for `silent`.
+- `picture`/`drawing`: `mediaId` required and must be an existing media row, not yet attached to another message, uploaded by the caller (the owner may also attach any unattached upload); `body` optional caption ≤ 500; `preview` default `true`.
+- `location` (optional, `null` allowed): **only** on `kind: "picture"`; `{ lat, lon, accuracyM?, source }` with `source ∈ exif | device`, `lat ∈ [-90, 90]`, `lon ∈ [-180, 180]`, `accuracyM` 0…1 000 000 or null. Sending `location` on `silent`, `notify` or `drawing` → `400 validation_error` ("Only pictures can carry a location."). The stored value is returned as `message.location`; omitting it stores `null`. The server never derives a location itself — the client decides (EXIF GPS first, device fallback, or nothing when the toggle is off).
+- Transaction: insert message; for non-`silent`, insert `pending` push jobs for every enabled subscription of the **recipient** (the other user: partner → owner, owner → partner — registering an ntfy pseudo-subscription in future goes through the same fan-out); prune old text interactions beyond `MESSAGE_RETENTION_COUNT` (only the newest N `silent`/`notify` rows survive; `picture`/`drawing` rows are never touched); commit. So after sending, the thread simply no longer contains text interactions older than the newest N.
+- Response: `201 { "message": Message }`; a replay of a `clientId` whose text row was already pruned (older than the retention window) is treated as a new message. Replay of same `clientId` by same sender → `200` with existing message (including any replay with a different `location` — the original message wins); a `clientId` already used by the other sender → `409`.
+- Push failures never affect this response.
+
+### 4.15 `GET /messages/{seq}`
+`200 { "message": Message }` for any signed-in member (the thread is shared); `404` if the seq does not exist.
+
+### 4.16 `POST /messages/read` (any role)
+Request: `{ "upTo": 42 }`. Sets `read_at = now` where `sender_id != caller AND read_at IS NULL AND seq ≤ upTo`. `200 { "unreadCount": 1 }` (the caller's remaining unread count).
+This is a **high-water mark**: opening message 42 also marks any older unread messages from the other person as read, and calling it again with an older `upTo` never un-reads newer ones. Opening your own message is a no-op. Home and History call it with the opened message's `seq`; "Mark all read" calls it with the newest `seq`.
+
+### 4.17 `DELETE /messages/{seq}`
+Any signed-in member — the thread is shared by the pair and both people have the same delete control (either of you can delete any message). Deletes the message (cascades queued jobs) and, for media messages, deletes media files + row if unreferenced; also removes it from History. `204`; `404` if not found.
+
+### 4.18 `POST /media`
+`multipart/form-data` with one field `file` (≤ 12 MB). Any signed-in role. The PWA downsizes before upload, but the server never trusts that.
+Pipeline: size check → sniff magic bytes (JPEG `FF D8 FF`, PNG `89 50 4E 47`, WebP `RIFF….WEBP`; **no SVG, no GIF, no HEIC**) → `sharp` decode with `limitInputPixels` (25 MP) → auto-rotate from EXIF → strip all metadata (including GPS) → resize long edge ≤ 2560 (`fit: inside`, `withoutEnlargement`) → encode WebP full (quality 82) and thumb 480 px (quality 75) → write files atomically → insert `media` row. The photo's GPS is read on the client from the original file before downscaling (see 05 §7) and, when the location toggle is on, stored on the message row — never as image metadata.
+`201 { "media": { "id": "med_…", "width": 2048, "height": 1536, "mime": "image/webp", "sizeBytes": 412345, "thumbUrl": "…", "fullUrl": "…" } }`.
+Errors: `413 payload_too_large`, `415 unsupported_media_type`, `422 image_unprocessable`, `429 rate_limited`.
+
+### 4.19 `GET /media/{id}?variant=full|thumb`
+Auth: any signed-in member of the pair (owner's pictures appear in the partner's History, so media access is pair-wide); anonymous → `401`, unknown id → `404`. Returns bytes with `Content-Type: image/webp`, `Content-Disposition: inline`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, max-age=86400, immutable`, `ETag: "<sha256-prefix>"` (304 supported). Default `variant=full`.
+
+### 4.20 `GET /status` (any role)
+For either person: `{ "self": PersonStatus (own, unfiltered), "other": PersonStatus (other person, filtered by their sharing settings, see §2), "unreadCount": 2, "serverTime": "…" }`.
+`unreadCount` is the caller's own unread count. Both people's Home screens poll this every 30 s while visible (status card + live-map preview for the other person); the live map and Settings read `self` and `other` too. Also returns `429` under abuse.
+
+### 4.21 `PATCH /settings/sharing` (any role — own settings only)
+Request (any subset): `{ "locationEnabled": false, "shareBattery": true, "shareHeartRate": false }` (`shareHistory`/`historyHours` no longer exist — only the latest spot is shared on the live map; sending only those is a `400 validation_error`).
+`200 SharingSettings` for the **caller**. Both people have their own row in `sharing_settings` and share with each other the same way. Turning `locationEnabled` off stops the server from returning the caller's location/battery/HR to the other person immediately and tells the caller's client (via heartbeat/POST responses) to stop sampling. Samples are **not** deleted by this switch (use `DELETE /telemetry/locations`); the other person's settings and data are never touched.
+
+### 4.22 `DELETE /telemetry/locations` (any role — own history)
+Deletes all `location_samples` where `user_id = caller`, increments the caller's `sharing_settings.telemetry_epoch` and bumps `updated_at`. `200 { "sharing": SharingSettings }` — the client stores the new `telemetryEpoch` and clears its unsent outbox immediately. Any upload still carrying the caller's old epoch is dropped whole by the server (see 4.23), so deleted history cannot be resurrected by a stale queue. The other person's samples and epoch are untouched.
+
+### 4.23 `POST /telemetry/locations` (any role — own samples)
+Request:
+```json
+{ "epoch": 0, "samples": [
+  { "clientId": "uuid", "recordedAt": "2026-12-25T17:55:00.000Z", "lat": 47.322, "lon": 5.0415,
+    "accuracyM": 8.0, "altitudeM": 245.0, "speedMps": null, "headingDeg": null }
+] }
+```
+Both people upload their own samples (rows are keyed by the caller's `user_id` + device, and checked against the **caller's** sharing row / epoch). Validation: `epoch` required integer ≥ 0 (the latest `telemetryEpoch` the client learned from `/status.self.sharing`, a heartbeat response or a sharing PATCH/DELETE response); 1–500 samples; `lat ∈ [-90, 90]`, `lon ∈ [-180, 180]`, optional fields nullable with sane bounds; `recordedAt` more than 5 min in the future is clamped to now, older than 7 days is dropped per-sample; `clientId` non-empty ≤ 64.
+If the caller's `locationEnabled = false`: `200 { "accepted": 0, "duplicates": 0, "dropped": <n>, "reason": "location_disabled" }` — the client clears its whole outbox.
+If `epoch` ≠ the caller's current `telemetryEpoch`: `200 { "accepted": 0, "duplicates": 0, "dropped": <n>, "reason": "stale_epoch" }` — the client refreshes its epoch from the next heartbeat and clears the stale queue.
+Else: `INSERT OR IGNORE` each; `200 { "accepted": 3, "duplicates": 0, "dropped": 0 }` (idempotent on `(device_id, client_id)`; the client removes the whole batch once the response arrives because accepted + duplicates + dropped = batch size).
+
+### 4.24 `GET /telemetry/locations` — **removed** (2026-12-26)
+Live-map location history (tracks) was dropped: the live map only shows the latest spot of each person (from `GET /status` → `self.location` / `other.location`). `GET /telemetry/locations` now returns `405 Method Not Allowed`. The `location_samples` table still stores the caller's uploaded samples (the newest one is the spot shown; `sampleCount24h` counts them; older ones are never exposed through the API).
+
+### 4.25 `POST /telemetry/heart-rate` (owner)
+Request: `{ "bpm": 68, "recordedAt": "2026-12-25T17:40:00.000Z", "source": "manual" }` (`bpm` integer 20–250; `recordedAt` defaults to now, ≤ 5 min future; `source` only `manual` accepted from clients). `201 { "sample": { "bpm": 68, "recordedAt": "…", "source": "manual" } }`. This is the slot the future COROS importer will also write to.
+
+### 4.26 `POST /devices/self/heartbeat` (any role)
+Request: `{ "appState": "foreground", "batteryPct": 78, "charging": false }` (`appState ∈ foreground|background`; battery fields optional and stored for **either** person's device — both share battery with each other).
+Response: `200 { "serverTime": "…", "sharing": SharingSettings }` — the caller's **own** sharing settings.
+Side effects: updates the caller's device `last_seen_at`, `app_state`, battery fields (if provided). For both people this is how the client notices its own sharing changes, so it doubles as the policy poll (every 60 s while visible). The partner's heartbeat never returns or changes the owner's settings.
+
+### 4.27 `GET /history/photos` (any role)
+Query: `before` (optional positive integer seq, exclusive, for older pages) · `limit` (1–200, default 100). Invalid values → `400 validation_error`.
+Returns every **picture** message from both senders (never `silent`/`notify`/`drawing`), newest first, each a full `Message` (media + `location` + read state):
+```json
+{ "photos": [ Message, … ], "hasMore": true }
+```
+- `hasMore` = more pictures exist with `seq < photos[last].seq`; the client pages with `?before=<last seq>`.
+- Both roles receive the same list. No location is synthesized: pictures sent with the toggle off or without GPS/device position have `location: null` and appear only in the timeline, not on the map.
+- The client builds the History timeline (Locket-style tiles by month) and the History map from this endpoint. The map shows only the newest `Me.config.historyMapLimit` pictures with `location !== null` (pins + photo rail); the timeline still lists every picture. Offline, it falls back to the cached `messages_cache` filtered to `kind === 'picture'`.
+
+### 4.28 `POST /telemetry/request` (any role)
+Lets a person ask the other for a fresh location ("Request update!" on the Live map). No request body needed. Pushes the hint `{ v: 1, type: "location_request", title: "Location request", body: "<requester> has requested a location update", tag: "location-request", url: "/" }` synchronously to the **other person's** enabled push subscriptions (not queued). The recipient's app takes a fresh location fix (and heartbeat) as soon as the push arrives while it is open, or when they tap the notification and open it (if their sharing is on; if paused, nothing is sent). Rate limit: 5 / minute / user (429 + `Retry-After`). Response: `200 { "sent": 1, "failed": 0, "errors": [] }` — `sent: 0, failed: 0` means the other person has no notifications on; `400 push_disabled` when VAPID/push is not configured on the server. The response never reveals more than counts/short error codes (`gone`, `timeout`, `unauthorized`, `server_error`, `network_error`).
+
+### 4.29 `POST /admin/reset` (owner only)
+Request: `{ "confirm": "RESET" }` (exact string, else `400 validation_error`). Owner guard → `403 forbidden` for the partner, `401` anonymous; rate limit 3 / hour / owner. Behaviour (synchronous, in-process): checkpoint + close the DB handle → create `${BACKUP_DIR}/reset-<timestamp>/` → move the whole `DATA_DIR` (`app.db`, `-wal`, `-shm`, `uploads/`, anything else) to `reset-…/data/` (same-volume rename, copy + delete across volumes) → write `manifest.json` (`counts` of the old DB, `mediaFiles`, `reason: "install-reset"`) → recreate `DATA_DIR` + fresh DB (all migrations) with two unclaimed placeholder accounts (`Me` / `Partner`) and default sharing rows. If the fresh install cannot be created the old data is moved back (rollback). The caller's session cookie is cleared; every existing session stops resolving (new database). `200 { "backupName", "backupPath", "counts", "mediaFiles" }` (`backupPath` relative to the working directory, e.g. `backups/reset-20261226-004942`). `.env` is never modified; reset sets are not pruned by `npm run backup`. On failure `500 reset_failed` with a readable message (data untouched or restored).
+
+---
+
+## 5. Client sync algorithm (normative for the PWA)
+
+```
+state: lastSeq (persisted in IndexedDB kv), messages cache (in memory + optional IndexedDB cache)
+
+syncMessages():
+  loop:
+    r = GET /messages?after=lastSeq&limit=100
+    merge r.messages into cache (by seq)
+    lastSeq = max(lastSeq, largest seq among r.messages)   // only advance over rows actually returned
+    unread = r.unreadCount
+    if not r.hasMore: break
+  persist lastSeq
+  if unread changed: update in-app badge (and navigator.setAppBadge(unread) if available)
+
+triggers: app mount, visibilitychange→visible, window online, SW postMessage({type:'push-received'}),
+          timer every 30 s while document.visibilityState === 'visible' (Home for both roles; History syncs
+          its picture list the same way), manual refresh
+```
+- `lastSeq` only advances over messages actually received and merged, so nothing is skipped.
+- If a push job is lost, the next trigger still delivers the message (DB is the source of truth).
+- Both roles run the same loop on Home: unread is per user (incoming unread messages), and polling refreshes `readAt` on your own messages so the "Sent → Read" receipt updates without a reload.
+- History uses `GET /history/photos?limit=100` on mount and every 30 s while visible, keeping older pages already loaded; "Load older" calls `?before=<oldest seq>`.
+
+---
+
+## 6. Versioning & compatibility
+
+- Path-versioned (`/api/v1`). Additive fields may appear in responses without a version bump; clients must ignore unknown fields.
+- Removing/renaming fields or changing semantics requires `/api/v2`.
+- The PWA and API are deployed together from the same build, but a future native client is expected to stay on `/api/v1`.

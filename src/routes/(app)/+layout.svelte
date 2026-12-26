@@ -1,0 +1,130 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import type { Snippet } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { session } from '#lib/client/session.svelte.ts';
+	import { telemetry } from '#lib/client/telemetry.svelte.ts';
+	import { unread } from '#lib/client/unread.svelte.ts';
+	import { syncPush } from '#lib/client/push.ts';
+	import BottomNav from '#lib/components/BottomNav.svelte';
+	import Icon from '#lib/components/Icon.svelte';
+	import Pip from '#lib/components/Pip.svelte';
+
+	let { children }: { children: Snippet } = $props();
+	let offline = $state(typeof navigator !== 'undefined' ? !navigator.onLine : false);
+	let booting = $state(false);
+
+	function startTelemetry() {
+		const me = session.me;
+		if (!me || telemetry.running) return;
+		telemetry.start({
+			intervalMinutes: me.config.locationIntervalMinutes,
+			sharing: session.sharing,
+			onSharing: (settings) => session.setSharing(settings)
+		});
+	}
+
+	async function afterBoot() {
+		const me = session.me;
+		if (!me) return;
+		await session.restoreSharing();
+		startTelemetry();
+		// Both people receive push notifications now (partner → owner's devices, owner → partner's),
+		// so both re-register their subscription on every launch.
+		if (me.config.pushEnabled && me.config.vapidPublicKey) {
+			void syncPush(me.config.vapidPublicKey);
+		}
+	}
+
+	async function retry() {
+		if (booting) return;
+		booting = true;
+		try {
+			await session.boot(true);
+			await afterBoot();
+		} finally {
+			booting = false;
+		}
+	}
+
+	onMount(() => {
+		const handleOnline = () => {
+			offline = false;
+			void session.boot(true).then(afterBoot);
+		};
+		const handleOffline = () => {
+			offline = true;
+		};
+		const handleServiceWorkerMessage = (event: MessageEvent) => {
+			const data = event.data as { type?: string } | null;
+			if (data?.type === 'location-request') telemetry.refreshNow();
+		};
+		// Any 401 while signed in (device removed, install reset, session revoked on the server) ends
+		// this session locally and sends the device to /join (which offers first-account setup on a
+		// fresh install, or the invite screen otherwise).
+		const handleUnauthorized = () => {
+			if (session.me) void session.expire();
+		};
+		window.addEventListener('online', handleOnline);
+		window.addEventListener('offline', handleOffline);
+		window.addEventListener('am:unauthorized', handleUnauthorized);
+		navigator.serviceWorker?.addEventListener('message', handleServiceWorkerMessage);
+		void session.boot().then(afterBoot);
+		return () => {
+			window.removeEventListener('online', handleOnline);
+			window.removeEventListener('offline', handleOffline);
+			window.removeEventListener('am:unauthorized', handleUnauthorized);
+			navigator.serviceWorker?.removeEventListener('message', handleServiceWorkerMessage);
+		};
+	});
+
+	// Unauthenticated visitors go to the invite screen. Every screen (Home, History, Map,
+	// Settings) is shared by both roles now — there are no role-based route redirects.
+	$effect(() => {
+		if (session.loading) return;
+		if (!session.me && !session.offline) void goto('/join', { replace: true });
+	});
+</script>
+
+{#if session.loading}
+	<main class="screen flex min-h-dvh flex-col items-center justify-center gap-3">
+		<Pip size={112} pose="sleepy" class="animate-pop-in" />
+		<p class="font-display text-lg text-[var(--ink-soft)]">waking up…</p>
+	</main>
+{:else if !session.me}
+	<main class="screen flex min-h-dvh flex-col justify-center">
+		<div class="card-pop w-full p-6 text-center">
+			<div class="flex justify-center"><Pip size={104} pose="sleepy" /></div>
+			<h1 class="mt-2 text-[24px] leading-tight">
+				{offline || session.offline ? "You're offline" : 'Session ended'}
+			</h1>
+			<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
+				{offline || session.offline
+					? "We couldn't reach the server and there's no saved session on this device yet. Reconnect and try again."
+					: 'Open your invite link again to sign in.'}
+			</p>
+			<div class="mt-5 flex flex-col gap-2">
+				<button type="button" class="btn btn-primary btn-block" disabled={booting} onclick={retry}>
+					<Icon name="refresh" size={18} /> {booting ? 'Trying…' : 'Try again'}
+				</button>
+				<a class="btn btn-quiet btn-block" href="/join">Open invite link</a>
+			</div>
+		</div>
+	</main>
+{:else}
+	{#if session.offline || offline}
+		<div
+			class="screen sticky top-0 z-30 pt-2"
+			style="padding-top: calc(8px + env(safe-area-inset-top));"
+			role="status"
+		>
+			<div
+				class="flex items-center justify-center gap-2 rounded-full border-2 border-[var(--pop-border)] bg-[var(--butter)] px-4 py-1.5 font-display text-[13px] font-semibold text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+			>
+				<Icon name="wifi-off" size={15} /> Offline — showing saved data
+			</div>
+		</div>
+	{/if}
+	{@render children()}
+	<BottomNav unread={unread.count} />
+{/if}

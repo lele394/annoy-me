@@ -1,0 +1,401 @@
+# 12 — Visual Design: "Sticker & Ink"
+
+The look: **clean, minimalistic, cartoony, but pure.**
+
+| Word | What it means in rules |
+|---|---|
+| **Clean** | One idea per card, lots of breathing room, a short flat palette, system body type, no decoration that doesn't do a job. |
+| **Minimalistic** | Two accents per screen at most, one outline weight, one shadow style, no gradients, no glass, no texture, no dark patterns. |
+| **Cartoony** | Round shapes everywhere, thick ink outlines (2 px), hard offset "sticker" shadows, a blob mascot (Pip), sparkle doodles, chunky rounded display type, buttons that physically press down. |
+| **Pure** | Flat solid fills only. No blurred shadows (one scrim exception), no translucency tricks, no neon, no skeuomorphism. Colours always paired with near-black or cream **ink** text — never white text on a bright accent. |
+
+Implemented in `src/app.css` (tokens + component classes), `src/lib/components/*`, `src/lib/components/Pip.svelte`, `src/lib/components/Icon.svelte`, and `scripts/make-icons.mjs`. This doc is the source of truth for any new screen.
+
+---
+
+## 1. Brand basics
+
+- **Wordmark:** `annoy me`, lowercase, Fredoka 600, tight tracking. Never all-caps, never stretched.
+- **Mascot — Pip:** a cream blob with dot eyes, a tiny smile and blush cheeks, outlined in ink. Poses used in the app: `happy` (default), `wink` (playful / invites), `sleepy` (empty & loading). Variants: full colour (coral disc with ink ring) or `soft` (card-coloured disc for small inline uses). Pip is pure inline SVG (`Pip.svelte`), so it themes automatically.
+- **Doodles (inline SVG only):**
+  - 4-point sparkle in `butter` with ink outline (brand accent, near the wordmark, on the join card).
+  - dotted route with a coral dot + butter dot (the map preview card).
+  - short dotted underline for quiet links (`.link-quiet`).
+  - dashed separators inside cards (`.dashed-divider`).
+- **App icon:** coral rounded square (full-bleed for maskable/apple), Pip's face in cream with ink outline, butter sparkle top-right, small cream sparkle top-left. Generated at 192/512/512-maskable/180/badge-72 from one SVG so the identity is identical everywhere.
+- **Voice:** warm, short, playful, never corporate. Lowercase eyebrows ("hey there", "how they're doing"), sentence-case titles, emoji only inside copy where they add warmth (never as UI icons). See §9.
+
+---
+
+## 2. Colour
+
+### 2.1 Tokens
+
+Defined on `:root` for light and overridden under `@media (prefers-color-scheme: dark)`; exposed to Tailwind through `@theme inline` (`bg-paper`, `text-ink`, `border-hairline`, …).
+
+| Token | Light | Dark | Used for |
+|---|---|---|---|
+| `--paper` | `#FBF6EC` | `#131118` | App background, sheet background |
+| `--card` | `#FFFFFF` | `#1C1A25` | Cards, inputs, toasts, nav dock, sticker buttons |
+| `--sunken` | `#F3ECDD` | `#262332` | Inset areas, skeleton, disabled track, chips |
+| `--ink` | `#1F1B2D` | `#F7F2E8` | Body text, icons on neutral surfaces, focus ring base |
+| `--ink-soft` | `#6A6478` | `#ABA5BC` | Secondary text, eyebrow, hints |
+| `--hairline` | `#E7DFCF` | `#353143` | Quiet card borders, dashed separators |
+| `--pop-border` | `#1F1B2D` | `#07060B` | Outline of stickers (cards-pop, buttons, pills, tiles) |
+| `--pop-shadow` | `#1F1B2D` | `#000000` | Hard offset shadow of stickers |
+| `--field-border` | `#1F1B2D` | `#3A3648` | Input / textarea outline |
+| `--coral` | `#FF6B5C` | `#FF8375` | **Her / sending**: primary buttons, notify tile, Notify tab, partner nav active, her name in the greeting, Pip's disc |
+| `--coral-soft` | `#FFE3DD` | `#3B2530` | Soft coral tint (rare: doodles, quiet fills) |
+| `--sky` | `#6B9BFF` | `#82A9FF` | **Him / status / map**: owner nav active, sharing switches & buttons, map pin & track (owner), picture tile, you-side buttons |
+| `--sky-soft` | `#E3ECFF` | `#1F2B4A` | Map preview tile background, subtle informational tint |
+| `--butter` | `#FFD447` | `#FFD86B` | **Quiet / highlight**: quiet-note tile, install cards, sparkle, button hover accents, offline banner |
+| `--butter-soft` | `#FFF3C9` | `#3B3320` | Fresh-invite box, quiet highlights |
+| `--mint` | `#5BD69B` | `#57DDA2` | **Success / presence**: "Active now", "Sharing active", "Notifications on", "Read" pills |
+| `--mint-soft` | `#DDF6E9` | `#16342A` | Soft success tint |
+| `--cherry` | `#FF5A6E` | `#FF7B87` | **Danger / attention**: delete buttons, failing push pill, error banner border, unread dot |
+| `--cherry-soft` | `#FFE1E5` | `#3A2028` | Error banner background, danger button fill |
+| `--on-accent` | `#1F1B2D` | `#131118` | Text & icons on **any** bright accent fill |
+| `--focus` | `#1F5FD6` | `#FFE08A` | `:focus-visible` outline (3 px, offset 2 px) |
+| `--scrim` | `rgba(20,16,32,0.52)` | `rgba(0,0,0,0.62)` | Sheet backdrop and image-preparing overlay |
+
+### 2.2 Colour rules
+
+1. **Ink on accent, always.** White text on coral/sky/butter would fail contrast; the cartoony look is *black ink on bright stickers*. All accent fills use `--on-accent`.
+2. **Accent roles are stable:** coral = her / sending / notify; sky = him / status / map / settings toggles; butter = quiet / install / highlights; mint = positive state; cherry = destructive or error. Don't use coral for a generic primary button on the owner's side (use sky) or vice versa.
+3. **One accent per block.** A card may have one coloured icon tile plus neutral ink/soft text; two competing accents in one row is too many.
+4. **Dark mode is a real theme, not an inversion.** Outlines of stickers go near-black (`#07060B`) with pure-black offset shadows; accents get lighter so ink text on them still passes AA.
+5. **No gradients, no blurred drop shadows, no translucent glass, no colour-only meaning.** State is always also carried by text or an icon.
+
+### 2.3 Contrast (measured, WCAG 2.x relative luminance)
+
+| Pair | Ratio | Verdict |
+|---|---|---|
+| Light: ink on paper | 15.56 | AA |
+| Light: ink on card | 16.76 | AA |
+| Light: ink-soft on paper / card / sunken | 5.26 / 5.67 / 4.82 | AA |
+| Light: ink on coral / sky / butter / mint / cherry | 5.99 / 6.19 / 11.78 / 9.21 / 5.54 | AA |
+| Light: ink-soft on the soft tints | 4.66–5.10 | AA |
+| Dark: ink on bg / card | 16.79 / 15.38 | AA |
+| Dark: ink-soft on bg / card | 7.89 / 7.22 | AA |
+| Dark: dark ink `#131118` on coral / sky / butter / mint / cherry | 7.81 / 8.09 / 13.64 / 10.94 / 7.52 | AA |
+| Dark: ink-soft on soft tints | 5.26–5.92 | AA |
+
+Anything new must keep ≥ 4.5 : 1 for normal text. Decorative doodles are exempt but should still be distinguishable.
+
+---
+
+## 3. Typography
+
+| Role | Font | Usage |
+|---|---|---|
+| Display | **Fredoka Variable** (self-hosted via `@fontsource-variable/fredoka`, weights 300–700), fallback `ui-rounded, "SF Pro Rounded", "Segoe UI", system-ui` | `h1–h3`, wordmark, card titles, buttons, pills, eyebrows, nav labels, switch rows, tile labels |
+| Body | System UI stack (`system-ui, -apple-system, "Segoe UI", Roboto, …`) | Paragraphs, hints, textareas, list snippets |
+
+- No external font requests: `@fontsource-variable/fredoka` is bundled by Vite. Small unicode-range subsets are inlined as `data:` fonts, which is why CSP uses `font-src 'self' data:`.
+- Base size 16 px (prevents iOS focus zoom); line-height 1.5 body, 1.1–1.2 display.
+- Scale: display XL 30–32 px (page titles, `annoy Alex`), L 24–26 px (section titles, status name), M 19–20 px (sheet/section titles), S 17 px (tile titles, rows), body 15–16 px, small 13–14 px, micro 10–12 px (eyebrows, counters, pills).
+- **Eyebrow** (`.eyebrow`): Fredoka 600, 12 px, uppercase, letter-spacing 0.08em, `--ink-soft`. Used as a playful section label ("hey there", "how they're doing", "the controls", "your mischief").
+- **Pill / badge:** Fredoka 600, 12 px, 4×10 px padding, full radius, 2 px ink outline, accent fill with ink text, or `.pill-soft` (sunken + hairline), or `.pill-ghost` (transparent + hairline + soft text).
+- Numbers in counters use `font-variant-numeric: tabular-nums`.
+- Headings are never uppercase; eyebrows always are. Copy is sentence case.
+
+---
+
+## 4. Shape, line & depth
+
+| Element | Radius | Outline | Offset shadow |
+|---|---|---|---|
+| `.card` (settings sections, quiet containers) | 24 px | 2 px `--hairline` | none |
+| `.card-pop` (hero cards: status card, join card, empty states) | 24 px | 2 px `--pop-border` | `5px 5px 0 0 var(--pop-shadow)` |
+| `.card-pop-sm` (message rows, send tiles, notice cards, map preview, icon button) | 20–22 px | 2 px `--pop-border` | `3px 3px 0 0` (2px for small tiles) |
+| `.btn` | 16 px (14 small, 18 large) | 2 px `--pop-border` | `3px 3px 0` (2 small, 4 large); pressed → `translate(3px,3px)` + shadow removed |
+| `.pill` | 999 px | 2 px `--pop-border` (soft/ghost: hairline) | none |
+| `.input`, `.textarea` | 16 px | 2 px `--field-border` | `2px 2px 0` at 35 % ink |
+| `.sheet-panel` | 28 px top corners | 2 px `--pop-border` top/sides | none (sits over scrim) |
+| `.nav-dock-inner` | 999 px | 2 px `--pop-border` | `4px 4px 0 0` |
+| `.toast` | 999 px | 2 px `--pop-border` | `3px 3px 0 0` |
+| Icon tile (KindTile, status tiles) | 12–16 px | 2 px `--pop-border` | `2px 2px 0 0` |
+| Map frame | 22 px | 2 px `--pop-border` | `4px 4px 0 0` |
+
+- **Press physics:** every sticker button/tile translates by its shadow offset and loses the shadow on `:active`. Small message rows translate 2 px.
+- **Line weight is always 2 px** (ink icons 2 px; Pip & large illustrations 4–7 px in their own viewBox).
+- Shadows are **never blurred**; the only translucent layers are the sheet scrim and the "Preparing…" overlay on a chosen photo.
+- Icon buttons come in two flavours: bare `.icon-btn` (44×44, transparent until hover) and `.icon-btn.card-pop-sm` (same but with the card fill, outline and offset shadow — used for the recenter-map button and the partner header's Pip button).
+
+---
+
+## 5. Layout & spacing
+
+- Spacing unit 4 px; common steps 4 / 8 / 12 / 16 / 20 / 24 / 28 / 32.
+- **Screen column:** max-width **560 px**, centred, 20 px side padding (`.screen`).
+- **Page frame:** `.page-pad` = top `20px + env(safe-area-inset-top)`, bottom `118px + env(safe-area-inset-bottom)` so content clears the floating nav dock; bottom sheets add their own safe-area padding.
+- **Bottom nav dock:** fixed, centred, floats 12 px above the home indicator. Inner pill: 6 px padding, 4 px gap, items 82 px min-width × 52 px min-height, icon 22 px + 12 px Fredoka label, active item = coral accent fill + 2 px ink outline + 2 px offset shadow. Same four items for both roles: **Home · History · Map · Settings**. The Home item carries a coral count bubble (9+ capped) fed by the shared unread store.
+- **Sheets:** bottom sheet, max-width 560 px, max-height 92 dvh, scrolls internally, `28px` top radius, 44×5 px grip, title + close icon button, `Escape` closes, backdrop click closes, focus moves to the panel and returns to the trigger.
+- **Cards inside a page:** 16 px vertical gaps between major sections (status card → map preview → "Send something" → "Recently sent"), 12–14 px between rows.
+- **Touch targets:** ≥ 44 px for anything tappable (switches 64×36 track with 3 px padding, nav items 52 px, buttons 48 px, inputs 50 px).
+- **Safe areas:** `viewport-fit=cover`; page headers use `--ink` on paper so the iOS translucent status bar overlays cleanly; status-bar style is `black-translucent`.
+
+---
+
+## 6. Component catalogue (as built)
+
+| Component | File | Anatomy & rules |
+|---|---|---|
+| **Pip** | `components/Pip.svelte` | Props `size`, `pose: happy｜wink｜sleepy`, `soft`. 240×240 viewBox: coral disc → cream blob → cheeks → eyes/mouth → butter + cream sparkles. Used at 60–132 px. |
+| **Icon** | `components/Icon.svelte` | `name`, `size = 24`, `stroke = 2`. 40 hand-authored 24-grid icons (inbox, map-pin, settings, heart, bell, image, pencil, send, lock, battery, activity, check, x, plus, trash, copy, share, chevrons, refresh, wifi-off, alert, sparkle, camera, upload, clock, smartphone, log-out, shield, eye, eye-off, download, info, pause, play, home, link, eraser…). |
+| **BottomNav** | `components/BottomNav.svelte` | Same **three** items for both roles: **Home** (`/`, coral unread bubble; also active on `/map`, `/inbox`, `/sent`), **History** (`/history`), **Settings** (`/settings`); `aria-current="page"`; coral active accent. No Map tab — the live map is a page reached from Home/Settings (with a "‹ Home" back link on `/map`). |
+| **Latest strip** | Home (`+page.svelte`) | Directly under the header on Home (both roles, when ≥ 1 message): heading "Latest" + quiet "All messages ↓" jump button, then the 3 newest `MessageListItem` rows in a 10 px stack. One tap opens the detail sheet (marks incoming as read); sending prepends immediately. |
+| **History tiles** | `routes/(app)/history/+page.svelte` | Locket-style timeline: month headings (`.eyebrow`, e.g. "DECEMBER 2026") above a CSS grid of square tiles — 3 columns on phones, 4 from 520 px, 8 px gaps. Each tile is an `aspect-square` button with the thumbnail cropped (`object-cover`), 2 px ink border, 16 px radius, `2px 2px` offset shadow, press physics; overlays: coral unread dot (top-right) and a 24 px card-coloured map-pin badge (bottom-left) when located. No text on tiles — caption/meta live in the detail sheet. |
+| **Photo rail** | History Map tab (`+page.svelte` + `PhotoMap.svelte`) | Under the 56 dvh map: horizontal snap-scroll row of 152 px cards (4:3 thumb with ink border, "You/Sam · just now", caption, tabular coordinates), 10 px gap. Selected card (pin click) gets a coral border and scrolls into view; tapping a card opens the detail sheet. |
+| **Sheet** | `components/Sheet.svelte` | Modal dialog with scrim, grip, title, close button; body scroll locked; Escape + backdrop close. |
+| **Switch** | `components/Switch.svelte` | `<button role="switch">`, 64×36 track, 2 px ink outline, 26 px card knob sliding 28 px, track colour = tone accent when on / sunken when off, tone `sky` in settings, `coral` in the Notify composer, `sky` in the Picture composer. |
+| **KindTile** | `components/KindTile.svelte` | 46 px (38 small) rounded tile + icon: silent = butter/send, notify = coral/bell, picture = sky/image, drawing = mint/pencil. The colour system for messages in one glance. |
+| **MessageListItem** | `components/MessageListItem.svelte` | Sticker row for the shared thread (both roles, props `viewerRole`, `otherName`): KindTile + sender name ("You" / other name) + "· Kind" + coral unread dot when incoming and unread + clock time right; second line: snippet (bold ink when unread, soft otherwise; caption or "Sent a picture"/"Sent a drawing") with "✓ Read" / "Sent" on your own messages or a small sky map-pin marker when an incoming picture has a saved location. Whole row is a button. |
+| **MessageDetail** | `components/MessageDetail.svelte` | Sheet body (props `viewerRole`, `otherName`, `canDelete`, `ondelete`): header row (tile, kind, "from You/other · day · time"), framed image (ink border, 3 px shadow, max 58 dvh, `object-fit: contain`), caption italic soft when media present, optional **Saved location box** (sky map-pin tile, eyebrow "SAVED LOCATION", Fredoka coordinates, "From the photo's own GPS tags" or "From the sender's device location · ± N m", sky **Map ↗** button → OpenStreetMap in a new tab), state pills (Read + time / "Sent — not read yet" / Unread; Preview shown/hidden), "Save image" sticker button (download attribute), delete row separated by dashed divider — only for the owner (any message) or the sender. |
+| **StatusCard** | `components/StatusCard.svelte` | Hero `.card-pop` for **the other person** (both people see one on Home): eyebrow "how they're doing", their name 26 px, presence pill top-right (mint "Active now" with pulsing dot, or soft "Last seen …" with clock icon). Paused → dashed butter "Sharing is paused" banner ("They're not sharing their location or status right now."; no location, battery or HR shown). Active → last-known-spot row with sky map-pin tile + coords + "Updated X ago" (± accuracy if > 100 m) or "No location yet" / "It appears here once their app shares a position." → dashed divider → a full-width battery tile (butter battery icon, eyebrow + value, "—" when unknown). The heart-rate tile is *hidden for now* (backend field retained). |
+| **Composer** | `components/Composer.svelte` | Sheet titled "Send something", opened from Home's send tiles by either role. Four kind tabs in one row (short labels: Quiet / butter, Notify / coral, Picture / sky, Draw / mint) with icon above label; active tab is a filled sticker, inactive tabs are hairline cards. Tab bodies: **Quiet** textarea + hint "Arrives quietly — no notification." + counter · **Notify** textarea + "Buzzes their phone." + "Show text in notification" switch row + a lock-screen preview box ("ON THEIR LOCK SCREEN · <sender> · Sent you something 🙃" / the text, using the sender's real name) · **Picture** hidden file inputs (library + `capture="environment"` camera), Pip empty state ("Pick a picture to send" / "Private to the two of you · max 12 MB · you choose what happens to its location below" + Choose photo / Take photo), or preview frame with "Preparing…" overlay, "Choose again"/"Retake", optional caption input, "Show caption in notification" switch, plus the **location block** below (both before and after picking): sky switch "Save location with this picture" (default ON) + dynamic hint ("Found in the photo: 48.8500, 2.3500 — it will be saved with the picture." / "No location in the photo — your current location will be used when you send." / "Location data is stripped from this picture.") · **Draw** the `DrawingCanvas` component, optional caption input, "Show caption in notification" switch (off = "✏️ Sent you a drawing"). Error banner above the full-width primary Send button (`btn-primary btn-lg`, spinner + label: "Preparing photo…", "Finding location…", "Uploading…", "Sending…", "Send quietly / notification / picture / drawing"). |
+| **PhotoMap** | `components/PhotoMap.svelte` | History's picture map on the same **MapLibre GL + OpenFreeMap vector map**, reskinned to Sticker & Ink (22 px rounded 2 px-ink frame, hard shadow, `isolate`), dynamically imported only when the Map tab mounts. Markers are **precise photo pins**: `.photo-pin` is a 52×64 teardrop SVG anchored by its tip on the picture's coordinate (ink outline `--pop-border`, 2 px offset `--pop-shadow`) with a 30 px circular thumbnail (`media.thumbUrl`, 2 px ink ring) in its head; the selected pin gets a coral outline and scales 1.14× from the tip. Auto `fitMapPadded` (15 % per side + 64 px headroom, `maxZoom` 14) + a fit-all button; `onselect(photo)` fires when a pin is tapped (the page scrolls the matching photo-rail card into view). Occupies a 56 dvh (max 600 / min 340 px) box. Footer "Map data © OpenStreetMap contributors · Tiles by OpenFreeMap · …" |
+| **PushNotice** | `components/PushNotice.svelte` | Home card (both roles, hidden when push is granted/unavailable-with-nothing-to-say/offline): 44 px colour icon tile + Fredoka title + one paragraph + action. States: default → coral bell, "Get a buzz when they message you" + **Turn on notifications** (`btn-primary`, spinner "Turning on…"); denied → sunken bell "Notifications are blocked"; ios-install → butter bell "Add to Home Screen for notifications"; insecure → butter bell "Notifications need HTTPS"; needs-sw → sunken bell "Notifications need the installed app"; unsupported → sunken bell "This browser can't show notifications". |
+| **PushControls** | `components/PushControls.svelte` | Settings block (owner inside Devices & notifications with `onchanged` → refresh device list; partner inside Notifications): skeleton while checking; granted → "Notifications are on for this device" + **Send test** (`btn-primary`, spinner "Sending…"); default → "Turn on notifications here" + **Turn on**; ios-install → "Add to Home Screen to get notifications" + **Show me how** / **I've installed it**; denied → "Notifications are blocked in this browser"; insecure → "Notifications need HTTPS"; needs-sw → "Notifications need the installed app" + **Check again**; disabled/unsupported → dashed quiet notes. |
+| **DrawingCanvas** | `components/DrawingCanvas.svelte` | Header row "YOUR DOODLE" + Paper/Night pill toggle; square canvas (responsive, 1:1, 1000-unit logical space) in a 20 px rounded ink frame with a 3 px offset shadow and `touch-action: none`; fixed-colour empty hint ("Doodle something for them" / "Draw with your finger — they get it as a picture." — dark ink on Paper, white on Night, independent of theme); 7 round colour swatches (ink, coral, butter, mint, sky, cherry, white) with an ink ring so white is visible and a double-ring + scale on the selected swatch; tool row with **Eraser** (butter when active), **Undo**, **Clear** (quiet, disabled without ink). Exposes `clear()` and `exportPng(1024)`. The mint Draw tab/tile + "Doodle sent ✏️" toast complete the family. |
+| **MapView** | `components/MapView.svelte` + `client/map/mapkit.ts` | **MapLibre GL** map in a 22 px rounded 2 px-ink frame; only on `/map`; loads `mapkit.ts` + the bundled Sticker & Ink vector style (OpenFreeMap tiles/glyphs) dynamically, follows `prefers-color-scheme` (`setStyle`), attribution card bottom-left and zoom control bottom-right restyled as a sticker. Takes `layers` of **markers only** (`{ marker, theme, label }` — no polylines/tracks): each spot is a **teardrop pin** (`createLivePin`: 44×56 SVG, fill `var(--sky)` for You / `var(--coral)` for the other person, 2.5 px ink outline, cream halo + theme dot, hard shadow; `Marker anchor: 'bottom'`) whose tip lands on a small **ground dot** (11 px, ink ring, `anchor: 'center'`) at the exact coordinate, plus an accuracy circle drawn as a 72-point GeoJSON polygon (fill 0.16, 2 px line at 0.85) in an `accuracy` source re-added after every `style.load`. Initial frame and recenter use `fitMapPadded`: 15 % padding each side + pin-head headroom on top, `maxZoom` 15, single pin centred at z15. Recenter button floats top-right as `.icon-btn.card-pop-sm`. Empty overlay "No positions yet." |
+| **ToastHost / toasts** | `components/ToastHost.svelte`, `client/toast.svelte.ts` | Top-centre stack (max 3), pill toast with ink outline + offset shadow, success shows mint check bubble, error shows cherry alert bubble; auto-dismiss 2.6 s (4.2 s for errors). |
+| **UpdatePrompt** | `components/UpdatePrompt.svelte` + `client/update.svelte.ts` | Rendered in the root layout; shown only when `update.ready` (a new service worker took over an open page that is still running an older build). Fixed bottom-centre (`bottom: calc(92px + env(safe-area-inset-bottom))`, `z-70`, `pointer-events-none` wrapper / auto pill) so it sits above the bottom nav; butter-soft fill, 2 px ink outline, 20 px radius, hard shadow, 36 px sky refresh tile, Fredoka 15 px label, `btn-sm btn-primary` Reload, 44 px dismiss icon button. `role="status"` / `aria-live="polite"`. |
+| **Empty states** | inline | `.card-pop`/dashed containers with Pip + Fredoka title + one soft sentence + optional CTA. Sleeping Pip for nothing-yet/offline/no-locations; winking Pip for picture picker/history-empty/join; happy Pip for default. |
+| **Join layout** | `routes/join/**` | Centred column: Pip 132 px with pop-in → wordmark → soft tagline → `.card-pop` form card; butter + coral-soft sparkle doodles at the top corners; dead invite swaps Pip to sleepy and offers "Use another link". |
+| **Install / push notices** | Home, settings (`PushNotice`, `PushControls`) | Sticker-row cards with a 44 px coloured icon tile (butter smartphone for install, coral bell for push, sunken bell when denied), title, one short paragraph, and sticker/quiet buttons. Both roles see the same notices (push is available to both now). |
+
+### 6.1 Map skin — vector tiles in "Sticker & Ink"
+
+The maps use **MapLibre GL** with **OpenFreeMap vector tiles** (OpenMapTiles schema) and a style that lives in the repo: `src/lib/client/map/style-light.json` and `style-dark.json` (91 layers, generated from OpenFreeMap Liberty by `scripts/build-map-style.mjs` — `npm run map:style` — and recoloured to the tokens above). Light/dark switch follows `prefers-color-scheme`. Only Noto Sans Regular/Bold/Italic glyphs are fetched from OpenFreeMap; POI icons, shields, area patterns, rail hatches and 3D buildings are dropped so the map reads as a flat sticker backplate.
+
+| Map element | Light | Dark |
+|---|---|---|
+| Land / background | paper `#f8f1e2` | paper `#131118` |
+| Water / waterways | soft sky `#c9dcff` / `#8db4f7` | deep navy `#1c2a4a` / `#3d62a8` |
+| Parks / woods / grass | mint `#d9f4e3`, `#cdeedb`, `#e2f5e3` | dark mint `#17352c`, `#173229`, `#152c26` |
+| Buildings | warm cream `#ece0c9` with `#d9c7a8` outline | sunken `#262332` with `#353143` outline |
+| Main roads (motorway / primary–trunk) | coral `#ff8b7e` / butter `#ffd447`, **ink casing `#1f1b2d`** | coral `#ff8375` / butter `#ffd86b`, near-black casing `#07060b` |
+| Secondary / minor / service roads | white with warm tan casing | `#3a3648` / `#2e2b3b` / `#262332` with dark casing |
+| Labels | ink place names, soft road/water names, cream halo | light ink place names, soft road/water names, paper halo |
+| Pins | sky `#6b9bff` / coral `#ff6b5c` fill, ink outline, hard shadow, cream halo dot | same fills via `--sky`/`--coral` (dark variants), ink outline, black shadow |
+| Accuracy circle | theme colour, 16 % fill + 0.85 line | same |
+
+**Pin anatomy:** a teardrop with a pointed tip at the bottom centre (anchored `bottom`), outlined in ink with a 2 px offset hard shadow, a cream halo ring and a theme-coloured dot in the head, stuck into an 11 px ink-ringed ground dot that marks the exact coordinate. Photo pins swap the head dot for the picture thumbnail.
+
+**Framing:** every fit (`fitMapPadded`) pads 15 % of the container on left/right/bottom and at least the pin height + 10 px on top, with `maxZoom` 15 on the Live map and 14 on the History map; a single pin is centred. The zoom control keeps the sticker look (40 px buttons, 2 px ink border, 14 px radius, hard shadow; icons inverted in dark mode) and the attribution is a small card.
+
+---
+
+## 7. Motion
+
+| Motion | Spec |
+|---|---|
+| Button / tile press | `transform: translate(3px,3px)` + shadow → none, 100 ms ease-out |
+| Button hover | brightness 1.03 only (no lift) |
+| Sheet enter | `sheet-up`: translateY(28px)+opacity .6 → 0/1, 220 ms cubic-bezier(.2,.9,.3,1); backdrop fades 160 ms |
+| Toast enter | `toast-in`: translateY(-10px) scale(.97) → 0/1, 200 ms |
+| Pop-in (Pip / cards on join) | scale .96 → 1.01 → 1, 240 ms |
+| Active presence dot | slow opacity pulse (`pulse-soft`, 1.4 s) |
+| Skeletons | sunken blocks pulsing 1.4 s (no shimmer gradient) |
+| Spinners | 16 px ring, 3 px border, currentColor, spin |
+| Reduced motion | `prefers-reduced-motion: reduce` collapses all animation/transition durations to ~0 and disables smooth scrolling |
+
+No parallax, no page-transition choreography, no bouncing beyond the single 1.01 overshoot.
+
+---
+
+## 8. Iconography & illustration rules
+
+- All icons are inline SVG drawn on a 24 grid with 2 px strokes, round caps and round joins; no fills except tiny dots. No emoji as icons, no icon fonts, no external icon packages.
+- Doodles are allowed to have fills (sparkle butter/cream) and thicker joins, but keep ink outlines.
+- Pip appears at most once per screen region; never stretched, never rotated, never given extra facial detail.
+
+---
+
+## 9. Copy deck & tone
+
+**Rules:** short, friendly, a little cheeky; sentence case; contractions are fine; no exclamation-mark spam; errors say what to do next; never technical words like "token", "API", "subscription" in primary copy (Settings may say "notifications", "invite link", "this device").
+
+| Where | Copy |
+|---|---|
+| Wordmark / tagline | `annoy me` · "a tiny private place for two" |
+| Join card | "you're invited" · **"You've got an invite."** · "No account. No password. Pick a name for this device and you're in." · fields "Your name (optional)", "Name this device" · button **"Join"** · footer link "How installing works" |
+| Fresh install card (`/join`) | eyebrow "fresh start" · **"You're first. This is your account."** · "This install is just for two. Pick a name and name this device — you'll get a 24-hour invite link for your person right after." · fields "Your name", "Name this device" · button **"Create account & get invite link"** (heart icon) · footnote "After this, nobody can create another account here — your person joins with your invite link." · loading state "Checking this install…" · title "Set up · Annoy Me" |
+| Home invite card (until user two joins) | eyebrow "one more step" · **"Invite your person"** · "You're in. Send this one-time link to your person so they can join and pick their own name. It's valid for 24 hours." · link box "invite link · single use · expires in 24 h" + mono URL + **Copy link** / **Share…** · note "Shown only once. Lost it or it expired? Make a new link below — the newest link replaces the old one." · button **"Create 24-hour invite link"** / **"New invite link"** · when the URL is not in memory but a link is live: dashed note "**A link is already active** — it expires in N h. A link can only be shown once, so if you need to send it again, make a new one below." · toast "{name} joined! 🎉"; header reads "annoy your person" until they join |
+| Invite-link popup (Home `Sheet`, only while user two hasn't joined) | **"Your invite link expired"** · "The 24-hour link you made for your person has run out and they haven't joined yet. Make a new link and send it to them." — or **"Your invite link was replaced"** · "A newer invite link was created for your person, so the old one no longer works. Make a new link if you need to send it again — only the newest link works." · buttons **"Create a new 24-hour link"** (primary, link icon) + **"Not now"** (quiet) · footnote "Only the newest link works, and a link can only be shown once." |
+| Update banner (`UpdatePrompt`, prod only) | butter `.card-pop-sm` pill floating above the bottom nav: sky refresh tile + **"A new version is ready"** + coral **"Reload"** + quiet **×** dismiss; `toast-in` entrance |
+| Reset install (owner, Settings → Data & backups) | **"Start over"** · "Reset this install: the database and every picture are moved into a backup folder on the server, then the app starts fresh with no accounts. `.env` (including push keys) stays. Everyone is signed out and you create the first account again." · button **"Reset install…"** · sheet **"Reset this install?"** with the same explanation + field "Type RESET to confirm" + Cancel / **Reset install** · toast "Install reset — old data saved in backups/reset-…" |
+| Dead invite | **"This invite won't work"** · "Invites are single-use and expire after a day. Ask for a fresh link, or paste a newer one below." · "Use another link" |
+| Home header (both roles) | eyebrow "hey there" · **"annoy {other person's name}"** (the other person's display name from `me.partner` — same for both people) |
+| Status card (Home, both people — the other person's) | "how they're doing" · "Active now" / "Last seen 4 min ago" / "not seen yet" · "Last known spot" · "Updated 4 min ago" · "No location yet" / "It appears here once their app shares a position." · "Sharing is paused" → "They're not sharing their location or status right now." · "Battery" (heart-rate tile hidden for now) · offline/error: "Can't check on them right now" / "Couldn't load their status" |
+| Live-map preview card (Home, both people) | **"Open the live map"** · "Updated 4 min ago" / "Sharing is paused" / "No location yet" / "See where you both are" |
+| Send tiles (2×2 row-tiles, both roles) | **"Send something"** / "pick your weapon" · "Quiet note · no buzz" · "Notify · buzz their phone" · "Picture · share a moment" · "Draw · doodle for them" |
+| Composer | "Send something" · tabs "Quiet / Notify / Picture / Draw" · placeholders "a little nothing, just because…", "something that deserves a buzz…", "say something about it…", "say something about your masterpiece…" · hints "Arrives quietly — no notification.", "Buzzes their phone.", "Off = just "Sent you something".", "Off = "📷 Sent you a picture".", "Off = "✏️ Sent you a drawing"." · "On their lock screen" · "Pick a picture to send" / "Private to the two of you · max 12 MB · you choose what happens to its location below" · **location switch** "Save location with this picture" + hints "Location data is stripped from this picture." / "Found in the photo: 48.8500, 2.3500 — it will be saved with the picture." / "No location in the photo — your current location will be used when you send." / "No location in the photo, and this device can't share its location here — it will be sent without a location." · buttons "Choose photo", "Take photo", "Choose again", "Retake", "Send quietly", "Send notification", "Send picture", "Send drawing", "Finding location…" · toast "Couldn't get your location — sending the picture without it." |
+| Toasts | "Sent quietly 🤫" · "Sent — go annoy them 💥" · "Picture sent 📸" · "Doodle sent ✏️" · "Test sent — check your phone 🔔" · "Sharing updated" · "Location history deleted" · "Device removed" · "Invite link copied" · "Name saved" · "Deleted" · "Couldn't get your location — sending the picture without it." · "Notifications on — send a test from Settings" |
+| Latest / Home thread | **"Latest"** + "All messages ↓" · **"Messages"** + coral "{n} new" pill · "Everything you two send each other lands here." (offline: "Saved messages — reconnect to sync.") · "Mark all read" · empty: **"Nothing here yet"** / "Send the first note — quiet, loud, a picture or a doodle — and it will show up here." · "Load older" · footer "made for two · self-hosted with love" · order on Home for both: header → Latest → notifications notice → install card → other person's status card → "Open the live map" card → Send something → Messages |
+| Push notices | "Get a buzz when they message you" · "Turn on notifications on this device. Quiet notes stay quiet either way." · "Turn on notifications" · "Turning on…" · "Add to Home Screen for notifications" · "Notifications are blocked" · **"Notifications need HTTPS"** → "You're on a plain http:// address. Open the app from an https:// link (or localhost) to turn on push — on your local network, use a tunnel or the deployed site." · **"Notifications need the installed app"** → "The dev server has no service worker, so push can't be turned on here. Use the production build (npm run build && npm start) or the deployed https:// site." · "This browser can't show notifications" · Settings: "Notifications are on for this device" / "Buzzes arrive even when the app is closed." / "Turn on notifications here" / "Turn on" / "Send test" / "Add to Home Screen to get notifications" / "Show me how" / "I've installed it" / "Notifications are blocked in this browser" / "Check again" |
+| Draw tab | "YOUR DOODLE" · "Paper" / "Night" · "Doodle something for them" · "Draw with your finger — they get it as a picture." · swatch labels "Ink / Coral / Butter / Mint / Sky / Cherry / White brush" · "Eraser" · "Undo" · "Clear" · "Caption (optional)" / placeholder "say something about your masterpiece…" · "Show caption in notification" / "Off = "✏️ Sent you a drawing"." · button **"Send drawing"** · toast **"Doodle sent ✏️"** |
+| History | eyebrow "your memory wall" · **"History"** · "{n} pictures" pill · "Every picture you send each other, grouped by month — and pinned on a map whenever a location was saved." · tabs "Timeline" / "Map {located count}" · **Timeline:** month headings "November 2026" / "December 2026" (uppercase eyebrow) over a square-tile grid (no text on tiles; coral unread dot, small pin badge) · "Load older" · **Map:** "Tap a pin or a picture to open it." · rail cards "{You/name} · just now" + caption + "51.5000, -0.1200" · map (pins + rail + tab badge) shows only the newest {historyMapLimit} located pictures (default 30, Settings → History); footer "Map data © OpenStreetMap contributors · {located} of {total} pictures have a location", or "… · newest X of Y located pictures (change the limit in Settings)" when capped · empty: **"No pictures yet"** / "Send one from Home and it will live here — with its location, if you keep it." / "Send a picture" · map empty: **"No locations saved yet"** / "Switch on "Save location with this picture" when sending a photo — it uses the photo's own GPS, or your current location if the photo has none." · detail sheet title "Picture" · location box "SAVED LOCATION" · "From the photo's own GPS tags" / "From the sender's device location · ± 22 m" · **Map ↗** · delete confirm "Delete this picture for good?" |
+| Message detail sheet | title "Message" · "Picture / Notification / Quiet note / Drawing" · "from You / {name} · Today · 11:15 PM" · "SAVED LOCATION" · "Map ↗" · pills "Read 11:15 PM" / "Sent — not read yet" / "Unread" · "Preview shown" / "Preview hidden" · "Save image" · "Gone for good once deleted." · "Delete" |
+| Live map page | eyebrow "live location" · **"Live map"** · presence pill (other person) · "{name}'s last spot: 48.8600, 2.3600 · 20 min ago" / "{name} isn't sharing their location." / "No location from {name} yet." · legend "You · 2 min ago / off / no spot yet" · "{name} · 1 min ago / off / no spot yet" · request row: "Sends {name} a notification to share a fresh spot." + **"Request update!"** ("Sending…" → "Request sent", 15 s cooldown) · sharing card: "Sharing is on" / "Updates every 5 min while this app is open. {name} can see your location." / **"Share now"** / "Only while this app is open · {n} spots in the last 24 h." / paused: **"Your location is off"** / "{name} can't see your location. Turn it on in Settings → Sharing to share again." · "Sharing settings" · footer "Map data © OpenStreetMap contributors. Locations refresh only while each person's app is open." · toasts "Request sent" / "Couldn't send — {name} has notifications off." · no track chips, no filler |
+| Settings (one layout for both people) | eyebrow "the controls" · **"Settings"** + Pip · **Sharing** (own switches: "Off = nothing is collected or shared.", "Shown on {name}'s status card.", "Updated X ago", "Delete location history", "Open the live map") · **Notifications** (same intro + push controls: "Turn this on to get a buzz when {name} sends you something. Quiet notes never buzz. On iPhone, add the app to your Home Screen first.") · **Devices** ("Only the two of you, ever. Each person joins once; after that, links can only add a device to your own account — they never change a name or settings."; owner-only while unclaimed: coral "Invite {name}" / "A one-time link so they can join this server as your partner. They choose their own name. Once they join, this option disappears for good — nobody can create a second partner account." / **Create partner invite**; after claim: "**{name} has joined — the partner account is locked. Nobody can create another partner account.**"; device list "Yours"/"{name}" + "· this device" + push pills; "Add a device to your account" / "One-time link for another phone, tablet or browser. It only adds a device to your own account — it never renames you or changes settings, and it doesn't sign out your other devices." / **Create device link**; fresh card "FRESH PARTNER INVITE · SINGLE USE" / "FRESH DEVICE LINK · ADDS ONE DEVICE" + "expires in 24 h" + URL + **Copy link** + **Share…**; history rows "Partner invite" / "Owner invite" / "Your device link" / "Partner device link" + Used/Open/Expired) · **History** ("Photos on the map (1–100)" / "Only the newest photos with a location appear as pins on the History map." + number input + **Save**) · **Your name** ("Shown to {name} and on their notifications") · **Data & backups** · **Help & about** ("Install & notification help", "Live map & sharing status", version) · **Sign out on this device** + "Signing out ends this device's session. To come back, open a device link from another signed-in device (or ask the server admin for one)." |
+| Join — device link | eyebrow "you're already in" · **"Add this device."** · "This link adds this device to your account. It can't change your name or settings." · field "Name this device" · button **"Add this device"** (no "Your name" field). Person invite keeps "YOU'RE INVITED" / "You've got an invite." + "Your name (optional)" + **"Join"**; while the preview loads the button says "Checking link…" |
+| Help | **"Installing & notifications"** · "Annoy Me is a Progressive Web App — a website that installs like an app. No App Store, no accounts." · tabs "iPhone / Android / Computer" (with a tiny "you" tag on the detected one) · "Little emergencies" |
+| Offline | banner "Offline — showing saved data" · offline page **"You're offline"** / "Pip can't reach the server right now. Your messages are safe — reconnect and try again." / "Try again" |
+| 404 / error | **"Lost, are we?"** / "This page doesn't exist. Maybe Pip doodled over it." · **"Something went sideways"** / "An unexpected error happened. Give it another try in a moment." |
+
+Emoji currently in product copy: 🙃 💥 🤫 📸 🔔 🎉 🫶 📷 ✏️. Keep it to that flavour; never use emoji where an ink icon exists.
+
+---
+
+## 10. Screen compositions (hierarchy at a glance)
+
+```
+JOIN [/join/<code>]                     HOME [/] — partner (he is "Alex")
+┌ doodle ✦            doodle ✦ ┐       ┌ hey there                    [Pip] ┐
+│          ( Pip 132 )          │       │ annoy Alex                         │
+│          annoy me             │       │ Latest                  All messages ↓│
+│  ┌ card-pop ────────────────┐ │       │ [thumb] Alex · Picture ●    11:15  │
+│  │ YOU'RE INVITED           │ │       │   from the eiffel tower    Read  │
+│  │ You've got an invite.    │ │       │ [thumb] You · Picture        11:10  │
+│  │ [Your name        ]      │ │       │   london walk              Sent  │
+│  │ [Name this device ]      │ │       │ [bell]  You · Notification   11:05  │
+│  │ [♥ Join            ]     │ │       │   hey you 👋               Sent  │
+│  └──────────────────────────┘ │       │ [notifications notice if needed]   │
+│         How installing works  │       │ [install card if needed]           │
+└───────────────────────────────┘       │ ┌ card-pop StatusCard ──────────┐  │
+                                        │ │ how they're doing   [Active now] │  │
+HOME [/] — owner (she is "Sam")         │ │ ◉ Last known spot 48.86, 2.36 │  │
+┌ hey there                    [Pip] ┐  │ │ [Battery 78%]                 │  │
+│ annoy Sam                           │  │ └───────────────────────────────┘  │
+│ Latest                  All messages ↓│ │ [⌁ dotted route] Open the map   ›  │
+│ [thumb] Sam · Picture ●      11:15  │  │ Send something     pick your weapon│
+│   from the eiffel tower    Read     │  │ [Quiet] [Notify] [Picture] [Draw]  │
+│ [thumb] You · Picture        11:10  │  │ Messages              [2 new] [✓ all]│
+│   london walk              Read     │  │ Everything you two send each other │
+│ [bell]  Sam · Notification   11:05  │  │ TODAY                              │
+│   hey you 👋               Read     │  │ [bell] You · Notification   11:15  │
+│ [notifications notice if needed]    │  │   hey you 👋                 Sent  │
+│ [install card if needed]            │  │ [image] Alex · Picture  ●   11:15  │
+│ Send something     pick your weapon │  │   from the eiffel tower  Read   │
+│ [Quiet] [Notify] [Picture] [Draw]   │  │ ( Home  History  Settings )        │
+│ Messages              [2 new] [✓ all]│  └────────────────────────────────────┘
+│ Everything you two send each other  │
+│ TODAY                               │  NAV (both roles): Home · History · Settings
+│ [bell] You · Notification    11:15  │  The live map (/map, "Live map") is a page
+│   hey you 👋                  Sent  │  with a "‹ Home" back link, opened from the
+│ [image] Sam · Picture  ●     11:15  │  partner's map preview, the owner's "Your live
+│   from the eiffel tower     Read    │  map" card below Send something, or Settings.
+│ [► pin] Open the live map  Updated 2m  │  "Add this device." join variant has no name
+│ ( Home  History  Settings )         │  field and an "Add this device" button.
+└─────────────────────────────────────┘
+
+COMPOSER SHEET (both roles)             HISTORY [/history] — Timeline (Locket grid)
+┌ Send something                     ✕ ┐ ┌ YOUR MEMORY WALL   [6 pictures] ┐
+│ [Quiet] [Notify] [■ Picture ■] [Draw] │ │ History                        │
+│ ┌ preview frame (thumb) ───────────┐ │ │ Every picture you send each    │
+│ │            [photo]               │ │ │ other, grouped by month — and  │
+│ └──────────────────────────────────┘ │ │ pinned on a map whenever a     │
+│ [Choose again] [Retake]              │ │ location was saved.            │
+│ CAPTION (OPTIONAL) [say something…]  │ │ [■ Timeline ■] [ Map  4 ]      │
+│ ┌ Show caption in notification  (●)┐ │ │ DECEMBER 2026                  │
+│ └ Off = "📷 Sent you a picture".  ┘ │ │ [thumb●pin] [thumb] [thumb]    │
+│ ┌ Save location with this pic (●) ┐ │ │ [thumb]     [thumb●pin]        │
+│ │ Found in the photo: 48.8500,    │ │ │                                │
+│ │ 2.3500 — it will be saved…      │ │ │ NOVEMBER 2026                  │
+│ └─────────────────────────────────┘ │ │ [thumb]     [thumb]            │
+│ [ ➤ Send picture                 ]  │ │ [ Load older ]                 │
+└─────────────────────────────────────┘ │ ( Home  History  Settings )    │
+                                        └────────────────────────────────┘
+LIVE MAP [/map] (page, Home back link)  HISTORY → Map tab
+┌ ‹ Home             [Active now]     ┐ ┌ map frame ─ (MapLibre, isolated)┐
+│ LIVE LOCATION                       │ │  (pin)● Paris     (pin)●        │
+│ Live map                            │ │  thumbnail pins in heads,         │
+│ Sam's last spot: 48.8606, 2.3376    │ │  tips on the exact spots          │
+│ ┌ map frame (22px, ink 2px, 4px sh)┐│ │                    [+] [−]        │
+│ │   ●pin Sam            ●pin You   ││ │ OpenFreeMap © OpenMapTiles …     │
+│ │  15% padding each side, +heads   ││ └───────────────────────────────────┘
+│ │ OpenFreeMap © OpenMapTiles … [+] ││ Tap a pin or a picture to open it.
+│ └──────────────────────────────────┘│ ┌ [thumb] ─┐ ┌ [thumb] ─┐      │
+│ [You · 2 min ago] [Sam · 1 min ago] │ │ You · 2m  │ │ Sam · 5m  │ →    │
+│ Sends Sam a notification … [Request]│ │ london walk│ │ eiffel    │      │
+│ Sharing is on … [Share now]         │ │ 51.5,-0.12│ │ 48.85,2.35│      │
+│ ( Home  History  Settings )         │ │ Map data © OSM · Tiles by OpenFreeMap│
+└─────────────────────────────────────┘ └────────────────────────────────┘
+
+OWNER SETTINGS [/settings]               SHEET (Home message detail)
+┌ THE CONTROLS              his side ┐   ┌ Message                     ✕ ┐
+│ Settings                           │   │ [image] Picture               │
+│ ┌ Sharing          [Sharing active]┐│   │ from Alex · Today · 11:15 PM  │
+│ │ Location sharing          (●)  ││   │ ┌ full image frame ──────────┐│
+│ │ Open the live map          ○   ││   │ └────────────────────────────┘│
+│ │ Window  (6h) [24h] (48h) (7d)  ││   │ from the eiffel tower         │
+│ │ Share battery              (●)  ││   │ ┌ ◉ SAVED LOCATION  [Map ↗] ┐│
+│ └ Updated 2 min ago [Delete hist.]┘│   │ │ 48.8500, 2.3500            ││
+│  ◉ Open your live map              │   │ │ From the photo's own GPS…  ││
+│ Devices & notifications            │   │ └────────────────────────────┘│
+│  [Notifications are on …][Send test]│   │ [✓ Read 11:15 PM] [Preview …] │
+│  [Owner phone] [Her phone] …       │   │ [Save image]  [Delete]        │
+│ Invite & add devices               │   └───────────────────────────────┘
+│  "Sam has joined — the partner     │
+│   account is locked."              │   PARTNER SETTINGS: Your name · Your
+│  Add a device to your account      │   devices · Add a device (same own block,
+│  [Create device link]              │   fresh link card + history) · Notifications
+│  [fresh device link … Copy Share]  │   · Help & about · Sign out on this device
+│  Your device link · Partner device…│
+└────────────────────────────────────┘
+```
+```
+
+Every screen uses the same rhythm: eyebrow → page title (with a pill or action on the right) → one soft sentence → content cards → floating nav. Nothing is centred except join/error/empty moments.
+
+---
+
+## 11. Accessibility of the visual system
+
+- **Focus:** global `:focus-visible` 3 px solid `--focus` with 2 px offset (blue in light, butter in dark) — visible on paper, cards, accents and map chrome.
+- **Contrast:** every text/background pair in the token set passes 4.5 : 1 (§2.3). `--ink-soft` is never used below 11 px on tinted backgrounds without checking.
+- **Meaning not by colour alone:** unread = dot + bold text + "new" pill; presence = tint + label; paused = icon + text; push health = icon + label.
+- **Targets:** all tappable elements ≥ 44 px; switches 36 px tall inside a 64 px-wide control with generous row padding.
+- **Motion:** reduced-motion kills transforms/animations; nothing flashes more than 3 times per second (pulse is a slow opacity fade).
+- **Images:** every `<img>` has descriptive or empty alt; media is framed but never cropped (`object-fit: contain`); captions are real text below the image.
+- **Map:** the map container is labelled (`role="application" aria-label`); the same location facts are always available as text above/on the status card, so the map is never the only way to read them.
+- **Sheets:** `role="dialog" aria-modal="true"`, labelled by the sheet title, focus moved into the panel and returned on close, body scroll locked, Escape supported.
+- **Live regions:** toasts (`role="status"`), offline banner, saving/error banners (`role="alert"` for errors).
+
+---
+
+## 12. Implementation map
+
+| Token / asset | Where |
+|---|---|
+| Colour tokens, component classes, keyframes, MapLibre skin + pin styles | `src/app.css` (MapLibre structural CSS imported at the top) |
+| Vector map styles (Sticker & Ink light / dark) | `src/lib/client/map/style-light.json`, `style-dark.json` — generated by `scripts/build-map-style.mjs` (`npm run map:style`) |
+| Fonts | `@import '@fontsource-variable/fredoka'` in `src/app.css`; CSP `font-src 'self' data:` in `vite.config.ts` |
+| Icons | `src/lib/components/Icon.svelte` |
+| Mascot | `src/lib/components/Pip.svelte` |
+| Icons/app icon | `scripts/make-icons.mjs` → `static/icons/*` |
+| Manifest / theme colours | `static/manifest.webmanifest`, `src/app.html` |
+| Offline page | `static/offline.html` (same tokens, static, no scripts) |
+| First-run onboarding | `src/routes/join/+page.svelte` (state check → "You're first. This is your account." setup vs paste-link form); "Invite your person" card in `src/routes/(app)/+page.svelte` |
+| Reset install UI | `src/routes/(app)/settings/+page.svelte` ("Start over" block + `Sheet` with typed RESET confirmation); CLI `scripts/reset.mjs` (`npm run reset`) |
+| Fresh invite handoff | `src/lib/client/invites.svelte.ts` (`freshInvites` store + dev-only LAN URL rewrite) |
+| Update prompt | `src/routes/+layout.svelte` (`controllerchange` → `get-version` → `update.markReady()`, foreground `registration.update()`), `src/lib/client/update.svelte.ts`, `src/lib/components/UpdatePrompt.svelte`, `src/service-worker.ts` (`message` → `get-version`) |
+| Reference screens | `/`, `/history` (Timeline + Map), `/map`, `/settings`, `/help`, `/join`, `/join/<code>` (legacy `/inbox` and `/sent` are redirects only) |
+
+---
+
+## 13. Still open on the visual side
+
+- **Light-theme screenshots** have not been eyeballed on a device yet (the build was verified in dark mode); tokens are symmetric, so expect only minor tweaks (e.g. paper vs card contrast on status tiles).
+- **Real-device typography:** Fredoka Variable + system body should be checked on iOS Safari (safe areas, status bar tint with `black-translucent`).
+- **Drawing canvas:** shipped (M5b) — Paper/Night square canvas in the ink frame, round sticker colour swatches, sticker buttons for Eraser/Undo/Clear, mint Draw tab/tile. It was verified functionally on a LAN-http origin (synthetic pointer strokes → send → inbox); a real finger-drawing pass on a phone is part of the M7 device checklist.
+- **Notifications notices in dev/LAN:** the butter "Notifications need HTTPS" and sunken "Notifications need the installed app" cards use the standard notice layout; check their contrast in the light theme.
+- **Splash screen:** iOS uses `background_color #131118`; a light-mode splash would need an iOS media-specific startup image (optional polish).
+- **Haptics:** `navigator.vibrate(10)` on send/press is Android-only and not wired yet; add if it feels good on his phone.
+- **Symmetric pass (2026-12-26):** status card + live-map preview for both people ("how they're doing"), Live map with two coloured layers (sky = You, coral = the other person) and one shared sharing card, one Settings layout for both (Sharing · Notifications · Devices · Your name · Data & backups · Help & about), coral "Invite {name}" block only while the partner is unclaimed, and gender-neutral copy throughout. Verified in dark mode in the in-app browser for both people; light-theme device pass still open (above).
+- **Live map slimmed down (2026-12-26):** tracks/polylines gone; the map shows only the latest spots (You sky, the other person coral). New compact "Request update!" row (sky button) and shortened copy on the whole page (eyebrow "live location", "{name}'s last spot: …", legend, "Sharing is on / Your location is off" card, one-line footer). Settings → History card with "Photos on the map (1–100)" number input + Save; History Map footer/badge reflect the limit (default 30). Verified in dark mode in the in-app browser.
+- **Onboarding + reset pass (2026-12-26):** fresh-install card on `/join` ("You're first. This is your account." — coral Pip + `.card-pop`), Home "Invite your person" card (coral heart tile + butter link box with Copy / Share), and the owner "Start over" block + reset `Sheet` reuse the existing tokens, 2 px ink borders, hard shadows and button hierarchy (`btn-coral`, `btn-danger`). Verified in dark mode in the production build; light-theme eyeball still pending with the rest.
+- **Update + link-invalidation pass (2026-12-26):** the "A new version is ready" banner reuses the butter/sky sticker language and sits above the nav dock; the invite popup reuses `Sheet` with a primary coral action and a quiet alternative. Both verified in dark mode in the production build.
+- **Reciprocal + History pass (2026-12-25):** shared Home thread, History timeline (thumbnail cards, day labels), History Map (`.photo-pin` thumbnail pins with selected coral ring), location block in the composer (sky switch + hint under it) and the Saved location box in `MessageDetail` follow the existing Sticker & Ink rules (2 px ink outlines, offset shadows, ink-on-accent, sky = map/location, coral = sending/unread). Verified in the dark theme in the in-app browser; the light-theme device pass is still open (above).

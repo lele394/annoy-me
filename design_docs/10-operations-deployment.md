@@ -1,0 +1,339 @@
+# 10 — Operations & Deployment
+
+How to run it locally, deploy it, keep it alive, back it up and fix the usual problems. Examples assume Linux for production (Debian/Ubuntu-style paths) and Windows for local development.
+
+---
+
+## 1. Environments
+
+| | Local dev | Production |
+|---|---|---|
+| Machine | This Windows box (`C:\Users\leo\Downloads\gem-annoy-me`) | Home server / VPS he controls |
+| URL | `http://localhost:5173` (`npm run dev`) | `https://annoy.example.com` (placeholder) |
+| Node | v26.15.1 at `C:\Program Files\nodejs` (add to `PATH`; not on `PATH` by default) | Node 26 LTS (container or host install) |
+| Data | `./data/` (gitignored) | `${DATA_DIR}` = `/var/lib/annoy` |
+| Push | Disabled or test keys | Real VAPID keys, `PUSH_ENABLED=true` |
+| HTTPS | Plain HTTP is fine (secure-context APIs: `localhost` counts as secure) | Cloudflare edge TLS + Tunnel or Full (strict) to origin |
+| ntfy | off | off (v1); optional `push.example.com` later |
+
+> **Note:** Geolocation, service workers and Push require a secure context. `http://localhost` is accepted by browsers; a LAN IP like `http://192.168.x.x` is **not**. To test on a real phone before deploying, use a Cloudflare Tunnel / temporary HTTPS URL or deploy to production early (M3 acceptance needs a real phone).
+
+---
+
+## 2. Local development quickstart
+
+```powershell
+# Node is installed but not on PATH in fresh shells:
+$env:Path = "C:\Program Files\nodejs;$env:Path"
+
+cd C:\Users\leo\Downloads\gem-annoy-me
+npm install                 # once
+npm run setup               # creates .env (with VAPID keys), data/app.db, two empty accounts (nobody joined yet)
+npm run dev                 # http://localhost:5173 → "You're first. This is your account." → user one + 24 h invite link for user two
+```
+
+Other scripts: `npm run check` (svelte-check), `npm test` (Vitest), `npm run build`, `npm start` (`node build`), `npm run backup`, `npm run reset -- --yes` (move the data dir to `backups/reset-<stamp>/` and start fresh), `npm run push:reset`, `npm run map:style`, `node scripts/make-icons.mjs` (regenerate icons).
+
+**First run:** open the app (no invite needed). The first person creates user one on `/` → `/join` ("You're first. This is your account.") and immediately gets a 24-hour single-use invite link for user two on Home ("Invite your person" → Copy / Share). Send it; user two opens it, picks their own name and joins. After that both accounts are locked. `npm run invite -- --role owner|partner` remains the admin bootstrap/recovery path (person while unclaimed, device link afterwards).
+
+**Service worker & push in dev:** `npm run dev` intentionally runs **without** a service worker (Vite HMR modules cannot be evaluated inside a worker). To verify the installable PWA, offline page, push subscription and production CSP, use the production build:
+
+```powershell
+$env:ORIGIN = "http://localhost:3000"; $env:PORT = "3000"
+npm run build
+npm start
+```
+
+`NODE_ENV` defaults to production when unset, so `npm start` gets `__Host-session` cookies and HSTS automatically (browsers accept `__Host-` cookies on `http://localhost`). Real push delivery still needs a browser/device that actually grants the notification prompt (see M7 checklist).
+
+### Phone testing over your LAN (plain http, dev only)
+
+`npm run dev` runs `vite dev --host`, so the dev server listens on all interfaces (e.g. `http://192.168.1.10:5173`). `npm run invite -- --role owner` prints the usual `localhost` link **plus `http://<lan-ip>:5173/join/...` URLs for every non-internal IPv4 address** when `ORIGIN` points at localhost. On the phone, open the LAN link on the same Wi-Fi.
+
+- **Why it works without editing `.env`:** in development the CSRF guard accepts an `Origin` whose host matches the request's `Host` header, so the API works from `http://192.168.1.10:5173` even while `ORIGIN=http://localhost:5173`. An `ORIGIN` written as `http://0.0.0.0:5173` is normalised to `http://localhost:5173` in dev (it is a listen address, not openable in a browser) and is **rejected in production**. Production remains strict: only the exact `ORIGIN` is accepted (other origins get `403 forbidden` + a `csrf_rejected` warning log with both hosts).
+- **What does not work on plain-http LAN** (not a secure context): service worker/install/offline page (dev has none anyway), Web Push (Home shows "Notifications need HTTPS"), and **device geolocation** — so the picture composer's EXIF-first location still works (EXIF is read client-side), but when a photo has no GPS the device fallback returns nothing and the picture is sent without a location (toast "Couldn't get your location — sending the picture without it."). The live map shows the permission/unavailable hint. Cookies are the dev `session` cookie without `Secure`, so login/join works.
+- **What does work:** joining, Home (shared thread, composer, send tiles), sending notes/notifications/pictures/drawings in both directions (UUIDs fall back to `crypto.getRandomValues()`), picture location from EXIF GPS, History timeline + map pins, the live map *view*, settings, sign-out.
+- **For the full experience on a phone** use HTTPS: a Cloudflare Tunnel to the dev server is fine for testing push, or run the production build (`npm run build && npm start` with `ORIGIN` set to the https URL) on a server/tunnel.
+
+**Tests:** `tests/setup.ts` gives every test file its own temp `DATA_DIR`, so `npm test` never touches `data/`. On Windows, edit UTF-8 files with the editor tools or Node — PowerShell 5.1's `Get-Content`/`Set-Content` default to ANSI and corrupt em dashes/emoji.
+
+---
+
+## 3. Configuration (`.env`)
+
+Validated at boot by `src/lib/server/config.ts`; invalid/missing values abort startup with a readable message. `.env.example` documents every key.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `NODE_ENV` | `production` when unset | Vite dev sets `development`, tests set `test`. Production ⇒ `__Host-session` + `Secure` cookie, HSTS header. |
+| `PORT` | `3000` | adapter-node |
+| `HOST` | `127.0.0.1` | Bind loopback behind a tunnel/reverse proxy |
+| `ORIGIN` | `http://localhost:5173` in dev; required in prod | Exact public origin, e.g. `https://annoy.example.com`; used for invite URLs and the allowed `Origin`. Dev additionally accepts same-host origins (LAN testing) and treats a `0.0.0.0` host as `localhost`; prod rejects `0.0.0.0` and any non-matching origin |
+| `DATA_DIR` | `./data` | Holds `app.db` (+ `-wal`, `-shm`) and `uploads/` |
+| `BODY_SIZE_LIMIT` | `13M` | **adapter-node's own limit** (default 512 KB) — must cover the 12 MB media upload + multipart overhead |
+| ~~`SESSION_TTL_DAYS`~~ | — | **No longer used (ignored if still present).** Sessions never expire; they end only by sign-out, device removal or admin revoke. The cookie is re-issued for 400 days whenever the app is used after a day |
+| `LOCATION_RETENTION_DAYS` | `30` | Auto-purge window for `location_samples` |
+| `MESSAGE_RETENTION_COUNT` | `200` | Interaction log retention: keep only the newest N text interactions (quiet notes + notifications); pictures and drawings are saved forever and never count. `0` = keep every interaction. Enforced on every new message and by the hourly maintenance job (+ at boot) |
+| `PUSH_ENABLED` | `true` | Registers the Web Push provider |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | generated by `setup` | `npx web-push generate-vapid-keys` |
+| `VAPID_SUBJECT` | `mailto:<email>` or origin URL | Required by Web Push (Apple expects a valid URL/mailto) |
+| `NTFY_ENABLED` | `false` | Future optional provider |
+| `NTFY_URL` / `NTFY_TOKEN` / `NTFY_TOPIC` | — | ntfy base URL, access token, random topic |
+| `NTFY_ENVELOPE_KEYS` / `NTFY_ENVELOPE_ACTIVE_KID` | — | JSON map `{ "k1": "<b64url 32 bytes>" }` + active key id |
+| `LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` for the built-in JSON logger |
+| `BACKUP_DIR` | `./backups` | Where `npm run backup` sets (`backup-<stamp>/`) and reset sets (`reset-<stamp>/data/` + `manifest.json`, written by owner **Reset install** in the app and by `npm run reset`) go. Used by the server config and the scripts; set to `/var/backups/annoy` in production. Reset sets are never auto-pruned |
+| `OWNER_NAME` / `PARTNER_NAME` | `Me` / `Partner` | Only read by `npm run setup` when seeding the two accounts (neutral placeholders; the first person sets their own name at `/join`, user two on their invite link, editable later in Settings) |
+
+Secrets live only in `.env` (chmod 600 on the server); `.env` is gitignored.
+
+---
+
+## 4. Build & run
+
+### 4.1 Node process
+
+```bash
+npm ci
+npm run build          # outputs build/ (adapter-node)
+node build             # reads .env / environment; serves on 127.0.0.1:$PORT
+```
+Migrations run at boot inside a transaction; the job runner (push queue + retention) starts with the server. One process handles HTTP + workers — no external queue, cron or database service.
+
+### 4.2 systemd unit (VPS or home server)
+
+`/etc/systemd/system/annoy.service`:
+```ini
+[Unit]
+Description=Annoy Me (private PWA)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=annoy
+Group=annoy
+WorkingDirectory=/opt/annoy
+Environment=NODE_ENV=production
+Environment=BODY_SIZE_LIMIT=13M
+EnvironmentFile=/opt/annoy/.env
+ExecStart=/usr/bin/node build
+Restart=always
+RestartSec=3
+StateDirectory=annoy
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/annoy /var/backups/annoy
+
+[Install]
+WantedBy=multi-user.target
+```
+`systemctl enable --now annoy`, logs via `journalctl -u annoy -f`.
+
+### 4.3 Container (alternative)
+
+```dockerfile
+FROM node:26-bookworm-slim AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build && npm prune --omit=dev
+
+FROM node:26-bookworm-slim
+WORKDIR /app
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 DATA_DIR=/var/lib/annoy
+COPY --from=build /app/build ./build
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/package.json ./package.json
+COPY --from=build /app/scripts ./scripts
+USER node
+VOLUME /var/lib/annoy
+EXPOSE 3000
+CMD ["node", "build"]
+```
+`docker-compose.yml`: one service, `env_file: .env`, volume `annoy-data:/var/lib/annoy`, `restart: unless-stopped`, publish `127.0.0.1:3000:3000` only.
+
+### 4.4 Reaching the internet: Cloudflare
+
+**Option A — Cloudflare Tunnel (recommended for a home server).** `cloudflared tunnel create annoy` → config routes `annoy.example.com` → `http://127.0.0.1:3000` → run as a service. No inbound ports, no origin certificate to manage, Cloudflare terminates TLS. `ORIGIN=https://annoy.example.com`.
+
+**Option B — VPS + reverse proxy.** Caddy or Nginx on the VPS terminates Cloudflare→origin TLS (Cloudflare Origin Certificate + Authenticated Origin Pulls, or Let's Encrypt) and proxies to `127.0.0.1:3000`. Cloudflare SSL/TLS mode **Full (strict)**.
+
+**Cloudflare settings (both options):**
+- DNS: `annoy.example.com` proxied (orange cloud) or tunnel CNAME.
+- SSL/TLS: Full (strict); Always Use HTTPS on; HSTS on (`max-age=15552000; includeSubDomains`); minimum TLS 1.2.
+- Caching: default (Cloudflare does not cache HTML/JSON); add a Cache Rule **Bypass cache** for `/api/*` (and `/service-worker.js` so updates are picked up promptly). Do **not** enable "Cache Everything".
+- No WebSockets/Argo needed. The 524/read-timeout concern from the chat does not apply: every request is short.
+- Optional: a rate-limiting rule on `/api/v1/auth/redeem` as a second layer; avoid Bot Fight Mode challenges on `/api/*` (the app's own rate limits apply).
+- `ntfy` (future) uses its own record `push.example.com`, not proxied by the app's rules.
+
+---
+
+## 5. First production run
+
+```bash
+# on the server, as the app user
+cd /opt/annoy
+npm ci && npm run build
+# Set ORIGIN=https://annoy.example.com (+ DATA_DIR, BACKUP_DIR, VAPID_SUBJECT …) in .env BEFORE setup/start:
+npm run setup                     # creates .env if absent (adds VAPID keys), data dir, DB, two empty accounts; prints no secrets
+sudo systemctl start annoy
+# 1. Open https://annoy.example.com on the Android phone → "You're first. This is your account." → pick name + device → Create account & get invite link
+#    Home shows "Invite your person" with a 24-hour invite link → Copy / Share it privately
+# 2. Other phone: open the link in Safari → enter name + device → Join → Add to Home Screen → open the icon → notifications → Send test
+# (admin recovery / alternative bootstrap: npm run invite -- --role owner|partner [--kind person|device])
+```
+`ORIGIN` must be the exact public HTTPS origin (invite URLs, CSRF checks and cookies depend on it). `NODE_ENV` defaults to production for `node build`, so HSTS and `__Host-session` are on without extra env. Make sure `BODY_SIZE_LIMIT=13M` is set (systemd unit / compose) or picture uploads fail with 413.
+The CLI `invite` script generates links for the origin in `.env`; run it on the server (or pass `ORIGIN=… npm run invite -- --role partner` from anywhere that has the DB). It prints a **person** invite while the target account has never joined and a **device** link afterwards (`--kind person|device` overrides; `--kind person` on a joined account is refused). In-app, each person joins once; after that, each of you creates device links only for your **own** account in Settings (device links add a device and never change a name or settings). To recover a lost phone when no other device is signed in, run `npm run invite -- --role partner --kind device` (or omit `--kind` — it defaults to device once joined) on the server and open the link on the new phone. Links are single-use and valid for 24 h by default (`--hours`, max 168); only one unused person invite exists per account. Sessions never expire — sign out a lost device from Settings → Devices (or `DELETE /api/v1/devices/{id}`).
+
+**Launch smoke test:** both phones get a test notification → each person sends a Quiet note (no push, shows in both Home threads) and a Notify (push arrives on the other's closed PWA) → each replies from Home (push arrives on the other's installed app) → picture with the location toggle on (EXIF GPS or device fallback) shows "Saved location" in the detail sheet and a pin on History → Map; a picture with the toggle off has no location → both people's Home shows the other's status card ("how they're doing") + "Open the live map" → with each sharing location on, the Live map shows both latest-spot markers (You sky, the other person coral; no tracks) → tap **Request update!** on one phone: the other phone gets "Location request / *{name} has requested a location update*" and its spot refreshes (immediately if its app is open; on opening from the notification if closed) → pause sharing on one phone → the other's status card shows "Sharing is paused" within 30 s and their Live map drops that marker → "Share now" refreshes the spot → History → Map shows only the newest `historyMapLimit` located photos (default 30; change it in Settings → History) → both have the same Settings cards and the same Delete control on every message.
+
+**Upgrading an existing install:** restart the server so the new build and migrations are applied (`0002_photo_location.sql` adds `messages.photo_*` + index; `0003_pair_lock.sql` adds `users.claimed_at` (backfilled from existing devices/sessions), `invites.kind` (existing invites default to `person`) and sets `sessions.expires_at = 0` for never-expiring logins; `0004_symmetric_sharing.sql` adds the partner's own `sharing_settings` row so both people share location/battery with each other; `0005_history_map_limit.sql` adds `users.history_map_limit` (default 30 — the History map shows only the newest N located pictures, configurable in Settings → History). The vector-map round adds no migration: run `npm install` (pulls `maplibre-gl`, drops `leaflet`; the npm scripts no longer include Leaflet), rebuild, and restart; existing browsers pick up the new bundle on their next load (the new service worker precaches the MapLibre chunk + worker). `npm run map:style` is only needed if you want to regenerate the reskinned style from upstream OpenFreeMap. Existing notes beyond `MESSAGE_RETENTION_COUNT` (default 200) are pruned by the first maintenance tick after the upgrade; pictures/drawings are untouched. No client data reset is needed — existing sessions and push subscriptions keep working, and once a user has a device their account is already marked as joined (so no new person invites can be created for them). Do not keep an old build running against a migrated database: older code deleted sessions whose `expires_at` was in the past, which would now wipe the never-expiring sessions (`expires_at = 0`). Clients pick up the new bundle on their next load (the service worker activates the new `annoy-shell-<buildId>` cache). After the upgrade, both people's Home screens show the other person's status card + live-map preview and both devices start reporting presence/battery (and sampling location when their sharing is on).
+
+**Upgrading to the update-prompt + invite-popup build (2026-12-26, no migration):** code-only change — run `npm run build` and restart (no `npm install`, no schema migration). `Me.partner` gains `invite: { id, expiresAt } | null` (additive field) and `first-account` / `POST /invites` responses already carry `id`. Open apps will show the "A new version is ready" banner once the new worker takes over; clients pick up the rest on reload. Existing installs with both accounts claimed never see the invite popup.
+
+**Upgrading from the pre-onboarding build (2026-12-26, no migration):** code-only change — no `npm install` and no schema migration. Existing installs already have both accounts claimed, so `/auth/state` reports `firstAccountAvailable: false` and `/join` keeps showing the invite-link form; nothing about existing sessions, devices or invites changes. The new owner-only **Start over** block appears in Settings → Data & backups; `npm run reset -- --yes` is the CLI equivalent. `BACKUP_DIR` is read by the server config now (default `./backups`).
+
+---
+
+## 6. Data directory, backups & restore
+
+```text
+/var/lib/annoy/
+├─ app.db            # SQLite (WAL)
+├─ app.db-wal / -shm # transient
+└─ uploads/
+   └─ 2026/12/
+      ├─ med_<id>-full.webp
+      └─ med_<id>-thumb.webp
+```
+
+**Backup:** `npm run backup` (or `node scripts/backup.mjs`) writes a self-contained set `${BACKUP_DIR}/backup-YYYYMMDD-HHmmss/`:
+
+```text
+backup-20261226-033000/
+├─ app.db            # consistent online copy via node:sqlite backup() — safe while the server runs
+├─ uploads/…         # copy of DATA_DIR/uploads
+└─ manifest.json     # createdAt, pages copied, row counts (users, devices, messages, media, location_samples, heart_rate_samples), mediaFiles, appVersion
+```
+
+The script is not a daemon: schedule it with a systemd timer or cron (e.g. 03:30 daily) and keep `BACKUP_DIR` outside `DATA_DIR`. It prunes to the newest **14** backup sets automatically. Copy backups off the machine (rsync/scp to another device) — a backup on the same disk is not a backup.
+
+**Reset install (backup first, then start fresh):** two equivalent ways —
+
+- **In the app (owner / user one):** Settings → Data & backups → **Reset install…** → type `RESET` → **Reset install**. Safe while the server runs: the route checkpoints + closes its DB handle, moves the whole `DATA_DIR` into `${BACKUP_DIR}/reset-<stamp>/data/` (`app.db`, uploads and anything else in it), writes `manifest.json` (old row counts + media files), creates a fresh DB (migrations + two unclaimed placeholder accounts + default sharing) and rolls the move back if that fails. The response clears the cookie and the browser stops telemetry, wipes its local cache and lands on `/join` → "You're first. This is your account.". Other devices get `401` on their next call and are sent to `/join` too.
+- **On the server (CLI):** stop the app server first (Windows locks open files; on other systems a running server would keep writing to the moved DB), then `npm run reset -- --yes`. Without `--yes` it prints the plan and asks you to type `reset` (in a non-TTY it refuses). It moves `DATA_DIR` into `${BACKUP_DIR}/reset-<stamp>/data/` (same-volume rename, copy + delete across volumes), writes `manifest.json`, recreates `DATA_DIR` with a fresh DB + two unclaimed accounts and prints the backup path. Restart the server afterwards.
+
+Both leave `.env` (VAPID keys, ORIGIN, retention settings) untouched; browser push subscriptions remain and re-register on the next sign-in. **Reset sets are never pruned** by `npm run backup` (they are your pre-wipe snapshots). To undo a reset, stop the server, move `reset-…/data` back to `DATA_DIR`, restart (the old sessions become valid again).
+
+**Restore drill (do it in M7 and after any schema change):**
+1. Stop the service. 2. Move the current `${DATA_DIR}/app.db*` and `uploads/` aside. 3. Copy `backup-…/app.db` to `${DATA_DIR}/app.db` and `backup-…/uploads/` to `${DATA_DIR}/uploads`. 4. Start the service. 5. Verify `GET /api/v1/health`, sign in from a known device, open a picture message, and compare row counts with `manifest.json`. 6. Record the drill date.
+
+**Export (not built yet — deferred):** there is no `npm run export` command for now. To take your data out, copy or zip the data directory (`DATA_DIR`: `app.db` + `uploads/`) with the server stopped, or use a `npm run backup` set (`app.db`, `uploads/`, `manifest.json`). A dedicated export command is a later task.
+
+**Retention reminder:** backups can contain location samples that were deleted later; with 14 sets kept, a deleted sample can survive in older backups for a while. Settings → Data tells the owner this.
+
+---
+
+## 7. Monitoring & logs
+
+- `GET /api/v1/health` → `200 {status:"ok",time,version}`; point an uptime checker (or Cloudflare health check) at it. It does not expose DB state; use logs/disk checks for deeper monitoring.
+- Logs: single-line JSON from the built-in logger to stdout → journald/Docker logs. Fields: `t`, `level`, `msg` (`api`, `maintenance`, `push_job_failed`, `unhandled_api_error`, …), plus method, path (no query string), status, ms, role, sanitised error code. **Never** tokens, cookies, message text, coordinates, invite codes or push endpoints — call sites only pass explicit safe fields.
+- Disk: watch `${DATA_DIR}` (pictures dominate), `${BACKUP_DIR}` and journald size. Settings → Data explains retention/backups.
+- Push health: Settings → Devices & notifications shows "Notifications on" / "No push here" / "Push failing: <last_error>"; worker failures log `push_job_failed` with job id, message seq, code and attempt.
+- No metrics stack, no Sentry, no external logging service (privacy + simplicity).
+
+---
+
+## 8. Updates & migrations
+
+```bash
+cd /opt/annoy
+git fetch --tags && git checkout v1.x.y
+npm ci
+npm run backup                 # always before an update that has migrations
+npm run build
+sudo systemctl restart annoy
+curl -fsS https://annoy.example.com/api/v1/health
+```
+- Migrations are forward-only SQL files applied at boot in a transaction; never edit an applied file; test migrations against a copy of the production DB in M7.
+- **Rollback:** stop → check out the previous tag → `npm ci && npm run build` → if the new release had migrations, restore the pre-update backup first (old code may not understand new schema) → start → health check. PWA clients pick up new assets on next load (`controllerchange` prompt / auto-reload).
+- VAPID rotation: see [08 §10](./08-security-privacy.md#10-incident-runbook-quick-reference).
+
+---
+
+## 9. Optional: self-hosted ntfy (future)
+
+Only when the ntfy add-on is implemented (not v1). Sketch:
+
+```yaml
+# docker-compose addition on push.example.com
+ntfy:
+  image: binwiederhier/ntfy
+  command: serve
+  environment:
+    NTFY_BASE_URL: https://push.example.com
+    NTFY_LISTEN_HTTP: 127.0.0.1:2586
+    NTFY_BEHIND_PROXY: "true"
+    NTFY_AUTH_DEFAULT_ACCESS: deny-all
+    NTFY_CACHE_DURATION: 12h
+    NTFY_CACHE_FILE: /var/lib/ntfy/cache.db
+    NTFY_AUTH_FILE: /var/lib/ntfy/user.db
+  volumes: [ "ntfy-data:/var/lib/ntfy" ]
+  ports: [ "127.0.0.1:2586:2586" ]
+```
+Then: reverse proxy/Tunnel for `push.example.com`, create user + access token (`ntfy user add`, `ntfy token add`), set `NTFY_*` env on the app server, install the ntfy Android app on his phone, subscribe to the random topic with instant delivery. Measure battery over a normal day (the chat's 0–1 %/17 h figure is the ntfy author's own measurement, not a guarantee).
+
+---
+
+## 10. Runbook: common problems
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `node`/`npm` not recognized (dev) | Node dir not on PATH | `$env:Path = "C:\Program Files\nodejs;$env:Path"` or add it permanently |
+| App starts then exits: config error | Missing `ORIGIN`/VAPID keys | Fill `.env` per `.env.example`; the log names the variable |
+| `POST /media` → 413 | adapter-node body limit | Set `BODY_SIZE_LIMIT=13M` in env |
+| "Request rejected as cross-origin" (403) | `Origin` ≠ `ORIGIN`: wrong host/port (www vs apex, http vs https, `localhost` vs `192.168.x.x`, `0.0.0.0`, or a proxy host). Production only accepts the exact `ORIGIN`. | Set `ORIGIN` to the exact public URL and restart. In **dev** any origin with the same host as the request works — use the LAN links `npm run invite` prints, and don't set `ORIGIN` to `0.0.0.0`. The `csrf_rejected` log line shows `originHost` and `requestHost`. |
+| "Notifications need HTTPS" notice | Page opened over plain `http://<lan-ip>` (not a secure context) | Expected — push/geolocation/SW need HTTPS. Use a Cloudflare Tunnel or the deployed https site. |
+| 524 from Cloudflare | A request is somehow long (shouldn't happen) or origin is down | Check the server is running/reachable from `cloudflared`/proxy; all app requests are short by design |
+| No push on Android | Notifications not granted / subscription missing / Chrome restricted | Home notice or Settings → Notifications: turn on push, Send test; Chrome site settings → Notifications → Allow; battery unrestricted for Chrome/app |
+| No push on iPhone | Not installed to Home Screen, iOS < 16.4, permission not granted from a tap | Install via Safari Share → Add to Home Screen, reopen from icon, enable notifications from a tap (Home notice or Settings → Notifications), check iOS Settings → Notifications |
+| Owner sends from Home but she gets no push | Partner has no push subscription (plain Safari tab / not installed / notifications not enabled), or the message is a Quiet note | Check Home shows "Notifications are on" (no notice) on her installed app; Settings → Notifications → Send test; silent notes never push |
+| Picture saved with no location | Toggle was off, or the photo had no EXIF GPS and the browser had no geolocation (plain-http LAN, permission denied, timeout) | Expected — the hint under the switch and the toast "Couldn't get your location — sending the picture without it." say so. Use HTTPS for device geolocation, or a photo that carries GPS tags |
+| History map is empty but the timeline has pictures | Pictures were sent without a location | Expected — the map footer says "0 of N pictures have a location"; toggle "Save location with this picture" on when sending |
+| Old `/inbox` or `/sent` bookmark | Inbox/Sent were merged into Home | They redirect to `/?m=<seq>` / `/`; update the bookmark (notification links already use `/?m=<seq>`) |
+| Reset install fails: "Could not move the data directory into the backup (is another process using it?)" | `npm run reset` while the app server still holds the data directory (Windows locks open files) | Nothing was changed: stop the server and run `npm run reset -- --yes` again — or use Settings → Data & backups → **Reset install…** inside the running app (it closes its own DB handle safely) |
+| "A new version is ready" banner on an open app | A new build's service worker took over this page (the page was still running the previous build) | Tap **Reload** — or dismiss and reload later. If the banner never appears after a deploy on an app left open for hours, bring it to the foreground (the layout checks `registration.update()` on return, max once per 30 min) or reload once |
+| Home popped "Your invite link expired" / "Your invite link was replaced" | The 24-hour person link ran out, or a newer invite link for the same account was created (another device, the CLI, or after a reload), which deletes the older unused link | Expected — only the newest link works. Tap **Create a new 24-hour link** in the popup and send the new URL. If user two already joined, the popup never shows (the card is gone) |
+| `/join` no longer offers "You're first" / someone else took the first account | An account already exists (both claimed, or one joined first via a CLI link) | That is the pair lock: open your invite link, or on the server run `npm run invite -- --role owner|partner` (a person invite only while both are unclaimed; a device link once joined). To start completely over, **Reset install** |
+| An old invite link says "This invite won't work" after a reset | The reset created a new database — old invite codes are gone (kept only inside the backup) | Open `/join` and create the first account → new 24-hour link; or `npm run invite` on the server |
+| Want to wipe test data but keep the install | — | Use a throwaway `DATA_DIR` (and `BACKUP_DIR`) for tests, or delete single messages in the app; **Reset install** is the supported full wipe and always writes a backup first |
+| Push jobs failing `unauthorized` | VAPID keys/subject wrong or rotated | Fix env, restart, `npm run push:reset`, clients resubscribe on next launch |
+| Subscriptions disabled (`gone`) | PWA uninstalled / browser data cleared | Client re-registers automatically on next launch; otherwise open app → Settings → enable notifications |
+| Location not updating | Owner's PWA not open/visible, permission denied, GPS timeout, sharing off | UI states explain; check Chrome location permission; keep the app open; tap "Share now" |
+| `Referrer-Policy` changed to `same-origin` / `no-referrer` | The origin-only referrer privacy property from DR-09 is lost (earlier OSM raster tiles also returned 403 without a Referer; the OpenFreeMap vector map itself does not require one) | Keep `Referrer-Policy: strict-origin-when-cross-origin` in `hooks.server.ts`; don't switch it to `no-referrer`/`same-origin` ([13 DR-09](./13-design-review.md)) |
+| Map shows no basemap (pins still visible on a plain background) | CSP or network blocking `tiles.openfreemap.org`, WebGL unavailable/blocked, or the MapLibre worker asset failed | Verify CSP `connect-src https://tiles.openfreemap.org` and `worker-src 'self'`; the browser needs WebGL2; check the console for worker/tile errors and any ad-blocker/DNS block; tiles are third-party (OpenFreeMap) — the rest of the app works without them |
+| Map style looks wrong / layered oddly after an upgrade | Stale service worker cache or an old build | Reload twice (the new `annoy-shell-<buildId>` cache activates), confirm `node build` was restarted, and re-run `npm run build` if the map chunk/worker asset is missing |
+| Old quiet notes or notifications disappeared | Interaction retention: only the newest `MESSAGE_RETENTION_COUNT` text interactions are kept (default 200; `0` = keep all). Pictures and drawings are never pruned | Expected. Change `MESSAGE_RETENTION_COUNT` in `.env` and restart; the hourly maintenance tick (and every new message) applies the new limit |
+| Headings look like the wrong (system) font in prod | CSP blocking `data:` fonts (Vite inlines Fredoka subsets) | Keep `'font-src': ['self', 'data:']` in `vite.config.ts` CSP ([13 DR-12](./13-design-review.md)) |
+| "Turn on notifications" spins forever / sign-out hangs | No service worker registered (dev mode) or a browser that never resolves the permission prompt | Use the production build for notifications; buttons time out after 20 s and reset with an error |
+| `npm run dev` shows no service worker / no offline page | Expected — SW is registered only in production builds | Test PWA behaviour with `npm run build && npm start` |
+| A person's marker isn't on the Live map | Their Location sharing is off (paused), they never shared a spot, or geolocation failed (needs HTTPS/localhost + permission) | Expected; the map says "{name} isn't sharing their location." or "No location from {name} yet." Ask them to turn on Settings → Sharing or press **Request update!** |
+| Request update! does nothing on the other phone | Their app is closed or notifications are off; or push isn't configured (`400 push_disabled` → "Notifications are not set up on this server.") | The toast says "Couldn't send — {name} has notifications off." when they have no subscription. When the push arrives the other app samples only if it is open (or when they tap the notification to open it) and their location sharing is on. Requests are rate-limited to 5/min |
+| History map shows fewer photos than the timeline | The History map only shows the newest `historyMapLimit` located photos (default 30, per person) | Change Settings → History → "Photos on the map (1–100)" and Save; the footer says "newest X of Y located pictures (change the limit in Settings)" |
+| The other person's status card shows "No location yet" / battery "—" even though they are online | They haven't sent a location spot yet (sharing off on their device, permission denied, or plain-http LAN where geolocation is unavailable), or their browser doesn't expose battery | Both people share the same way — check Settings → Sharing on that person's device; on plain-http LAN only messaging/maps/picture-EXIF work, not device geolocation. Battery needs `navigator.getBattery()` (e.g. Android Chrome) |
+| After upgrading, the partner's status card or sharing switches look missing on the other phone | The other phone is still running the old bundle | Reload / reopen the app so the new service worker (`annoy-shell-<buildId>`) takes over; both people now have the same status card, live map and Settings cards |
+| Status card says "Sharing is paused" for the other person | That person turned their own Location sharing off (or paused it) | Their choice; ask them to turn it on in Settings → Sharing. The owner's own sharing switches no longer control the partner's card |
+| Partner removed the Home Screen icon → signed out | iOS clears Home Screen web app storage on removal | She creates a device link from Settings → Add a device on another signed-in device; if none, run `npm run invite -- --role partner` on the server (after she joined it prints a **device** link — person invites are locked). Remove the old device if it is still listed |
+| "… has already joined. You can only create links to add devices to your own account." (409) | Trying to invite the partner again after she joined — person invites are one-time, ever | Expected. Create a device link for your own account, or use the server CLI for a recovery device link on her account |
+| "You can only create device links for your own account." (403) | Someone tried to mint a device link for the other person's account via the API | Expected. Device links for the other account come only from that person (or the server CLI) |
+| Left device stays signed in forever | Sessions never expire by design | Settings → Devices (owner: all devices; partner: Your devices) → remove the device; it is rejected on the very next request. Signing out on the device also works |
+| `npm run invite -- --role partner --kind person` exits with "already joined" | Person invites are locked once the person has joined | Use the default (device link) or `--kind device` |
+| Old `/map` tab is gone | The live map is now a page | Open it from Home ("Open the map" / "Your live map") or Settings → Sharing → "Open your live map"; the bottom nav is Home · History · Settings |
+| Forgot owner access / new phone | Owner invite needed on the new device | `npm run invite -- --role owner` on the server, redeem on the new phone, remove old device later |
+| Disk filling up | Pictures / backups | Check Settings → Data; prune old backups; location samples don't matter (tiny, auto-purged) |
+| Lost phone | | Settings → Devices → Remove device; rotate ntfy token if used |
+| Database locked | Another process holding a long write / antivirus on Windows dev | Single process only; `busy_timeout`; in dev stop second `npm run dev` instance; move project out of cloud-synced folders |
+| Service worker serves stale app | Old cache | Every build has a new `__BUILD_ID__` → new `annoy-shell-<id>` cache; old caches are deleted on `activate`. Hard-reload once; verify `/service-worker.js` is not cached by Cloudflare (Bypass cache rule) |

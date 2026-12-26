@@ -1,0 +1,62 @@
+import { logger } from './logger';
+import { db } from './db';
+import { cleanupOrphanMedia } from './services/media';
+import { pruneOldInteractions } from './services/messages';
+import { processPushJobs } from './services/push';
+import { purgeLocationRetention } from './services/telemetry';
+
+const FIVE_SECONDS = 5_000;
+const ONE_HOUR = 60 * 60 * 1000;
+const ONE_DAY = 24 * ONE_HOUR;
+
+let started = false;
+
+async function pushTick(): Promise<void> {
+	try {
+		await processPushJobs();
+	} catch (err) {
+		logger.error('push_tick_failed', { error: (err as Error).message });
+	}
+}
+
+async function maintenanceTick(): Promise<void> {
+	try {
+		const now = Date.now();
+		const database = db();
+		const purgedLocations = purgeLocationRetention(now);
+		const prunedInteractions = pruneOldInteractions();
+		const purgedMedia = await cleanupOrphanMedia(now);
+		const prunedJobs = database
+			.prepare(
+				"DELETE FROM push_jobs WHERE status IN ('sent', 'failed', 'cancelled') AND created_at < ?"
+			)
+			.run(now - 30 * ONE_DAY);
+		database.prepare('DELETE FROM invites WHERE expires_at < ?').run(now - 7 * ONE_DAY);
+		// Sessions never expire; only revoked ones are cleaned up after 30 days.
+		database
+			.prepare('DELETE FROM sessions WHERE revoked_at IS NOT NULL AND revoked_at < ?')
+			.run(now - 30 * ONE_DAY);
+		if (purgedLocations || prunedInteractions > 0 || purgedMedia || Number(prunedJobs.changes) > 0) {
+			logger.info('maintenance', {
+				purgedLocations,
+				prunedInteractions,
+				purgedMedia,
+				prunedJobs: Number(prunedJobs.changes)
+			});
+		}
+	} catch (err) {
+		logger.error('maintenance_failed', { error: (err as Error).message });
+	}
+}
+
+/** Start the in-process workers (push queue + retention). Idempotent. */
+export function startJobs(): void {
+	if (started) return;
+	started = true;
+	const pushTimer = setInterval(() => void pushTick(), FIVE_SECONDS);
+	const maintenanceTimer = setInterval(() => void maintenanceTick(), ONE_HOUR);
+	pushTimer.unref?.();
+	maintenanceTimer.unref?.();
+	void pushTick();
+	void maintenanceTick();
+}

@@ -1,0 +1,383 @@
+import { config } from '../config';
+import { db, tx, type Db } from '../db';
+import { ApiError } from '../http';
+import { LIMITS } from '#lib/shared/constants.ts';
+import type {
+	Message,
+	MessageKind,
+	MessagesResponse,
+	PhotoLocation,
+	PhotoLocationSource,
+	Role
+} from '#lib/shared/types.ts';
+import type { AuthContext } from './auth.ts';
+import { deleteMediaIfUnreferenced, getMediaRow, mediaApiFromRow } from './media.ts';
+import { enqueuePushJobs } from './push.ts';
+
+const DRAWING_ENABLED = true;
+
+/** Message kinds that are images (saved with media): kept forever, never counted by the interaction retention. */
+export const IMAGE_KINDS: readonly MessageKind[] = ['picture', 'drawing'];
+/** Message kinds that are plain interactions (quiet notes + notifications): capped by MESSAGE_RETENTION_COUNT. */
+export const TEXT_KINDS: readonly MessageKind[] = ['silent', 'notify'];
+
+/**
+ * Interaction-log retention: keep only the newest `limit` text interactions (silent notes + notify
+ * messages). Pictures and drawings are saved forever and are never pruned or counted.
+ * `limit <= 0` disables pruning. Returns how many rows were deleted.
+ */
+export function pruneOldInteractions(
+	database: Db = db(),
+	limit: number = config.messageRetentionCount
+): number {
+	if (limit <= 0) return 0;
+	const result = database
+		.prepare(
+			`DELETE FROM messages
+			 WHERE kind IN ('silent', 'notify')
+			   AND seq NOT IN (
+			     SELECT seq FROM messages WHERE kind IN ('silent', 'notify') ORDER BY seq DESC LIMIT ?
+			   )`
+		)
+		.run(limit);
+	return Number(result.changes);
+}
+
+interface MessageRow {
+	seq: number;
+	client_id: string;
+	sender_id: string;
+	sender_role: Role;
+	kind: MessageKind;
+	body: string | null;
+	media_id: string | null;
+	preview: number;
+	created_at: number;
+	read_at: number | null;
+	photo_lat: number | null;
+	photo_lon: number | null;
+	photo_accuracy_m: number | null;
+	photo_location_source: PhotoLocationSource | null;
+}
+
+const SELECT_MESSAGE = `
+	SELECT m.seq, m.client_id, m.sender_id, u.role AS sender_role, m.kind, m.body,
+	       m.media_id, m.preview, m.created_at, m.read_at,
+	       m.photo_lat, m.photo_lon, m.photo_accuracy_m, m.photo_location_source
+	FROM messages m JOIN users u ON u.id = m.sender_id`;
+
+function rowToLocation(row: MessageRow): PhotoLocation | null {
+	if (row.photo_lat === null || row.photo_lon === null) return null;
+	return {
+		lat: row.photo_lat,
+		lon: row.photo_lon,
+		accuracyM: row.photo_accuracy_m,
+		source: row.photo_location_source === 'exif' ? 'exif' : 'device'
+	};
+}
+
+function rowToMessage(row: MessageRow): Message {
+	let media = null;
+	if (row.media_id) {
+		const mediaRow = getMediaRow(row.media_id);
+		if (mediaRow) media = mediaApiFromRow(mediaRow);
+	}
+	return {
+		seq: row.seq,
+		clientId: row.client_id,
+		sender: row.sender_role,
+		kind: row.kind,
+		body: row.body,
+		media,
+		preview: row.preview === 1,
+		createdAt: new Date(row.created_at).toISOString(),
+		readAt: row.read_at !== null ? new Date(row.read_at).toISOString() : null,
+		location: rowToLocation(row)
+	};
+}
+
+function getMessageRow(seq: number): MessageRow | undefined {
+	return db().prepare(`${SELECT_MESSAGE} WHERE m.seq = ?`).get(seq) as MessageRow | undefined;
+}
+
+/** Unread = messages from the other person that this user has not read yet. */
+export function getUnreadCount(userId: string): number {
+	const row = db()
+		.prepare('SELECT COUNT(*) AS n FROM messages WHERE sender_id != ? AND read_at IS NULL')
+		.get(userId) as { n: number };
+	return row.n;
+}
+
+function latestSeq(): number {
+	const row = db().prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM messages').get() as { m: number };
+	return row.m;
+}
+
+export interface MessageListQuery {
+	after?: number;
+	before?: number;
+	limit: number;
+}
+
+/**
+ * The thread is shared: both people see every message (reciprocal chat).
+ * `after` = live sync cursor, `before` = older page, neither = newest page.
+ */
+export function listMessages(auth: AuthContext, query: MessageListQuery): MessagesResponse {
+	const { after, before, limit } = query;
+	if (after !== undefined && before !== undefined) {
+		throw new ApiError(400, 'validation_error', 'Do not combine "after" and "before".');
+	}
+
+	let rows: MessageRow[];
+	let hasMore = false;
+	if (after !== undefined) {
+		rows = db()
+			.prepare(`${SELECT_MESSAGE} WHERE m.seq > ? ORDER BY m.seq ASC LIMIT ?`)
+			.all(after, limit + 1) as unknown as MessageRow[];
+		hasMore = rows.length > limit;
+		rows = rows.slice(0, limit);
+	} else if (before !== undefined) {
+		rows = db()
+			.prepare(`${SELECT_MESSAGE} WHERE m.seq < ? ORDER BY m.seq DESC LIMIT ?`)
+			.all(before, limit + 1) as unknown as MessageRow[];
+		hasMore = rows.length > limit;
+		rows = rows.slice(0, limit).reverse();
+	} else {
+		rows = db()
+			.prepare(`${SELECT_MESSAGE} ORDER BY m.seq DESC LIMIT ?`)
+			.all(limit + 1) as unknown as MessageRow[];
+		hasMore = rows.length > limit;
+		rows = rows.slice(0, limit).reverse();
+	}
+	return {
+		messages: rows.map(rowToMessage),
+		hasMore,
+		latestSeq: latestSeq(),
+		unreadCount: getUnreadCount(auth.user.id),
+		serverTime: new Date().toISOString()
+	};
+}
+
+export function getMessageFor(auth: AuthContext, seq: number): Message | null {
+	void auth;
+	const row = getMessageRow(seq);
+	return row ? rowToMessage(row) : null;
+}
+
+export interface CreateMessageInput {
+	clientId: string;
+	kind: MessageKind;
+	body?: string | null;
+	mediaId?: string | null;
+	preview?: boolean;
+	location?: {
+		lat: number;
+		lon: number;
+		accuracyM?: number | null;
+		source: PhotoLocationSource;
+	} | null;
+}
+
+export interface CreateMessageResult {
+	message: Message;
+	replayed: boolean;
+}
+
+function validateMessageInput(auth: AuthContext, input: CreateMessageInput) {
+	const isOwner = auth.user.role === 'owner';
+	if (input.kind === 'drawing' && !DRAWING_ENABLED) {
+		throw new ApiError(400, 'validation_error', 'Drawings are not available yet.');
+	}
+	const trimmedBody = (input.body ?? '').trim();
+	const mediaId = input.mediaId ?? null;
+	const kindNoun = input.kind === 'drawing' ? 'drawing' : 'picture';
+
+	let location: PhotoLocation | null = null;
+	if (input.location) {
+		if (input.kind !== 'picture') {
+			throw new ApiError(400, 'validation_error', 'Only pictures can carry a location.');
+		}
+		location = {
+			lat: input.location.lat,
+			lon: input.location.lon,
+			accuracyM: input.location.accuracyM ?? null,
+			source: input.location.source
+		};
+	}
+
+	if (input.kind === 'silent' || input.kind === 'notify') {
+		if (mediaId) {
+			throw new ApiError(400, 'validation_error', 'This message kind does not take a picture.');
+		}
+		if (trimmedBody.length < 1 || trimmedBody.length > LIMITS.maxTextLength) {
+			throw new ApiError(
+				400,
+				'validation_error',
+				`Message text must be between 1 and ${LIMITS.maxTextLength} characters.`
+			);
+		}
+		return {
+			body: trimmedBody as string | null,
+			mediaId: null as string | null,
+			preview: input.kind === 'silent' ? false : (input.preview ?? true),
+			location: null as PhotoLocation | null
+		};
+	}
+
+	// picture / drawing
+	if (!mediaId) {
+		throw new ApiError(400, 'validation_error', `A ${kindNoun} is required for this message.`);
+	}
+	if (trimmedBody.length > LIMITS.maxCaptionLength) {
+		throw new ApiError(
+			400,
+			'validation_error',
+			`Caption must be at most ${LIMITS.maxCaptionLength} characters.`
+		);
+	}
+	const media = getMediaRow(mediaId);
+	if (!media || (media.sender_id !== auth.user.id && !isOwner)) {
+		throw new ApiError(
+			400,
+			'validation_error',
+			`The ${kindNoun} could not be found. Try uploading it again.`
+		);
+	}
+	const attached = db()
+		.prepare('SELECT seq FROM messages WHERE media_id = ?')
+		.get(mediaId) as { seq: number } | undefined;
+	if (attached) {
+		throw new ApiError(409, 'conflict', `That ${kindNoun} has already been sent.`);
+	}
+	return {
+		body: trimmedBody.length ? trimmedBody : null,
+		mediaId,
+		preview: input.preview ?? true,
+		location
+	};
+}
+
+export function createMessage(auth: AuthContext, input: CreateMessageInput): CreateMessageResult {
+	const existing = db()
+		.prepare(`${SELECT_MESSAGE} WHERE m.client_id = ?`)
+		.get(input.clientId) as MessageRow | undefined;
+	if (existing) {
+		if (existing.sender_id !== auth.user.id) {
+			throw new ApiError(409, 'conflict', 'That request id was already used.');
+		}
+		return { message: rowToMessage(existing), replayed: true };
+	}
+
+	const validated = validateMessageInput(auth, input);
+	const now = Date.now();
+	try {
+		const seq = tx((database) => {
+			const result = database
+				.prepare(
+					`INSERT INTO messages
+					   (client_id, sender_id, kind, body, media_id, preview, created_at,
+					    photo_lat, photo_lon, photo_accuracy_m, photo_location_source)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+				)
+				.run(
+					input.clientId,
+					auth.user.id,
+					input.kind,
+					validated.body,
+					validated.mediaId,
+					validated.preview ? 1 : 0,
+					now,
+					validated.location?.lat ?? null,
+					validated.location?.lon ?? null,
+					validated.location?.accuracyM ?? null,
+					validated.location?.source ?? null
+				);
+			const newSeq = Number(result.lastInsertRowid);
+			enqueuePushJobs(
+				database,
+				{
+					seq: newSeq,
+					kind: input.kind,
+					body: validated.body,
+					preview: validated.preview,
+					senderId: auth.user.id
+				},
+				now
+			);
+			// Keep the interaction log bounded right away (no-op for pictures/drawings and when the
+			// limit is 0). The hourly maintenance tick runs it too, e.g. after the limit is lowered.
+			pruneOldInteractions(database);
+			return newSeq;
+		});
+		const row = getMessageRow(seq);
+		if (!row) throw new ApiError(500, 'internal_error', 'Message was not stored');
+		return { message: rowToMessage(row), replayed: false };
+	} catch (err) {
+		// Concurrent replay of the same clientId: return the stored message.
+		const message = (err as Error).message ?? '';
+		if (/UNIQUE/i.test(message)) {
+			const raced = db()
+				.prepare(`${SELECT_MESSAGE} WHERE m.client_id = ?`)
+				.get(input.clientId) as MessageRow | undefined;
+			if (raced && raced.sender_id === auth.user.id) {
+				return { message: rowToMessage(raced), replayed: true };
+			}
+			throw new ApiError(409, 'conflict', 'That request id was already used.');
+		}
+		throw err;
+	}
+}
+
+/**
+ * High-water mark: marks every message from the other person with `seq <= upTo` as read.
+ * Calling it for your own messages is a no-op (you cannot mark your own message read).
+ */
+export function markRead(auth: AuthContext, upTo: number): { unreadCount: number } {
+	db()
+		.prepare(
+			'UPDATE messages SET read_at = ? WHERE sender_id != ? AND read_at IS NULL AND seq <= ?'
+		)
+		.run(Date.now(), auth.user.id, upTo);
+	return { unreadCount: getUnreadCount(auth.user.id) };
+}
+
+export async function deleteMessage(auth: AuthContext, seq: number): Promise<void> {
+	const row = getMessageRow(seq);
+	if (!row) throw new ApiError(404, 'not_found', 'Message not found.');
+	// Same experience for both people: either of you can delete any message in the shared thread.
+	void auth;
+	tx((database) => {
+		database.prepare('DELETE FROM messages WHERE seq = ?').run(seq);
+	});
+	if (row.media_id) {
+		await deleteMediaIfUnreferenced(row.media_id);
+	}
+}
+
+export interface PhotoHistoryQuery {
+	before?: number;
+	limit: number;
+}
+
+/**
+ * Every picture sent by either person (newest first), with its media info and saved location.
+ * Feeds the History page (timeline + photo map).
+ */
+export function listPhotoHistory(query: PhotoHistoryQuery): { photos: Message[]; hasMore: boolean } {
+	const { before, limit } = query;
+	let rows: MessageRow[];
+	if (before !== undefined) {
+		rows = db()
+			.prepare(
+				`${SELECT_MESSAGE} WHERE m.kind = 'picture' AND m.seq < ? ORDER BY m.seq DESC LIMIT ?`
+			)
+			.all(before, limit + 1) as unknown as MessageRow[];
+	} else {
+		rows = db()
+			.prepare(`${SELECT_MESSAGE} WHERE m.kind = 'picture' ORDER BY m.seq DESC LIMIT ?`)
+			.all(limit + 1) as unknown as MessageRow[];
+	}
+	const hasMore = rows.length > limit;
+	return { photos: rows.slice(0, limit).map(rowToMessage), hasMore };
+}

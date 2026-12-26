@@ -1,0 +1,322 @@
+# 02 — Architecture
+
+## 1. System context
+
+```mermaid
+flowchart LR
+    subgraph Her["Her iPhone (iOS 16.4+)"]
+        PWA_H["Safari Home Screen PWA<br/>Home: Latest, status, composer, thread · History · Live map · push (installed)"]
+    end
+
+    subgraph Him["His phone (Android)"]
+        PWA_O["Chrome installed PWA<br/>Home: Latest, composer, thread, live map card · History · telemetry sampler · sharing controls · push"]
+        NTFY_APP["ntfy Android app (optional, future)<br/>Google-free alerts"]
+    end
+
+    CF["Cloudflare proxy<br/>DNS, TLS, WAF, rate limiting"]
+
+    subgraph Server["Self-hosted Node.js server"]
+        APP["SvelteKit on adapter-node<br/>UI + /api/v1 + service layer"]
+        DB[("SQLite<br/>app.db (WAL)")]
+        FILES[("uploads/<br/>WebP media")]
+        JOBS["In-process workers<br/>push jobs, retention"]
+    end
+
+    PUSH["Browser push services<br/>(Apple APNs / Google FCM endpoints<br/>via Web Push, VAPID)"]
+    OSM["OpenStreetMap tile server"]
+    NTFY["Self-hosted ntfy (optional, future)<br/>push.example.com"]
+
+    PWA_H -- "HTTPS: short GET/POST" --> CF
+    PWA_O -- "HTTPS: short GET/POST" --> CF
+    CF --> APP
+    APP --> DB
+    APP --> FILES
+    APP --> JOBS
+    APP -- "outbound HTTPS, aes128gcm + VAPID" --> PUSH
+    PUSH -. "wakes service worker (partner → owner)" .-> PWA_O
+    PUSH -. "wakes service worker (owner → partner, iOS 16.4+ Home Screen app)" .-> PWA_H
+    APP -. "outbound HTTPS publish (optional)" .-> NTFY
+    NTFY -. "persistent connection" .-> NTFY_APP
+    NTFY_APP -. "tap opens PWA home" .-> PWA_O
+    PWA_H -- "HTTPS tile images" --> OSM
+```
+
+**Key properties**
+
+- **No inbound connection to either phone.** Both clients only open outbound HTTPS requests. No IP discovery, no dynamic DNS, no public ports on phones, no NAT traversal.
+- **No long-lived requests.** Everything is a short request/response. No WebSockets, no SSE, no long polling, so Cloudflare's proxy read timeout (which produces 524s) never matters. The only persistent connection anywhere is optional and lives between the self-hosted ntfy server and the ntfy Android app (future).
+- **Push is a doorbell.** The push services (Apple/Google, chosen by the browser) only ever carry an encrypted hint. Content is fetched from the Node server with the session cookie.
+- **One origin.** `https://annoy.example.com` serves the PWA and `/api/v1`. Optional ntfy uses a separate hostname (`push.example.com`) so its timeouts/streaming settings never touch the app.
+
+> `annoy.example.com` / `push.example.com` are placeholders; the real domains are configurable (`ORIGIN`, `NTFY_URL`).
+
+## 2. Containers / components
+
+| Component | Responsibility | Runs on |
+|---|---|---|
+| **PWA shell & UI** (Svelte 5 + SvelteKit routes, Tailwind) | Shared Home (thread + composer), History (picture timeline + map), live map, settings, install help; partner-only status card on Home | Her Safari, his Chrome |
+| **Service worker** (hand-written, SvelteKit `src/service-worker.ts`) | Precache app shell; offline fallback; `push` → show notification; `notificationclick` → deep link; `pushsubscriptionchange` → re-register | Browser |
+| **Client data layer** (`src/lib/client`) | Fetch wrapper, push subscription helpers, IndexedDB (`idb`) for outbox + light caches, visibility-driven sync, geolocation sampler, heartbeat | Browser |
+| **HTTP API** (`src/routes/api/v1/**/+server.ts`) | Auth, validation (Zod), role guards, status codes, cookies; delegates to services | Node |
+| **Auth service** | Invite codes with kind (`person` once-ever claim / own-account `device` link), pair lock (`users.claimed_at`), never-expiring sessions, token hashing, device records | Node |
+| **Message service** | Idempotent shared-thread insert (both senders, all kinds), per-user unread, high-water read receipts, picture location validation/storage, photo history paging, deletion by either person, enqueue push jobs for the recipient | Node |
+| **Media service** | Validate magic bytes, decode/re-encode with `sharp` (WebP full + thumb, strip metadata), private storage | Node |
+| **Telemetry service** | **Symmetric:** per-person sharing rows, batch insert with dedupe/epoch per user (only the latest spot is exposed), retention purge, `getStatus(auth)` → `{ self, other, unreadCount }` (`other` always filtered by that person's switches); no track listing (removed) | Node |
+| **Push providers** (`webpush` default; `ntfy` optional) | Turn a message into a hint and deliver it; record results | Node |
+| **Job runner** | Poll `push_jobs`, send with retry/backoff, disable dead subscriptions; hourly retention | Node (in-process `setInterval`, no external queue) |
+| **SQLite** (`node:sqlite`, WAL) | All relational state | Node (file in `DATA_DIR`) |
+| **Media storage** | `DATA_DIR/uploads/YYYY/MM/<mediaId>-full.webp` + `-thumb.webp` | Disk on server |
+| **Scripts** | `setup`, `invite`, `backup`, `purge` | Node CLI |
+
+## 3. Key flows
+
+### 3.1 One person sends a regular notification → the other gets woken
+
+The same flow runs in both directions (partner → owner or owner → partner); only the recipient's subscriptions get jobs.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant H as Sender PWA (either role)
+    participant S as Node server
+    participant D as SQLite
+    participant W as Push job worker
+    participant PS as Push service (browser endpoint)
+    participant O as Recipient PWA (the other role)
+
+    H->>S: POST /api/v1/messages {clientId, kind:"notify", body, preview}
+    S->>S: requireAuth, validate
+    S->>D: INSERT message (idempotent on client_id)
+    S->>D: INSERT push_jobs (one per recipient subscription) [if kind != silent]
+    S-->>H: 201 {message}
+    W->>D: claim due jobs
+    W->>PS: HTTPS POST (VAPID + aes128gcm payload)
+    PS-->>W: 201 Created (or 404/410 → disable subscription, or 429/5xx → retry)
+    PS--)O: wake service worker
+    O->>O: showNotification(title, body, tag:"msg-42", data:{url:"/?m=42"})
+    Note over O: User taps notification
+    O->>S: GET /api/v1/messages?after=<lastSeq> (cookie)
+    S-->>O: shared thread incl. #42 + caller's unreadCount
+    O->>S: POST /api/v1/messages/read {upTo: 42}
+```
+
+### 3.2 Silent message
+
+`kind: silent` is stored and returned by `GET /messages`, **no push job is created**. The recipient's app sees it on the next sync trigger (cold start, tab becomes visible, 30 s visible-tab poll, `online` event, or any push tap). The unread badge updates for the recipient (and via `setAppBadge` when the page is alive).
+
+### 3.3 Picture upload
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant H as Her PWA
+    participant S as Node server
+    participant M as Media service
+    participant F as DATA_DIR/uploads
+    participant D as SQLite
+
+    H->>H: pick/capture image → read EXIF GPS with exifr (original file) → canvas downscale to ≤2560px → upload Blob
+    H->>S: POST /api/v1/media (multipart, ≤12MB, cookie)
+    S->>M: sniff magic bytes, dimension limits
+    M->>M: sharp → WebP full (≤2560px) + thumb (480px), EXIF stripped
+    M->>F: write <id>-full.webp, <id>-thumb.webp
+    M->>D: INSERT media row (id, dims, bytes, sha256, storage keys)
+    S-->>H: 201 {media:{id,width,height,mime,sizeBytes}}
+    opt location toggle ON
+        H->>H: use EXIF GPS if present, else getCurrentPosition(); if neither → no location
+    end
+    H->>S: POST /api/v1/messages {clientId, kind:"picture", mediaId, body?, preview?, location?}
+    S->>D: INSERT message (+ photo_lat/lon/accuracy/source), enqueue recipient push jobs (hint only)
+    S-->>H: 201 {message}
+    Note over H,S: Either person opens the message / History → GET /api/v1/media/<id>?variant=thumb|full (cookie; any signed-in pair member)
+```
+
+### 3.4 Foreground telemetry — symmetric (both people share with each other)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Person A's PWA (visible, sharing ON)
+    participant S as Node server
+    participant D as SQLite
+    participant B as Person B's PWA (visible)
+
+    loop every 60s while visible (each person)
+        A->>S: POST /api/v1/devices/self/heartbeat {appState:"foreground", batteryPct, charging}
+        S->>D: UPDATE devices SET last_seen_at, app_state, battery_pct, charging (caller's device)
+        S-->>A: 200 {serverTime, sharing: caller's own sharing}
+    end
+    loop every 5 min while visible (and on enable / refocus if stale) — each person
+        A->>A: getCurrentPosition → IndexedDB telemetry_outbox
+        A->>S: POST /api/v1/telemetry/locations {epoch: A's epoch, samples:[...]}
+        S->>D: INSERT OR IGNORE (device_id, client_id) with user_id = A
+        S-->>A: 200 {accepted, duplicates}
+        A->>A: delete acked samples from outbox
+    end
+    loop every 30s while Home / Live map / Settings is visible (each person)
+        A->>S: GET /api/v1/status → { self: A raw, other: B filtered by B's sharing }  (latest spots only)
+        S-->>A: status + unreadCount
+    end
+    Note over A,B: Request update! → A calls POST /telemetry/request → push "type: location_request" to B → B's app takes a fresh fix (if open/visible; on tap if closed) + heartbeat
+```
+
+### 3.5 Pairing (invite → session)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CLI as Owner terminal / owner PWA
+    participant S as Node server
+    participant D as SQLite
+    participant P as Partner Safari
+
+    CLI->>S: npm run invite -- --role partner  (person while unclaimed; device afterwards) — or the owner's Settings → Create partner invite
+    S->>D: INSERT invites (code_hash, role, kind='person'|'device', expires_at); person only while users.claimed_at IS NULL
+    S-->>CLI: one-time URL https://annoy.example.com/join/<code>
+    CLI-->>P: share link privately
+    P->>S: GET /api/v1/auth/invite?code=...  → { kind, role, expiresAt }  (join page copy)
+    P->>S: POST /api/v1/auth/redeem {code, deviceName, platform:"ios", displayName?}
+    S->>D: lookup hash, check unused + unexpired (single transaction)
+    alt kind = 'person' (first join, once ever)
+        S->>D: refuse if claimed; set users.claimed_at, optionally display_name
+    else kind = 'device' (own-account device link)
+        S->>D: never touch display_name (ignore displayName)
+    end
+    S->>D: mark invite used, INSERT device + session (token hash, expires_at = 0 → never expires)
+    S-->>P: 200 {user, device, kind} + Set-Cookie: __Host-session=...; Max-Age=400 days
+```
+
+**First-run onboarding (fresh install, no CLI needed):** `/join` calls `GET /api/v1/auth/state` → `{ firstAccountAvailable: true }` while both `users.claimed_at` are `NULL`; `POST /api/v1/auth/first-account { displayName, deviceName, platform? }` runs in one `BEGIN IMMEDIATE` transaction: it re-checks both unclaimed rows, names + claims `usr_owner`, inserts the device + never-expiring session, and mints a 24-hour `person` invite for `usr_partner` (returned once as `invite.url`; older unused partner invites are deleted). The client keeps that URL in memory (`client/invites.svelte.ts`), lands on Home and shows the "Invite your person" card; user two joins with the normal `/join/<code>` flow. Once either account is claimed, `first-account` → `409 already_claimed`. **Reset:** `POST /api/v1/admin/reset` (owner) or `npm run reset -- --yes` (CLI) checkpoint + close the DB, move `DATA_DIR` to `${BACKUP_DIR}/reset-<stamp>/data`, write `manifest.json`, and bootstrap a fresh install (`ensureInstallRows`).
+
+**Pair lock + sessions in one line:**
+
+## 4. Technology stack
+
+Chosen in [ADR-0002](./adr/0002-node-sveltekit-sqlite-stack.md). Majors as of Dec 2026 are listed in the [README](./README.md#5-environment-notes-verified-on-the-planning-machine); pin exact versions in `package.json` at M0.
+
+| Layer | Choice | Why |
+|---|---|---|
+| Runtime | **Node.js 26 LTS** (installed: v26.15.1), npm 11 | Already installed; built-in SQLite, WebCrypto, `fetch`, test runner |
+| App framework | **SvelteKit 3.7** (`@sveltejs/adapter-node`), **Svelte 5.63**, **Vite 8.4**, **TypeScript 6.0** | One codebase + one Node process for pages and API; SPA shell (`ssr = false`) + `/api/v1` endpoints; small bundles |
+| Styling | **Tailwind CSS 4** (`@tailwindcss/vite`) + CSS custom properties for the "Sticker & Ink" tokens ([12](./12-visual-design.md)) | Fast mobile-first UI, no runtime CSS-in-JS |
+| Display font | **Fredoka Variable** via `@fontsource-variable/fredoka` (self-hosted, bundled) | Rounded cartoony headings without any third-party font request |
+| Validation | **Zod 4** (shared between client forms and server handlers) | One schema source in `src/lib/shared/schemas.ts` |
+| Database | **`node:sqlite`** (`DatabaseSync`) with WAL, foreign keys, numbered SQL migrations | Zero native build step (important on Windows/Node 26); sync API is fine for a 2-user app; `backup()` built in |
+| Media | **`sharp`** 0.35 (WebP full/thumb, metadata strip) + `crypto.randomBytes` IDs; **`exifr`** 7.1 (client-side EXIF GPS read, dynamic `import('exifr')` in the Composer); `piexifjs` (dev-only, builds GPS JPEG fixtures in tests/verification) | Verified prebuilt binary on Windows; no extra ID dependency; EXIF is read before the canvas strips it |
+| Push | **`web-push`** 4 (ESM named exports; VAPID, aes128gcm) | Battle-tested Web Push sender; only needed on server |
+| ntfy envelope (future) | **WebCrypto AES-256-GCM** (`crypto.subtle`) | No dependency; same code path in Node and browsers |
+| Map | **MapLibre GL JS 6.23** loaded via dynamic `import` of `#lib/client/map/mapkit.ts` only when a map mounts; **OpenFreeMap vector tiles** (`https://tiles.openfreemap.org/planet`, OpenMapTiles schema, no API key) + glyphs, with the app's own **"Sticker & Ink" style JSON** (`src/lib/client/map/style-light.json` / `style-dark.json`, 91 layers, generated by `scripts/build-map-style.mjs` / `npm run map:style` from OpenFreeMap Liberty and recoloured to the app tokens, no sprite/POI icons). Follows `prefers-color-scheme` via `setStyle`. CSP: `connect-src https://tiles.openfreemap.org`, `worker-src 'self'`; worker emitted as a same-origin asset and wired with `setWorkerUrl` ([ADR-0008](./adr/0008-vector-map-openfreemap.md)) |
+| Client storage | **`idb`** wrapper over IndexedDB (`kv`, `telemetry_outbox`, `messages_cache`) | Telemetry outbox, cached session/sharing, last-sync cursor, 200-message read cache |
+| Logging | **Built-in JSON logger** (`src/lib/server/logger.ts`) | ~30 lines, no dependency; callers only pass safe fields, so tokens/coordinates/bodies never reach logs |
+| Testing | **Vitest 5** (service-level tests on a temp SQLite DB, 70 tests) — **Playwright planned for M6** (not installed yet) | See [09 §4](./09-roadmap.md) |
+| Service worker | Hand-written `src/service-worker.ts`; `$app/manifest` (`immutable`, `assets`) for precache; registered **only in production builds** (`serviceWorker.register` false in dev) | Full control of push/cache; avoids a PWA plugin lagging SvelteKit 3 |
+| Deploy | `adapter-node` build (`node build`) as a systemd unit or Docker container behind Cloudflare Tunnel or Nginx/Caddy | Single small process |
+| Config | Env vars read in `src/lib/server/config.ts` (simple `.env` loader; existing env wins); SvelteKit options in `vite.config.ts`; `#lib/*` subpath imports with explicit `.ts` for server/shared modules | SvelteKit 3 conventions (verified against installed 3.7.0) |
+
+**Deliberately not used:** FastAPI/Python (superseded), separate Express/Fastify server, WebSockets/SSE, Redis/queue service, Postgres, ORM (raw SQL + small repo modules are clearer at this size), `vite-plugin-pwa`/Workbox (optional; the hand-written worker is ~100 lines and we need custom push behaviour), CSS frameworks with runtime JS, icon fonts, Google Fonts, analytics.
+
+## 5. Repository layout (planned)
+
+```text
+gem-annoy-me/
+├─ design_docs/                     # this folder (00–13 + adr/)
+├─ src/
+│  ├─ app.html  app.css  app.d.ts  ambient.d.ts
+│  ├─ hooks.server.ts               # session resolution → locals.auth, sliding cookie refresh, CSRF/origin check, headers, starts workers
+│  ├─ service-worker.ts             # precache via $app/manifest, offline.html fallback, push, notificationclick, pushsubscriptionchange
+│  ├─ lib/
+│  │  ├─ shared/                    # isomorphic, no secrets
+│  │  │  ├─ types.ts                # API DTO types (User, Message, PersonStatus, TrackWho, …)
+│  │  │  ├─ constants.ts            # roles, limits, defaults
+│  │  │  └─ schemas.ts              # Zod request schemas
+│  │  ├─ server/                    # server-only modules (never imported by client code)
+│  │  │  ├─ config.ts  logger.ts  ids.ts  http.ts  guards.ts  rate-limit.ts  jobs.ts
+│  │  │  ├─ db/
+│  │  │  │  ├─ index.ts             # DatabaseSync singleton, pragmas, migration runner, tx()
+│  │  │  │  └─ migrations/0001_init.sql  0002_photo_location.sql  0003_pair_lock.sql  0004_symmetric_sharing.sql  0005_history_map_limit.sql
+│  │  │  └─ services/
+│  │  │     ├─ auth.ts              # invites, sessions, devices, me (partner = the other user), display names
+│  │  │     ├─ messages.ts          # shared-thread create/list/get/read/delete, photo location, photo history, push enqueue, interaction retention (pruneOldInteractions)
+│  │  │     ├─ push.ts              # hint builder (/?m=<seq>), subscriptions, recipient fan-out, job worker, Web Push, test, reset
+│  │  │     ├─ media.ts             # sniff, sharp → WebP full/thumb, atomic files, orphan cleanup
+│  │  │     └─ telemetry.ts         # sharing, epoch, heartbeat, batches, latest-spot status (per-caller unread), HR, retention
+│  │  ├─ client/                    # browser-only
+│  │  │  ├─ api.ts  idb.ts  format.ts  poller.ts  push.ts  install.svelte.ts  uuid.ts
+│  │  │  ├─ session.svelte.ts  telemetry.svelte.ts  toast.svelte.ts  unread.svelte.ts
+│  │  │  ├─ map/                     # mapkit.ts (MapLibre helpers, pins, 15 %-padded fit) + style-light.json / style-dark.json (generated)
+│  │  ├─ components/                # Icon, Pip, BottomNav (3 tabs), Sheet, Switch, KindTile, MessageListItem, MessageDetail,
+│  │  │                             # StatusCard, Composer, DrawingCanvas, MapView, PhotoMap, PushNotice, PushControls, ToastHost
+│  ├─ routes/
+│  │  ├─ +layout.svelte  +layout.ts (ssr = false)  +error.svelte
+│  │  ├─ (app)/                     # authenticated shell (boot, auth gate, shared nav dock, offline banner)
+│  │  │  ├─ +layout.svelte
+│  │  │  ├─ +page.svelte            # Home for both roles: Latest (3 newest), composer, shared thread, PushNotice, owner "Your live map" card, partner status/map preview (?m=<seq>)
+│  │  │  ├─ history/+page.svelte    # History: Locket-style month/tile timeline + PhotoMap & photo rail + detail sheet
+│  │  │  ├─ inbox/+page.svelte      # legacy redirect → /?m=<seq> (or /)
+│  │  │  ├─ sent/+page.svelte       # legacy redirect → /
+│  │  │  ├─ map/+page.svelte        # "Live map" page (no tab; Home back link): themed vector map, latest spots only, Request update! + Share now
+│  │  │  └─ settings/+page.svelte   # sharing, devices & PushControls, invite your person / device links, history, profile, data & backups (+ owner reset sheet), sign out
+│  │  ├─ join/+page.svelte  join/[code]/+page.svelte   # /join: first-account setup on a fresh install, else paste an invite link; /join/[code] previews link kind (person vs device)
+│  │  ├─ help/+page.svelte
+│  │  └─ api/v1/                    # health, auth/redeem, auth/invite (preview), auth/logout, me, invites, devices, devices/[id],
+│  │                                # devices/self/heartbeat, push/subscriptions, push/test, messages,
+│  │                                # messages/read, messages/[seq], history/photos, media, media/[id], status,
+│  │                                # settings/sharing, telemetry/locations, telemetry/request, telemetry/heart-rate,
+│  │                                # auth/state, auth/first-account, admin/reset
+├─ static/  manifest.webmanifest  offline.html  robots.txt  icons/ (192, 512, maskable, apple-touch, badge-72, favicon.svg)
+├─ scripts/  _lib.mjs  setup.mjs  invite.mjs  backup.mjs  reset.mjs  reset-push.mjs  make-icons.mjs  build-map-style.mjs
+├─ tests/    setup.ts  helpers.ts  auth.test.ts  messages.test.ts  telemetry.test.ts  media.test.ts  push-hints.test.ts  rate-limit.test.ts  install.test.ts  (70 tests)
+├─ data/                            # gitignored: app.db (+wal/shm), uploads/YYYY/MM/med_*-{full,thumb}.webp
+├─ backups/                         # gitignored: backup-<stamp>/{app.db, uploads/, manifest.json} + reset-<stamp>/{data/, manifest.json}
+├─ .env  .env.example  .gitignore  .gitattributes
+├─ package.json  package-lock.json  tsconfig.json  vite.config.ts  vitest.config.ts
+└─ README.md
+```
+
+Not yet created (planned in 09/10): `deploy/` (systemd unit, Dockerfile, compose, tunnel example), `src/lib/shared/envelope.ts` + ntfy provider (future), Playwright specs, a git repository.
+
+## 6. Architectural rules (invariants to review against)
+
+1. **All API handlers are thin**: parse/validate (Zod) → authorize (session + role) → service → JSON. No SQL in route files.
+2. **Every mutating endpoint is idempotent or explicitly non-repeatable**: messages and telemetry use client-generated IDs; read-marking and heartbeats are naturally idempotent.
+3. **The server never fetches arbitrary URLs.** The only outbound requests are (a) push endpoints from stored Web Push subscriptions (require `https:`, no redirects, timeout) and (b) the configured ntfy URL.
+4. **No secrets or PII in logs.** Coordinates, message bodies, invite codes, session tokens and push endpoints are never logged; the built-in JSON logger only receives explicit safe fields (no request/body dumps, no redaction config to get wrong).
+5. **Role checks live on the server, and the pair is locked.** The client hides UI it doesn't need, but every endpoint independently enforces its rule: owner-only admin/telemetry endpoints (`requireOwner`), pair-shared messaging/media/history for any signed-in member, owner-or-sender for deletes, own-account-only device links and once-ever person invites (`users.claimed_at`). The partner role never sees raw telemetry outside the sharing policy. Sessions never expire and are revoked per device.
+6. **Media is never under `static/`.** Files live in `DATA_DIR/uploads` and are only served through the authorized media handler.
+7. **Timestamps are epoch-ms integers in SQLite and ISO-8601 UTC strings in JSON.** Client-recorded timestamps are untrusted input: clamp future values to server time, always store `received_at`.
+8. **Forward-only numbered migrations** run in a transaction at boot (and in tests); backups happen before upgrades.
+9. **Push is best-effort.** A failed push never fails the message POST; job state is visible to the owner in Settings → Devices & notifications.
+10. **No long-lived connections to the app server.** Polling only while a tab is visible, at ≥ 30 s intervals for Home/History/status/map, plus push-triggered and visibility-triggered sync for both roles.
+
+## 7. Hosting topology
+
+```text
+                 ┌──────────────────────────────────────────────┐
+  Her iPhone ───▶│  Cloudflare (proxy, TLS, WAF, DNS)           │
+  His Android ──▶│  annoy.example.com  →  origin :3000          │
+                 └──────────────────────────────────────────────┘
+                                     │
+                     ┌───────────────▼────────────────┐
+                     │ Node 26 · SvelteKit adapter-node│
+                     │  PORT=3000  ORIGIN=https://...  │
+                     │  DATA_DIR=/var/lib/annoy        │
+                     │   ├─ app.db (+ WAL, -shm)       │
+                     │   └─ uploads/YYYY/MM/*.webp     │
+                     └───────────────┬────────────────┘
+                                     │ outbound HTTPS only
+                                     ▼
+              push endpoint (Apple/Google/Mozilla as provided by the browser)
+              optional: https://push.example.com (self-hosted ntfy, future)
+```
+
+Two supported deployment shapes (details in [10](./10-operations-deployment.md)):
+
+- **Home server + Cloudflare Tunnel (recommended default):** `cloudflared` dials out to Cloudflare; no inbound ports, no origin certificate management; Node listens on `127.0.0.1:3000`.
+- **VPS:** Nginx or Caddy terminates TLS from Cloudflare (Full strict, Cloudflare Origin Cert), proxies to `127.0.0.1:3000`; systemd keeps the process alive.
+
+## 8. Why these boundaries (summary)
+
+- **SvelteKit single app vs. separate API + SPA:** one deployable, shared TypeScript types/Zod schemas, server hooks for auth/security headers, file-based routes for `api/v1`. The API remains a clean JSON boundary under `/api/v1` so a future native Android client can call it directly.
+- **SQLite vs. Postgres:** ~10–20 k rows total (30 days × 288 samples = 8 640 location rows worst case) and two users. One file, one backup step, zero services to run.
+- **In-process job runner vs. queue service:** push volume is a handful per day; a `push_jobs` table + 5-second tick with backoff is enough and survives restarts.
+- **Web Push vs. ntfy/FCM:** both ends are PWAs; only Web Push can wake them while closed without extra infrastructure. See [ADR-0004](./adr/0004-web-push-default-ntfy-optional.md).

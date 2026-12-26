@@ -1,0 +1,133 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+
+let envFileLoaded = false;
+
+/** Load `.env` from the working directory without overriding variables already present in the environment. */
+export function loadDotEnv(): void {
+	if (envFileLoaded) return;
+	envFileLoaded = true;
+	const file = path.resolve(process.cwd(), '.env');
+	if (!fs.existsSync(file)) return;
+	try {
+		const text = fs.readFileSync(file, 'utf8');
+		for (const rawLine of text.split(/\r?\n/)) {
+			const line = rawLine.trim();
+			if (!line || line.startsWith('#')) continue;
+			const eq = line.indexOf('=');
+			if (eq === -1) continue;
+			const key = line.slice(0, eq).trim();
+			if (!key) continue;
+			let value = line.slice(eq + 1).trim();
+			if (
+				value.length >= 2 &&
+				((value.startsWith('"') && value.endsWith('"')) ||
+					(value.startsWith("'") && value.endsWith("'")))
+			) {
+				value = value.slice(1, -1);
+			}
+			if (process.env[key] === undefined) process.env[key] = value;
+		}
+	} catch (err) {
+		console.warn('[config] could not read .env:', (err as Error).message);
+	}
+}
+
+const EnvSchema = z.object({
+	// Vite dev sets NODE_ENV=development, tests set NODE_ENV=test, `node build` leaves it
+	// unset — so "unset" means production (secure cookies, HSTS). Safer default.
+	NODE_ENV: z.string().default('production'),
+	PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+	HOST: z.string().default('127.0.0.1'),
+	ORIGIN: z.string().optional(),
+	DATA_DIR: z.string().optional(),
+	// Where `npm run backup` and the in-app "Reset install" put backup sets (default ./backups).
+	BACKUP_DIR: z.string().optional(),
+	LOCATION_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(30),
+	// Interaction log retention: keep only the newest N text interactions (quiet notes + notifications).
+	// Pictures and drawings (saved images) are never pruned. 0 = keep every interaction.
+	MESSAGE_RETENTION_COUNT: z.coerce.number().int().min(0).max(100_000).default(200),
+	PUSH_ENABLED: z.string().optional(),
+	VAPID_PUBLIC_KEY: z.string().optional(),
+	VAPID_PRIVATE_KEY: z.string().optional(),
+	VAPID_SUBJECT: z.string().optional(),
+	LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info')
+});
+
+export interface AppConfig {
+	isProd: boolean;
+	isTest: boolean;
+	port: number;
+	host: string;
+	origin: string;
+	dataDir: string;
+	uploadsDir: string;
+	backupDir: string;
+	locationRetentionDays: number;
+	messageRetentionCount: number;
+	pushEnabled: boolean;
+	vapidPublicKey: string | null;
+	vapidPrivateKey: string | null;
+	vapidSubject: string;
+	logLevel: 'debug' | 'info' | 'warn' | 'error';
+}
+
+function buildConfig(): AppConfig {
+	loadDotEnv();
+	const parsed = EnvSchema.safeParse(process.env);
+	if (!parsed.success) {
+		const issues = parsed.error.issues
+			.map((i) => `${i.path.join('.')}: ${i.message}`)
+			.join('; ');
+		throw new Error(`Invalid environment configuration: ${issues}`);
+	}
+	const env = parsed.data;
+	const isProd = env.NODE_ENV === 'production';
+	const isTest = env.NODE_ENV === 'test';
+	let origin = (env.ORIGIN ?? (isProd ? '' : 'http://localhost:5173')).replace(/\/+$/, '');
+	if (!origin) throw new Error('ORIGIN must be set in production (e.g. https://annoy.example.com)');
+	if (isProd && /^https?:\/\/(0\.0\.0\.0|\[::\])(:|\/|$)/i.test(origin)) {
+		throw new Error('ORIGIN must be the public URL people open (not 0.0.0.0)');
+	}
+	if (!isProd) {
+		// `http://0.0.0.0:5173` is a listen address, not something a browser can open.
+		// In development treat it as localhost; LAN callers are accepted by the same-host rule.
+		try {
+			const parsed = new URL(origin);
+			if (parsed.hostname === '0.0.0.0' || parsed.hostname === '[::]') {
+				parsed.hostname = 'localhost';
+				origin = parsed.origin;
+			}
+		} catch {
+			// keep the raw value; URL usage will surface the problem
+		}
+	}
+	const dataDir = path.resolve(env.DATA_DIR ?? path.join(process.cwd(), 'data'));
+	const backupDir = path.resolve(env.BACKUP_DIR || path.join(process.cwd(), 'backups'));
+	const hasKeys = Boolean(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY);
+	const pushFlag = (env.PUSH_ENABLED ?? 'auto').toLowerCase();
+	if (pushFlag === 'true' && !hasKeys) {
+		throw new Error('PUSH_ENABLED=true requires VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY');
+	}
+	const pushEnabled = pushFlag === 'false' ? false : hasKeys;
+	return {
+		isProd,
+		isTest,
+		port: env.PORT,
+		host: env.HOST,
+		origin,
+		dataDir,
+		uploadsDir: path.join(dataDir, 'uploads'),
+		backupDir,
+		locationRetentionDays: env.LOCATION_RETENTION_DAYS,
+		messageRetentionCount: env.MESSAGE_RETENTION_COUNT,
+		pushEnabled,
+		vapidPublicKey: env.VAPID_PUBLIC_KEY ?? null,
+		vapidPrivateKey: env.VAPID_PRIVATE_KEY ?? null,
+		vapidSubject: env.VAPID_SUBJECT ?? 'mailto:admin@example.com',
+		logLevel: env.LOG_LEVEL
+	};
+}
+
+export const config: AppConfig = buildConfig();

@@ -1,0 +1,290 @@
+# 06 — Notifications, Push & Sync
+
+This document covers how a tap on "Send" on either phone becomes a buzz on the other person's phone: the delivery model, the default **Web Push** channel, the pluggable provider interface, the optional self-hosted **ntfy** channel with its AES-256-GCM envelope, and how clients stay in sync. It implements [ADR-0004](./adr/0004-web-push-default-ntfy-optional.md).
+
+> **Reciprocal since the 2026-12-25 update:** both people send and receive every kind. Push jobs fan out to the **recipient's** subscriptions — partner → owner's devices, owner → partner's devices — and both roles get the same subscription flow (`PushNotice` on Home, `PushControls` in Settings). A side simply gets no push while it has no registered subscription (or the kind is `silent`).
+
+---
+
+## 1. Delivery model
+
+**Rules**
+
+1. **The database is the source of truth.** A message is committed before any push is attempted. Push jobs never hold up the `POST /messages` response.
+2. **Push payloads are hints/doorbells.** A Web Push payload carries just enough to render a notification (`seq`, `kind`, title, short body, deep-link URL). The app fetches the real message (and media) from `/api/v1` with the session cookie.
+3. **At-least-once delivery of hints, exactly-once display.** Push services may duplicate or drop; the notification `tag: "msg-<seq>"` collapses duplicates, and sync by `seq` prevents duplicate messages.
+4. **Best-effort by design.** If every push fails, nothing is lost: the next sync shows the message. Failed deliveries are visible to the owner in Settings → Devices & notifications.
+5. **Silent means silent.** `kind: "silent"` messages never create push jobs and never touch the service worker.
+
+### Channel matrix
+
+| Recipient | v1 default | Optional / future | Notes |
+|---|---|---|---|
+| Owner (Android, installed PWA in Chrome) | **Web Push** via the browser's push service (Google FCM endpoints, no Firebase project of ours) | Self-hosted **ntfy** → ntfy Android app (Google-free, AES-GCM sealed) | Both can be on at once; the owner can choose one; receives pushes for partner → owner messages |
+| Owner (desktop browser, dev) | Web Push (works in Chrome/Edge/Firefox) | — | For testing |
+| Partner (iPhone Home Screen PWA) | **Web Push** via Safari/APNs | — | Receives pushes for owner → partner messages; iOS Web Push requires iOS 16.4+ + Home Screen install + permission. In a plain Safari tab she sees "Add to Home Screen for notifications" and gets no pushes |
+| Partner (desktop/Android browser) | Web Push | — | Same subscription flow (`PushNotice` / `PushControls`) |
+
+Who gets a job is decided by **recipient = the other user** (`sender_id === usr_owner ? usr_partner : usr_owner`); only that user's non-disabled subscriptions receive a `pending` job.
+
+---
+
+## 2. Web Push (default provider)
+
+### 2.1 Keys & setup
+
+- VAPID key pair generated once during `npm run setup`: `npx web-push generate-vapid-keys` → `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`; `VAPID_SUBJECT=mailto:<owner email>` (or the app origin URL).
+- The public key is exposed to signed-in clients in `GET /me` → `config.vapidPublicKey` (and baked into the service worker build for `pushsubscriptionchange`).
+- Server calls `webpush.setVapidDetails(subject, publicKey, privateKey)` once at boot. The private key never leaves `.env` on the server.
+
+### 2.2 Subscription lifecycle
+
+1. Client subscribes with `pushManager.subscribe({ userVisibleOnly: true, applicationServerKey })` → gets `endpoint` + `keys.p256dh` + `keys.auth`.
+2. `POST /api/v1/push/subscriptions` upserts by `endpoint` (reassigns to the current device, clears `disabled_at`/`failure_count`).
+3. Client re-POSTs on every launch and on `visibilitychange → visible` (cheap upsert; heals key rotation or missed `pushsubscriptionchange`).
+4. On `pushsubscriptionchange` the service worker re-subscribes and POSTs the new endpoint (best effort; not reliable on Safari).
+5. On logout/unsubscribe: `DELETE /api/v1/push/subscriptions { endpoint }`.
+6. Server disables a subscription (`disabled_at`, `disabled_reason`) when the push service answers `404`/`410` (`gone`), or after 10 consecutive failed jobs (`too_many_failures`). The row stays for the device screen; the client can re-enable by re-registering the same or a new endpoint.
+7. A device may hold several subscriptions (e.g., reinstalled PWA, multiple browser profiles); each non-disabled subscription gets its own job.
+
+### 2.3 Hint payload (≤ 4 KB, encrypted end-to-end by Web Push)
+
+The `web-push` library encrypts the payload with `aes128gcm` (RFC 8291/8188) to the subscription's keys; the push service (Google/Apple/Mozilla) only sees ciphertext, the endpoint and timing. VAPID identifies our server to the push service.
+
+The `title` is always the **sender's** display name (whoever sent the message — e.g. "Sam" for the owner's messages, "Alex" for the partner's), so the recipient sees who is buzzing them. `url` is `/?m=<seq>` for both directions.
+
+| `kind` | `preview` | `title` | `body` |
+|---|---|---|---|
+| `notify` | `true` | sender display name (e.g. "Her") | message text (trimmed; long text clipped to ~180 chars with "…" in the push, full text in app) |
+| `notify` | `false` | sender display name | `Sent you something 🙃` |
+| `picture` | `true` + caption | sender display name | caption (clipped) |
+| `picture` | `true`, no caption or `false` | sender display name | `📷 Sent you a picture` |
+| `drawing` | `true` + caption | sender display name | caption (clipped) |
+| `drawing` | otherwise | sender display name | `✏️ Sent you a drawing` |
+| `silent` | — | — | **no push job at all** |
+| `location_request` | — | `Location request` | `<requester name> has requested a location update` |
+| test | — | `Annoy Me` | `Test notification — it works! 🔔` |
+
+JSON payload:
+
+```json
+{
+  "v": 1,
+  "type": "message",
+  "seq": 42,
+  "kind": "notify",
+  "title": "Her",
+  "body": "thinking of you 🙃",
+  "tag": "msg-42",
+  "url": "/?m=42"
+}
+```
+
+Test payload: `{ "v": 1, "type": "test" }`.
+
+Location-request payload (sent by `POST /telemetry/request` when someone taps **Request update!** on the Live map; goes to the **other person's** enabled subscriptions only, synchronously — not queued, not stored as a message):
+```json
+{
+  "v": 1,
+  "type": "location_request",
+  "title": "Location request",
+  "body": "Alex has requested a location update",
+  "tag": "location-request",
+  "url": "/"
+}
+```
+The service worker shows it and posts `{ type: "location-request" }` to open windows; the app shell then calls `telemetry.refreshNow()` → heartbeat + an immediate `getCurrentPosition` sample (only when the app is visible and that person's location sharing is on; if backgrounded it runs when the app becomes visible, e.g. after tapping the notification). Tapping the notification focuses/posts `location-request` or opens `/`, which starts the sampler on boot. `sendLocationRequest()` returns `{ sent, failed, errors }`; `sent: 0, failed: 0` means the recipient has no notifications on, `400 push_disabled` means push isn't configured. The endpoint is rate-limited to 5/min per requester.
+
+### 2.4 Sending
+
+```ts
+await webpush.sendNotification(
+  { endpoint, keys: { p256dh, auth } },
+  JSON.stringify(payload),
+  { TTL: 600, urgency: 'high', timeout: 10000, contentEncoding: 'aes128gcm' }
+);
+```
+- `TTL: 600` — a hint older than 10 minutes is useless (the message is in the DB anyway).
+- `urgency: 'high'` — only for user-visible message notifications (the only kind we send), per the Android guidance discussed in the chat.
+- `timeout: 10000` — never let a slow push service pin a worker tick.
+- The worker sends one job at a time per subscription (simple sequential loop); volume is tiny.
+
+### 2.5 Job queue & retries
+
+- On message insert (same transaction): for each non-disabled subscription **of the recipient** (the other user), `INSERT OR IGNORE INTO push_jobs (message_seq, subscription_id, provider, status, next_attempt_at) VALUES (?, ?, 'webpush', 'pending', now)`. Silent messages and messages whose recipient has no subscriptions create no jobs.
+- Worker (`services/push/worker.ts`) runs on an interval of **5 s** (and once at boot):
+  1. Claim due jobs: `UPDATE push_jobs SET status='pending' …` or simply `SELECT … WHERE status='pending' AND next_attempt_at <= now ORDER BY id LIMIT 20` and process sequentially (single Node process, no concurrent workers).
+  2. For each: load subscription; if disabled → `cancelled`. Send via provider.
+  3. On success → `status='sent', sent_at=now`; subscription `last_success_at=now, failure_count=0`.
+  4. On `404`/`410` → job `failed` (`last_error='gone'`); subscription `disabled_at=now, disabled_reason='gone'`; future pending jobs for it become `cancelled` on next tick.
+  5. On `429`/`5xx`/timeout/network error → `attempts += 1`; if `attempts >= 4` → job `failed` (`last_error` code); else `next_attempt_at = now + backoff` with backoff **30 s, 2 min, 10 min** (three retries after the first attempt); subscription `failure_count += 1, last_failure_at=now`; if `failure_count >= 10` disable it with `too_many_failures`.
+  6. On `401`/`403` from the push service → treat as configuration problem: job `failed` (`last_error='unauthorized'`), do **not** disable the subscription, surface a banner in Settings ("Push credentials rejected — check VAPID keys").
+- Job states are exposed in `GET /devices` only as aggregate (`pushHealthy`, `pushLastError`), keeping the API small.
+- Test notifications bypass the queue: `POST /push/test` sends `{type:"test"}` synchronously to the caller's subscriptions with a 10 s timeout and returns `{sent, failed, errors}`.
+
+### 2.6 Service worker handling
+
+See [05 §4](./05-pwa-client.md#42-events) for the handler shapes: `push` → `showNotification` with `{ body, tag, icon, badge, data:{url, seq, kind}, timestamp }` + `postMessage('push-received')` to open windows (or `{ type: 'location-request' }` for a location request); `notificationclick` → focus existing window and post `open-message` (or `location-request`) or `openWindow('/?m=<seq>')` / `openWindow('/')` (the worker's own fallbacks are `/?m=<seq>` / `/`; legacy `/inbox?m=` links still redirect to Home).
+
+Unread app-icon badge: the page calls `navigator.setAppBadge?.(unreadCount)` (and `clearAppBadge()` at zero) whenever the unread count changes while the page is alive. The service worker does not set badges (no reliable unread count inside the SW).
+
+### 2.7 Platform specifics & troubleshooting
+
+| Platform | Requirement / quirk |
+|---|---|
+| iOS 16.4+ Home Screen web app | Must be installed to the Home Screen; permission can only be requested from a user gesture; no push in a plain Safari tab; deleting the icon removes the subscription/storage (re-invite needed); Focus modes may delay notifications; payload support is basic (no actions/images) — our hint-only design fits |
+| Android Chrome | Works in browser tab or installed PWA; prompt through `Notification.requestPermission()`; if Chrome's notifications for the site were denied, only site settings can re-enable; OEM battery savers may delay background delivery (Settings → Apps → Battery → Unrestricted); re-installing the PWA yields a new subscription |
+| Desktop Chrome/Firefox/Edge | Works; handy for development and the test button |
+| Push services | Apple APNs (via Safari), Google FCM (via Chrome), Mozilla autopush (Firefox): the browser picks the endpoint; we never create a Firebase project |
+
+Manual acceptance tests for real devices are listed in [09 §4](./09-roadmap.md#4-test-strategy).
+
+---
+
+## 3. Provider abstraction
+
+```ts
+// src/lib/server/services/push/provider.ts
+export interface PushTarget {
+  id: string;                 // push_subscriptions.id (or ntfy pseudo target)
+  provider: 'webpush' | 'ntfy';
+  deviceId: string;
+  userId: string;
+  endpoint: string;           // Web Push endpoint or ntfy server URL
+  keys?: { p256dh: string; auth: string };
+}
+
+export interface PushProvider {
+  readonly name: 'webpush' | 'ntfy';
+  /** Send one hint. Throws PushError with a classified code. */
+  send(target: PushTarget, hint: PushHint, opts?: { test?: boolean }): Promise<void>;
+}
+
+export type PushErrorCode = 'gone' | 'rate_limited' | 'server_error' | 'timeout' | 'network_error' | 'unauthorized' | 'bad_request';
+```
+
+- `webpush` is always registered when `PUSH_ENABLED=true`.
+- `ntfy` is registered only when `NTFY_ENABLED=true` (see §5); it fans out to the owner's ntfy topic for every non-silent message **in addition to** Web Push (the owner decides which notifications to keep enabled on the phone).
+- Job creation iterates enabled providers for owner subscriptions; the schema already has `push_jobs.provider`.
+
+---
+
+## 4. Presence & heartbeats
+
+- Both PWAs send `POST /api/v1/devices/self/heartbeat` every **60 s while visible**, on mount, and on `visibilitychange → visible`. On hide they send one last best-effort heartbeat with `appState: "background"` (`fetch(..., { keepalive: true })`).
+- Owner heartbeats include `batteryPct` and `charging` from `navigator.getBattery()` (Android Chrome; silently omitted where unsupported).
+- The heartbeat response carries the current `sharing` settings, so the owner's client learns about a paused/disabled sharing state within a minute even if changed from another device.
+- Presence window = **90 s**. Partner UI shows "Active now" only if `appState === 'foreground'` and `now − lastSeenAt ≤ 90 s`; otherwise "Last seen X ago". **An expired heartbeat is never rendered as "offline"** — phones suspend apps without warning.
+- Heartbeats are cheap single-row updates; no heartbeat history is stored.
+
+---
+
+## 5. Optional self-hosted ntfy provider (future add-on, specified now)
+
+This preserves the self-hosted, Google-free channel from the original chat. It is **not needed for the PWA-only v1**: a PWA cannot subscribe to ntfy in the background, so Web Push remains the channel that wakes a closed PWA. ntfy is useful when the owner wants notifications without Google's push infrastructure: the **ntfy Android app** (F-Droid/GitHub) keeps its own connection to the self-hosted ntfy server and shows a generic "tap to open" alert.
+
+### 5.1 Architecture
+
+```text
+Her PWA ──POST /messages──▶ Node server ──stores message──▶ SQLite
+                                  │
+                                  ├─ push_jobs(provider=webpush) ─▶ Web Push endpoint ─▶ his PWA
+                                  └─ push_jobs(provider=ntfy)    ─▶ POST https://push.example.com (JSON, Bearer token)
+                                                                        └─▶ ntfy Android app (persistent connection)
+                                                                              └─ tap "click" URL ─▶ https://annoy.example.com/inbox
+                                                                                                     └─ syncs messages from API
+```
+
+- **Separate hostname:** `push.example.com` → ntfy. Keeps ntfy's persistent-connection settings away from the app origin and Cloudflare's proxy read timeout. Test through Cloudflare first (WebSockets/HTTP streaming supported) and fall back to a DNS-only record with direct TLS (Let's Encrypt) to the ntfy host if connections get cut.
+- **Self-hosted ntfy config (minimum):** `base-url: https://push.example.com`, `listen-http: 127.0.0.1:2586`, `behind-proxy: true`, `auth-default-access: deny-all`; create a dedicated user + access token with write access to the topic (or read/write if anything subscribes server-side — it doesn't).
+- **Topic:** random and unguessable, e.g. `am-<32 hex chars>` in `NTFY_TOPIC`. The topic is not authentication; the Bearer token is.
+- **Publishing:** `POST ${NTFY_URL}` with `Authorization: Bearer ${NTFY_TOKEN}` and JSON body:
+  ```json
+  {
+    "topic": "am-…",
+    "title": "Annoy Me",
+    "message": "<sealed envelope JSON string>",
+    "priority": 3,
+    "click": "https://annoy.example.com/inbox",
+    "tags": ["love_letter"]
+  }
+  ```
+  Nothing outside the envelope reveals content: title, click URL and tags are constant/generic. The ntfy server sees ciphertext + topic + timing only.
+- **Client side (owner):** install the ntfy Android app → add server `https://push.example.com` → sign in / use token → subscribe to the topic with instant delivery. Tapping the alert opens the inbox URL; the PWA syncs and shows the real content. If he prefers zero duplicate alerts, he can keep only one of: PWA Web Push, ntfy app notifications.
+- **Retention/privacy note:** set ntfy `cache-duration` short (e.g. `12h`) or `0` for the topic; messages are ciphertext anyway.
+
+### 5.2 Sealed envelope (AES-256-GCM)
+
+Application-level encryption so the ntfy server (and anyone reading its cache) cannot read payloads. Used **only** for ntfy hint payloads; Web Push has its own RFC 8291 encryption.
+
+```json
+{ "v": 1, "kid": "k1", "alg": "A256GCM", "nonce": "<base64url, 12 bytes>", "ct": "<base64url, ciphertext||tag>" }
+```
+
+| Part | Rule |
+|---|---|
+| Key | 32 random bytes, base64url. Server config: `NTFY_ENVELOPE_KEYS` = JSON map `{ "k1": "<key>", "k2": "<key>" }`, `NTFY_ENVELOPE_ACTIVE_KID=k2`. The same key(s) go into any future native client (Android Keystore for storage). |
+| Nonce | 96-bit random (`crypto.getRandomValues(new Uint8Array(12))`), fresh for every publish. Track a per-key publish counter and refuse to start a key after 2³² publishes (unreachable for two people, but cheap to enforce). Never reuse a nonce with the same key. |
+| AAD | `annoy:v1:<kid>` (UTF-8). Binds version and key id to the ciphertext. |
+| Ciphertext | `ct = AES-256-GCM(key, nonce, plaintextJSON, AAD)`; WebCrypto returns ciphertext‖16-byte tag. |
+| Decryption | Reject unknown `kid`; try active key first; on `OperationError` (tamper) discard silently. |
+| Rotation | Add `k2` as active, keep `k1` decryptable for 14 days, then remove `k1` from configs. Publish always uses the active `kid`. |
+| Transport | Always HTTPS to ntfy; TLS is a separate layer and never skipped. |
+| Size | Hint plaintext < 512 bytes; whole envelope < 1 KB (well under ntfy's 4 KB message limit). |
+
+Reference implementation lives in `src/lib/shared/envelope.ts` (isomorphic, WebCrypto only; unit-tested for round-trip, tamper detection and nonce uniqueness).
+
+### 5.3 Encrypted hint plaintext (v1 use)
+
+```json
+{ "id": "ntf_01", "type": "message", "seq": 42, "kind": "notify", "ts": 1798212780 }
+```
+No message text is ever placed in the ntfy envelope in v1 — the envelope is a doorbell, the app fetches content over HTTPS with its own auth. (A future native client could decrypt richer payloads; see §5.4.)
+
+### 5.4 Typed protocol (design reserved for a native client / request-response over ntfy)
+
+The chat explored using ntfy as a typed message carrier with request/response. That remains a future option on the same sealed envelope; message types:
+
+| Direction | `type` | Meaning |
+|---|---|---|
+| Server → phone | `notification` | Show a notification (what v1 uses as `message`) |
+| Server → phone | `command` | e.g. `{ "action": "get_location" }` with correlation `id` |
+| Server → phone | `status_request` / `sync_request` | Ask the app to report status / upload pending data |
+| Server → phone | `config_update` / `status_update` | Push new config or app state |
+| Phone → server | `response` | Reply to `command` (`id`, `status`, `data`) |
+| Phone → server | `telemetry` / `heartbeat` / `event` | GPS/HR/battery uploads, presence, lifecycle events |
+
+Phone → server data uploads stay on ordinary HTTPS POST to `/api/v1` (better auth, validation, retries and size limits than publishing to ntfy). ntfy is never the database or the RPC system.
+
+### 5.5 Enablement checklist (when this moves from "future" to "doing")
+
+1. Deploy ntfy on `push.example.com` with TLS, `deny-all` default access, dedicated user/token, random topic, short cache.
+2. Set `NTFY_ENABLED=true`, `NTFY_URL`, `NTFY_TOKEN`, `NTFY_TOPIC`, `NTFY_ENVELOPE_KEYS`, `NTFY_ENVELOPE_ACTIVE_KID`.
+3. Register the ntfy target for the owner (pseudo-subscription row or config-driven target) and verify the worker enqueues `provider='ntfy'` jobs.
+4. Install the ntfy Android app on his phone, subscribe, verify alert + tap → inbox.
+5. Add battery measurement over a normal day (the chat's 0–1 %/17 h figure is the ntfy developer's own measurement, not a guarantee) and decide whether Web Push stays on for his device.
+
+---
+
+## 6. Sync strategy (why there are no WebSockets)
+
+| Trigger | Owner (Home / History / Map) | Partner (Home / History / Map) |
+|---|---|---|---|
+| App start / mount | Sync the shared thread, heartbeat, register push (if granted) | `GET /status` + sync the shared thread, heartbeat, register push (if granted) |
+| Tab becomes visible | Same | Same |
+| `online` event | Sync + heartbeat | Sync + heartbeat |
+| Push tapped / `push-received` from SW | Sync immediately (`/?m=<seq>` opens the detail) | Sync immediately (`/?m=<seq>` opens the detail) |
+| `location-request` from SW (other person pressed Request update!) | `telemetry.refreshNow()` → heartbeat + immediate location sample (if visible & sharing on; deferred to visible) | Same |
+| Visible-tab timer | 30 s message sync on Home; 30 s history sync on History | 30 s thread + status sync on Home; 30 s history sync on History |
+| Map screen visible | 30 s own track | 30 s status + track |
+
+That is at most a few small requests per minute **only while a screen is on**, zero while backgrounded or closed. It sidesteps Cloudflare's proxy read timeout entirely and avoids keeping a connection alive on a phone that the OS will suspend anyway.
+
+---
+
+## 7. Verification
+
+- **Unit:** payload builder for every `kind` × `preview` combination, the test hint and `buildLocationRequestHint(name)` ("Location request" / "<name> has requested a location update"), `sendLocationRequest` refusing when push is disabled; error classification; backoff scheduling; envelope crypto.
+- **Integration:** `POST /messages` creates jobs only for non-silent kinds and only for enabled subscriptions of the recipient (partner → owner, owner → partner; verified live against the DB: an owner → partner notify queued one job on a partner subscription only, and a partner → owner silent message queued none); a `410` from a fake push server disables the subscription and fails the job; a `500` reschedules with backoff; unexplainable errors never fail the message request.
+- **Fake push service:** a tiny local HTTP server in tests acts as the subscription `endpoint`, records requests (headers: `Authorization: vapid t=…, k=…`, `Content-Encoding: aes128gcm`, `TTL`, `Urgency`) and can return `201/410/429/500` on demand.
+- **Manual device checks:** [09 §4.4](./09-roadmap.md#44-manual-device-checklist-real-phones).

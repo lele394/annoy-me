@@ -1,0 +1,144 @@
+import { z } from 'zod';
+
+const trimmed = (min: number, max: number) =>
+	z
+		.string()
+		.transform((s) => s.trim())
+		.pipe(z.string().min(min).max(max));
+
+export const PlatformSchema = z.enum(['ios', 'android', 'other']);
+export const RoleSchema = z.enum(['owner', 'partner']);
+export const MessageKindSchema = z.enum(['silent', 'notify', 'picture', 'drawing']);
+
+export const RedeemSchema = z.object({
+	code: z.string().min(10).max(200),
+	deviceName: trimmed(1, 60),
+	platform: PlatformSchema.optional(),
+	displayName: trimmed(1, 40).optional()
+});
+
+/** Fresh-install onboarding: the first person picks their own name and names this device. */
+export const FirstAccountSchema = z.object({
+	displayName: trimmed(1, 40),
+	deviceName: trimmed(1, 60),
+	platform: PlatformSchema.optional()
+});
+
+/** In-app "Reset install": requires typing RESET so it can never fire by accident. */
+export const InstallResetSchema = z.object({
+	confirm: z
+		.string()
+		.trim()
+		.refine((value) => value === 'RESET', { message: 'Type RESET to confirm the reset.' })
+});
+
+export const ProfilePatchSchema = z
+	.object({
+		displayName: trimmed(1, 40).optional(),
+		historyMapLimit: z.number().int().min(1).max(100).optional()
+	})
+	.refine((value) => value.displayName !== undefined || value.historyMapLimit !== undefined, {
+		message: 'Provide a displayName or historyMapLimit to update'
+	});
+
+export const InviteKindSchema = z.enum(['person', 'device']);
+
+export const InviteCreateSchema = z.object({
+	/** Omitted = the caller's own role (device link). The other role = a person invite (once ever). */
+	role: RoleSchema.optional(),
+	/** Omitted = derived from role vs caller: same role → device, other role → person. */
+	kind: InviteKindSchema.optional(),
+	expiresInHours: z.number().int().min(1).max(168).default(24)
+});
+
+export const PushSubscribeSchema = z.object({
+	endpoint: z
+		.string()
+		.min(10)
+		.max(2048)
+		.refine((value) => {
+			try {
+				return new URL(value).protocol === 'https:';
+			} catch {
+				return false;
+			}
+		}, 'endpoint must be an https URL'),
+	keys: z.object({
+		p256dh: z.string().min(10).max(300),
+		auth: z.string().min(4).max(100)
+	}),
+	platform: PlatformSchema.optional()
+});
+
+export const PushUnsubscribeSchema = z.object({
+	endpoint: z.string().min(10).max(2048)
+});
+
+export const PhotoLocationSchema = z.object({
+	lat: z.number().min(-90).max(90),
+	lon: z.number().min(-180).max(180),
+	accuracyM: z.number().min(0).max(1_000_000).nullish(),
+	source: z.enum(['exif', 'device'])
+});
+
+export const MessageCreateSchema = z.object({
+	clientId: z.uuid(),
+	kind: MessageKindSchema,
+	body: z.string().max(4000).nullish(),
+	mediaId: z
+		.string()
+		.regex(/^med_[A-Za-z0-9_-]{10,64}$/)
+		.nullish(),
+	preview: z.boolean().optional(),
+	location: PhotoLocationSchema.nullish()
+});
+
+export const MessagesQuerySchema = z.object({
+	after: z.coerce.number().int().min(0).optional(),
+	before: z.coerce.number().int().min(0).optional(),
+	limit: z.coerce.number().int().min(1).max(100).default(50)
+});
+
+export const ReadSchema = z.object({
+	upTo: z.number().int().min(0)
+});
+
+export const SharingPatchSchema = z
+	.object({
+		locationEnabled: z.boolean().optional(),
+		shareBattery: z.boolean().optional(),
+		shareHeartRate: z.boolean().optional()
+	})
+	.refine((value) => Object.values(value).some((v) => v !== undefined), {
+		message: 'Provide at least one setting to update'
+	});
+
+export const HeartbeatSchema = z.object({
+	appState: z.enum(['foreground', 'background']),
+	batteryPct: z.number().int().min(0).max(100).nullish(),
+	charging: z.boolean().nullish()
+});
+
+export const LocationSampleSchema = z.object({
+	clientId: z.string().min(1).max(64),
+	recordedAt: z.iso.datetime(),
+	lat: z.number().min(-90).max(90),
+	lon: z.number().min(-180).max(180),
+	accuracyM: z.number().min(0).max(1_000_000).nullish(),
+	altitudeM: z.number().min(-1000).max(100_000).nullish(),
+	speedMps: z.number().min(0).max(1000).nullish(),
+	headingDeg: z.number().min(0).max(360).nullish()
+});
+
+export const LocationBatchSchema = z.object({
+	epoch: z.number().int().min(0),
+	samples: z.array(LocationSampleSchema).min(1).max(500)
+});
+
+export const HeartRateCreateSchema = z.object({
+	bpm: z.number().int().min(20).max(250),
+	recordedAt: z.iso.datetime().optional(),
+	source: z.literal('manual').default('manual')
+});
+
+

@@ -1,0 +1,68 @@
+#!/usr/bin/env node
+// Consistent SQLite backup + uploads copy + manifest. Keeps the newest 14 backup sets.
+// Usage: npm run backup            (BACKUP_DIR env or ./backups)
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync, backup } from 'node:sqlite';
+import { ROOT, dataDirFromEnv, loadEnv } from './_lib.mjs';
+
+loadEnv();
+
+const dataDir = dataDirFromEnv();
+const dbPath = path.join(dataDir, 'app.db');
+const uploadsDir = path.join(dataDir, 'uploads');
+if (!fs.existsSync(dbPath)) {
+	console.error(`No database at ${dbPath}. Run "npm run setup" first.`);
+	process.exit(1);
+}
+const backupRoot = path.resolve(ROOT, process.env.BACKUP_DIR || 'backups');
+fs.mkdirSync(backupRoot, { recursive: true });
+
+const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '').replace('T', '-');
+const setDir = path.join(backupRoot, `backup-${stamp}`);
+fs.mkdirSync(setDir, { recursive: true });
+
+const target = path.join(setDir, 'app.db');
+const source = new DatabaseSync(dbPath, { readOnly: true });
+const pages = await backup(source, target);
+const counts = {};
+for (const table of ['users', 'devices', 'messages', 'media', 'location_samples', 'heart_rate_samples']) {
+	try {
+		counts[table] = source.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+	} catch {
+		counts[table] = null;
+	}
+}
+source.close();
+
+let mediaFiles = 0;
+if (fs.existsSync(uploadsDir)) {
+	const destUploads = path.join(setDir, 'uploads');
+	fs.cpSync(uploadsDir, destUploads, { recursive: true });
+	const walk = (dir) => {
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory()) walk(full);
+			else mediaFiles += 1;
+		}
+	};
+	walk(destUploads);
+}
+fs.writeFileSync(
+	path.join(setDir, 'manifest.json'),
+	JSON.stringify({ createdAt: new Date().toISOString(), pages, counts, mediaFiles, appVersion: '0.1.0' }, null, 2)
+);
+
+// Prune old backup sets (keep newest 14).
+const sets = fs
+	.readdirSync(backupRoot, { withFileTypes: true })
+	.filter((e) => e.isDirectory() && e.name.startsWith('backup-'))
+	.map((e) => e.name)
+	.sort()
+	.reverse();
+for (const old of sets.slice(14)) {
+	fs.rmSync(path.join(backupRoot, old), { recursive: true, force: true });
+}
+
+console.log(`Backup written to ${setDir}`);
+console.log(`  ${JSON.stringify(counts)} · ${mediaFiles} media file(s) · ${pages} page(s)`);

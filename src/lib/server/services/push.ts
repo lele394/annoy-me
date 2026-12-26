@@ -1,0 +1,447 @@
+import { sendNotification, setVapidDetails } from 'web-push';
+import type { DatabaseSync } from 'node:sqlite';
+import { config } from '../config';
+import { db, tx } from '../db';
+import { newId } from '../ids';
+import { ApiError } from '../http';
+import { logger } from '../logger';
+import { USER_IDS } from '#lib/shared/constants.ts';
+import type { MessageKind, Platform } from '#lib/shared/types.ts';
+import type { AuthContext } from './auth';
+
+export type PushErrorCode =
+	| 'gone'
+	| 'rate_limited'
+	| 'server_error'
+	| 'timeout'
+	| 'network_error'
+	| 'unauthorized'
+	| 'bad_request';
+
+export interface PushHint {
+	v: 1;
+	type: 'message' | 'test' | 'location_request';
+	seq?: number;
+	kind?: MessageKind;
+	title?: string;
+	body?: string;
+	tag?: string;
+	url?: string;
+}
+
+let vapidConfigured = false;
+
+function ensureVapid(): void {
+	if (vapidConfigured) return;
+	if (!config.pushEnabled || !config.vapidPublicKey || !config.vapidPrivateKey) {
+		throw new Error('Push is not configured');
+	}
+	setVapidDetails(config.vapidSubject, config.vapidPublicKey, config.vapidPrivateKey);
+	vapidConfigured = true;
+}
+
+function clip(text: string, max = 180): string {
+	return text.length > max ? text.slice(0, max - 1).trimEnd() + '…' : text;
+}
+
+/** Build the doorbell payload for a message. `silent` never reaches this function. */
+export function buildMessageHint(
+	message: { seq: number; kind: MessageKind; body: string | null; preview: boolean },
+	senderName: string
+): PushHint {
+	const preview = message.preview && Boolean(message.body);
+	let body: string;
+	if (message.kind === 'notify') {
+		body = preview && message.body ? clip(message.body) : 'Sent you something 🙃';
+	} else if (message.kind === 'picture') {
+		body = preview && message.body ? clip(message.body) : '📷 Sent you a picture';
+	} else {
+		body = preview && message.body ? clip(message.body) : '✏️ Sent you a drawing';
+	}
+	return {
+		v: 1,
+		type: 'message',
+		seq: message.seq,
+		kind: message.kind,
+		title: senderName,
+		body,
+		tag: `msg-${message.seq}`,
+		url: `/?m=${message.seq}`
+	};
+}
+
+export function testHint(): PushHint {
+	return { v: 1, type: 'test' };
+}
+
+/** "Alex has requested a location update" — sent to the other person's devices; their app takes a fresh fix on receipt. */
+export function buildLocationRequestHint(requesterName: string): PushHint {
+	return {
+		v: 1,
+		type: 'location_request',
+		title: 'Location request',
+		body: `${requesterName} has requested a location update`,
+		tag: 'location-request',
+		url: '/'
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions
+// ---------------------------------------------------------------------------
+
+export function upsertSubscription(
+	auth: AuthContext,
+	input: {
+		endpoint: string;
+		keys: { p256dh: string; auth: string };
+		platform?: Platform;
+		userAgent: string | null;
+	}
+): { id: string } {
+	const now = Date.now();
+	const existing = db()
+		.prepare('SELECT id FROM push_subscriptions WHERE endpoint = ?')
+		.get(input.endpoint) as { id: string } | undefined;
+	const id = existing?.id ?? newId('ps', 12);
+	db()
+		.prepare(
+			`INSERT INTO push_subscriptions
+			   (id, device_id, user_id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(endpoint) DO UPDATE SET
+			   device_id = excluded.device_id,
+			   user_id = excluded.user_id,
+			   p256dh = excluded.p256dh,
+			   auth = excluded.auth,
+			   user_agent = excluded.user_agent,
+			   updated_at = excluded.updated_at,
+			   failure_count = 0,
+			   disabled_at = NULL,
+			   disabled_reason = NULL`
+		)
+		.run(
+			id,
+			auth.device.id,
+			auth.user.id,
+			input.endpoint,
+			input.keys.p256dh,
+			input.keys.auth,
+			input.userAgent?.slice(0, 300) ?? null,
+			now,
+			now
+		);
+	if (input.platform && input.platform !== auth.device.platform) {
+		db().prepare('UPDATE devices SET platform = ? WHERE id = ?').run(input.platform, auth.device.id);
+	}
+	return { id };
+}
+
+export function removeSubscription(auth: AuthContext, endpoint: string): void {
+	db().prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?').run(
+		endpoint,
+		auth.user.id
+	);
+}
+
+interface SubscriptionRow {
+	id: string;
+	device_id: string;
+	user_id: string;
+	endpoint: string;
+	p256dh: string;
+	auth: string;
+	failure_count: number;
+	disabled_at: number | null;
+}
+
+/**
+ * Called inside the message-creation transaction. Enqueues one job per subscription of the
+ * recipient (the other person): partner → owner's devices, owner → partner's devices.
+ */
+export function enqueuePushJobs(
+	database: DatabaseSync,
+	message: {
+		seq: number;
+		kind: MessageKind;
+		body: string | null;
+		preview: boolean;
+		senderId: string;
+	},
+	now: number
+): void {
+	if (message.kind === 'silent' || !config.pushEnabled) return;
+	const recipientId = message.senderId === USER_IDS.owner ? USER_IDS.partner : USER_IDS.owner;
+	const subs = database
+		.prepare(
+			`SELECT id FROM push_subscriptions
+			 WHERE user_id = ? AND disabled_at IS NULL`
+		)
+		.all(recipientId) as Array<{ id: string }>;
+	const insert = database.prepare(
+		`INSERT OR IGNORE INTO push_jobs (message_seq, subscription_id, provider, status, attempts, next_attempt_at, created_at)
+		 VALUES (?, ?, 'webpush', 'pending', 0, ?, ?)`
+	);
+	for (const sub of subs) insert.run(message.seq, sub.id, now, now);
+}
+
+// ---------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------
+
+class PushSendError extends Error {
+	constructor(
+		public code: PushErrorCode,
+		message: string
+	) {
+		super(message);
+	}
+}
+
+function classifyError(err: unknown): PushErrorCode {
+	const anyErr = err as { statusCode?: number; code?: string; message?: string };
+	const status = anyErr?.statusCode;
+	if (status === 404 || status === 410) return 'gone';
+	if (status === 429) return 'rate_limited';
+	if (status === 401 || status === 403) return 'unauthorized';
+	if (typeof status === 'number' && status >= 500) return 'server_error';
+	if (typeof status === 'number' && status >= 400) return 'bad_request';
+	const code = String(anyErr?.code ?? '').toUpperCase();
+	if (code.includes('TIMEOUT') || /timed? ?out/i.test(anyErr?.message ?? '')) return 'timeout';
+	return 'network_error';
+}
+
+async function sendWebPush(sub: SubscriptionRow, hint: PushHint): Promise<void> {
+	ensureVapid();
+	try {
+		await sendNotification(
+			{ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+			JSON.stringify(hint),
+			{ TTL: 600, urgency: 'high', timeout: 10_000, contentEncoding: 'aes128gcm' }
+		);
+	} catch (err) {
+		throw new PushSendError(classifyError(err), (err as Error).message || 'push failed');
+	}
+}
+
+const BACKOFF_MS = [30_000, 120_000, 600_000];
+const MAX_ATTEMPTS = 4;
+const MAX_FAILURES_BEFORE_DISABLE = 10;
+
+interface DueJobRow {
+	job_id: number;
+	message_seq: number;
+	subscription_id: string;
+	attempts: number;
+	kind: MessageKind;
+	body: string | null;
+	preview: number;
+	sender_name: string;
+	endpoint: string;
+	p256dh: string;
+	auth: string;
+	failure_count: number;
+}
+
+/** Drain due push jobs. Safe to call repeatedly; returns number of jobs processed. */
+export async function processPushJobs(now = Date.now()): Promise<number> {
+	if (!config.pushEnabled) return 0;
+	const due = db()
+		.prepare(
+			`SELECT j.id AS job_id, j.message_seq, j.subscription_id, j.attempts,
+			        m.kind, m.body, m.preview, u.display_name AS sender_name,
+			        s.endpoint, s.p256dh, s.auth, s.failure_count
+			 FROM push_jobs j
+			 JOIN messages m ON m.seq = j.message_seq
+			 JOIN users u ON u.id = m.sender_id
+			 JOIN push_subscriptions s ON s.id = j.subscription_id
+			 WHERE j.status = 'pending' AND j.next_attempt_at <= ?
+			 ORDER BY j.id ASC LIMIT 20`
+		)
+		.all(now) as unknown as DueJobRow[];
+
+	for (const job of due) {
+		const sub: SubscriptionRow = {
+			id: job.subscription_id,
+			device_id: '',
+			user_id: '',
+			endpoint: job.endpoint,
+			p256dh: job.p256dh,
+			auth: job.auth,
+			failure_count: job.failure_count,
+			disabled_at: null
+		};
+		const hint = buildMessageHint(
+			{ seq: job.message_seq, kind: job.kind, body: job.body, preview: job.preview === 1 },
+			job.sender_name
+		);
+		try {
+			await sendWebPush(sub, hint);
+			const done = Date.now();
+			tx((database) => {
+				database
+					.prepare(
+						"UPDATE push_jobs SET status = 'sent', sent_at = ?, attempts = attempts + 1, last_error = NULL WHERE id = ?"
+					)
+					.run(done, job.job_id);
+				database
+					.prepare(
+						'UPDATE push_subscriptions SET last_success_at = ?, failure_count = 0 WHERE id = ?'
+					)
+					.run(done, job.subscription_id);
+			});
+		} catch (err) {
+			const code = err instanceof PushSendError ? err.code : 'network_error';
+			const done = Date.now();
+			tx((database) => {
+				if (code === 'gone') {
+					database
+						.prepare(
+							"UPDATE push_jobs SET status = 'failed', attempts = attempts + 1, last_error = 'gone' WHERE id = ?"
+						)
+						.run(job.job_id);
+					database
+						.prepare(
+							"UPDATE push_subscriptions SET disabled_at = ?, disabled_reason = 'gone', failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?"
+						)
+						.run(done, done, job.subscription_id);
+					database
+						.prepare(
+							"UPDATE push_jobs SET status = 'cancelled', last_error = 'subscription_disabled' WHERE subscription_id = ? AND status = 'pending'"
+						)
+						.run(job.subscription_id);
+					return;
+				}
+				if (code === 'unauthorized') {
+					database
+						.prepare(
+							"UPDATE push_jobs SET status = 'failed', attempts = attempts + 1, last_error = 'unauthorized' WHERE id = ?"
+						)
+						.run(job.job_id);
+					database
+						.prepare(
+							'UPDATE push_subscriptions SET failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?'
+						)
+						.run(done, job.subscription_id);
+					return;
+				}
+				const attempts = job.attempts + 1;
+				if (attempts >= MAX_ATTEMPTS) {
+					database
+						.prepare('UPDATE push_jobs SET status = ?, attempts = ?, last_error = ? WHERE id = ?')
+						.run('failed', attempts, code, job.job_id);
+				} else {
+					const delay = BACKOFF_MS[Math.min(attempts - 1, BACKOFF_MS.length - 1)];
+					database
+						.prepare(
+							"UPDATE push_jobs SET attempts = ?, next_attempt_at = ?, last_error = ? WHERE id = ?"
+						)
+						.run(attempts, done + delay, code, job.job_id);
+				}
+				database
+					.prepare(
+						'UPDATE push_subscriptions SET failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?'
+					)
+					.run(done, job.subscription_id);
+				if (job.failure_count + 1 >= MAX_FAILURES_BEFORE_DISABLE) {
+					database
+						.prepare(
+							"UPDATE push_subscriptions SET disabled_at = ?, disabled_reason = 'too_many_failures' WHERE id = ?"
+						)
+						.run(done, job.subscription_id);
+				}
+			});
+			logger.warn('push_job_failed', {
+				jobId: job.job_id,
+				messageSeq: job.message_seq,
+				code,
+				attempt: job.attempts + 1
+			});
+		}
+	}
+	return due.length;
+}
+
+function subscriptionToTarget(row: SubscriptionRow) {
+	return row;
+}
+
+/** Send a hint synchronously to every enabled subscription of a user (no queue). */
+async function sendHintToUser(
+	userId: string,
+	hint: PushHint
+): Promise<{ sent: number; failed: number; errors: string[] }> {
+	const subs = db()
+		.prepare(
+			'SELECT id, device_id, user_id, endpoint, p256dh, auth, failure_count, disabled_at FROM push_subscriptions WHERE user_id = ? AND disabled_at IS NULL'
+		)
+		.all(userId) as unknown as SubscriptionRow[];
+	let sent = 0;
+	let failed = 0;
+	const errors: string[] = [];
+	for (const sub of subs) {
+		try {
+			await sendWebPush(subscriptionToTarget(sub), hint);
+			sent += 1;
+			db()
+				.prepare('UPDATE push_subscriptions SET last_success_at = ?, failure_count = 0 WHERE id = ?')
+				.run(Date.now(), sub.id);
+		} catch (err) {
+			failed += 1;
+			const code = err instanceof PushSendError ? err.code : 'network_error';
+			errors.push(code);
+			const now = Date.now();
+			if (code === 'gone') {
+				db()
+					.prepare(
+						"UPDATE push_subscriptions SET disabled_at = ?, disabled_reason = 'gone', failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?"
+					)
+					.run(now, now, sub.id);
+			} else if (code !== 'unauthorized') {
+				db()
+					.prepare(
+						'UPDATE push_subscriptions SET failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?'
+					)
+					.run(now, sub.id);
+			}
+		}
+	}
+	return { sent, failed, errors };
+}
+
+/** Send a test notification synchronously to every enabled subscription of the caller. */
+export async function sendTestNotification(userId: string): Promise<{
+	sent: number;
+	failed: number;
+	errors: string[];
+}> {
+	if (!config.pushEnabled) {
+		throw new ApiError(400, 'push_disabled', 'Push notifications are not configured on the server.');
+	}
+	return sendHintToUser(userId, testHint());
+}
+
+/**
+ * Ask the other person for a fresh location: sends "{name} has requested a location update" to
+ * their enabled subscriptions right now (not queued). Their app samples + uploads a fresh spot
+ * when it is open, or when they tap the notification to open it.
+ */
+export async function sendLocationRequest(requester: AuthContext): Promise<{
+	sent: number;
+	failed: number;
+	errors: string[];
+}> {
+	if (!config.pushEnabled) {
+		throw new ApiError(400, 'push_disabled', 'Notifications are not set up on this server.');
+	}
+	const recipientId = requester.user.id === USER_IDS.owner ? USER_IDS.partner : USER_IDS.owner;
+	return sendHintToUser(recipientId, buildLocationRequestHint(requester.user.displayName));
+}
+
+/** Remove all push subscriptions and pending jobs (used after rotating VAPID keys). */
+export function resetPushData(): void {
+	tx((database) => {
+		database.prepare("UPDATE push_jobs SET status = 'cancelled' WHERE status = 'pending'").run();
+		database.prepare('DELETE FROM push_subscriptions').run();
+	});
+}

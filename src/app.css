@@ -1,0 +1,819 @@
+@import '@fontsource-variable/fredoka';
+@import 'maplibre-gl/dist/maplibre-gl.css';
+@import 'tailwindcss';
+
+/* ==========================================================================
+   Annoy Me — "Sticker & Ink" visual system
+   See design_docs/12-visual-design.md for the full rationale.
+   ========================================================================== */
+
+:root {
+	color-scheme: light dark;
+
+	/* Surfaces */
+	--paper: #fbf6ec;
+	--card: #ffffff;
+	--sunken: #f3ecdd;
+
+	/* Ink */
+	--ink: #1f1b2d;
+	--ink-soft: #6a6478;
+	--hairline: #e7dfcf;
+
+	/* Outlines & offset shadows (the "sticker" look) */
+	--pop-border: #1f1b2d;
+	--pop-shadow: #1f1b2d;
+	--field-border: #1f1b2d;
+
+	/* Role & semantic accents (always paired with ink text; contrasts verified >= 4.5:1) */
+	--coral: #ff6b5c;
+	--coral-soft: #ffe3dd;
+	--sky: #6b9bff;
+	--sky-soft: #e3ecff;
+	--butter: #ffd447;
+	--butter-soft: #fff3c9;
+	--mint: #5bd69b;
+	--mint-soft: #ddf6e9;
+	--cherry: #ff5a6e;
+	--cherry-soft: #ffe1e5;
+	--on-accent: #1f1b2d;
+
+	--focus: #1f5fd6;
+	--scrim: rgba(20, 16, 32, 0.52);
+
+	--nav-active: var(--coral);
+	--nav-active-soft: var(--coral-soft);
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--paper: #131118;
+		--card: #1c1a25;
+		--sunken: #262332;
+
+		--ink: #f7f2e8;
+		--ink-soft: #aba5bc;
+		--hairline: #353143;
+
+		--pop-border: #07060b;
+		--pop-shadow: #000000;
+		--field-border: #3a3648;
+
+		--coral: #ff8375;
+		--coral-soft: #3b2530;
+		--sky: #82a9ff;
+		--sky-soft: #1f2b4a;
+		--butter: #ffd86b;
+		--butter-soft: #3b3320;
+		--mint: #57dda2;
+		--mint-soft: #16342a;
+		--cherry: #ff7b87;
+		--cherry-soft: #3a2028;
+		--on-accent: #131118;
+
+		--focus: #ffe08a;
+		--scrim: rgba(0, 0, 0, 0.62);
+	}
+}
+
+@theme inline {
+	--color-paper: var(--paper);
+	--color-card: var(--card);
+	--color-sunken: var(--sunken);
+	--color-ink: var(--ink);
+	--color-ink-soft: var(--ink-soft);
+	--color-hairline: var(--hairline);
+	--color-coral: var(--coral);
+	--color-coral-soft: var(--coral-soft);
+	--color-sky: var(--sky);
+	--color-sky-soft: var(--sky-soft);
+	--color-butter: var(--butter);
+	--color-butter-soft: var(--butter-soft);
+	--color-mint: var(--mint);
+	--color-mint-soft: var(--mint-soft);
+	--color-cherry: var(--cherry);
+	--color-cherry-soft: var(--cherry-soft);
+	--color-pop-border: var(--pop-border);
+	--color-pop-shadow: var(--pop-shadow);
+	--font-display: 'Fredoka Variable', ui-rounded, 'SF Pro Rounded', 'Segoe UI', system-ui, sans-serif;
+	--font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+}
+
+@layer base {
+	html {
+		-webkit-text-size-adjust: 100%;
+		background: var(--paper);
+	}
+
+	body {
+		min-height: 100dvh;
+		background: var(--paper);
+		color: var(--ink);
+		font-family: var(--font-sans);
+		font-size: 16px;
+		line-height: 1.5;
+		-webkit-font-smoothing: antialiased;
+		text-rendering: optimizeLegibility;
+		overscroll-behavior-y: none;
+		-webkit-tap-highlight-color: transparent;
+	}
+
+	h1,
+	h2,
+	h3,
+	.font-display {
+		font-family: var(--font-display);
+		font-weight: 600;
+		letter-spacing: -0.01em;
+		line-height: 1.1;
+	}
+
+	button,
+	a,
+	input,
+	textarea,
+	select {
+		touch-action: manipulation;
+	}
+
+	:focus-visible {
+		outline: 3px solid var(--focus);
+		outline-offset: 2px;
+		border-radius: 10px;
+	}
+
+	::selection {
+		background: var(--butter);
+		color: #1f1b2d;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		*,
+		*::before,
+		*::after {
+			animation-duration: 0.001ms !important;
+			animation-iteration-count: 1 !important;
+			transition-duration: 0.001ms !important;
+			scroll-behavior: auto !important;
+		}
+	}
+}
+
+@layer components {
+	/* ---------------------------------------------------------------- layout */
+	.screen {
+		width: 100%;
+		max-width: 560px;
+		margin-inline: auto;
+		padding-inline: 20px;
+	}
+
+	.page-pad {
+		padding-top: calc(20px + env(safe-area-inset-top));
+		padding-bottom: calc(118px + env(safe-area-inset-bottom));
+	}
+
+	/* ---------------------------------------------------------------- cards */
+	.card {
+		background: var(--card);
+		border: 2px solid var(--hairline);
+		border-radius: 24px;
+	}
+
+	.card-pop {
+		background: var(--card);
+		border: 2px solid var(--pop-border);
+		border-radius: 24px;
+		box-shadow: 5px 5px 0 0 var(--pop-shadow);
+	}
+
+	.card-pop-sm {
+		background: var(--card);
+		border: 2px solid var(--pop-border);
+		border-radius: 20px;
+		box-shadow: 3px 3px 0 0 var(--pop-shadow);
+	}
+
+	.dashed-divider {
+		border: 0;
+		border-top: 2px dashed var(--hairline);
+		margin-block: 14px;
+	}
+
+	/* -------------------------------------------------------------- buttons */
+	.btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 8px;
+		min-height: 48px;
+		padding: 10px 18px;
+		border: 2px solid var(--pop-border);
+		border-radius: 16px;
+		background: var(--card);
+		color: var(--ink);
+		font-family: var(--font-display);
+		font-size: 16px;
+		font-weight: 600;
+		letter-spacing: 0.01em;
+		line-height: 1.1;
+		box-shadow: 3px 3px 0 0 var(--pop-shadow);
+		transition:
+			transform 0.1s ease-out,
+			box-shadow 0.1s ease-out,
+			filter 0.15s ease-out;
+		user-select: none;
+		cursor: pointer;
+	}
+
+	.btn:hover:not(:disabled) {
+		filter: brightness(1.03);
+	}
+
+	.btn:active:not(:disabled) {
+		transform: translate(3px, 3px);
+		box-shadow: 0 0 0 0 var(--pop-shadow);
+	}
+
+	.btn:disabled {
+		opacity: 0.45;
+		box-shadow: none;
+		transform: none;
+		cursor: not-allowed;
+	}
+
+	.btn-primary {
+		background: var(--coral);
+		color: var(--on-accent);
+	}
+
+	.btn-sky {
+		background: var(--sky);
+		color: var(--on-accent);
+	}
+
+	.btn-butter {
+		background: var(--butter);
+		color: var(--on-accent);
+	}
+
+	.btn-mint {
+		background: var(--mint);
+		color: var(--on-accent);
+	}
+
+	.btn-danger {
+		background: var(--cherry-soft);
+		color: var(--ink);
+	}
+
+	.btn-quiet {
+		background: transparent;
+		border-color: transparent;
+		box-shadow: none;
+		color: var(--ink-soft);
+	}
+
+	.btn-quiet:hover:not(:disabled) {
+		background: var(--sunken);
+	}
+
+	.btn-quiet:active:not(:disabled) {
+		transform: none;
+	}
+
+	.btn-sm {
+		min-height: 40px;
+		padding: 6px 14px;
+		font-size: 14px;
+		border-radius: 14px;
+		box-shadow: 2px 2px 0 0 var(--pop-shadow);
+	}
+
+	.btn-lg {
+		min-height: 56px;
+		font-size: 18px;
+		border-radius: 18px;
+		box-shadow: 4px 4px 0 0 var(--pop-shadow);
+	}
+
+	.btn-lg:active:not(:disabled) {
+		transform: translate(4px, 4px);
+	}
+
+	.btn-block {
+		width: 100%;
+	}
+
+	.icon-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 44px;
+		height: 44px;
+		border-radius: 14px;
+		color: var(--ink);
+		background: transparent;
+		border: 2px solid transparent;
+		cursor: pointer;
+	}
+
+	.icon-btn:hover {
+		background: var(--sunken);
+	}
+
+	/* An icon button that also carries the card-pop-sm sticker look (recenter, profile). */
+	.icon-btn.card-pop-sm,
+	.icon-btn.card-pop-sm:hover {
+		background: var(--card);
+		border-color: var(--pop-border);
+		box-shadow: 3px 3px 0 0 var(--pop-shadow);
+	}
+
+	/* --------------------------------------------------------------- fields */
+	.field-label {
+		display: block;
+		font-family: var(--font-display);
+		font-size: 13px;
+		font-weight: 600;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+		color: var(--ink-soft);
+		margin-bottom: 6px;
+	}
+
+	.input {
+		display: block;
+		width: 100%;
+		min-height: 50px;
+		padding: 12px 14px;
+		background: var(--card);
+		color: var(--ink);
+		border: 2px solid var(--field-border);
+		border-radius: 16px;
+		font-size: 16px;
+		line-height: 1.4;
+		box-shadow: 2px 2px 0 0 color-mix(in srgb, var(--pop-shadow) 35%, transparent);
+	}
+
+	.input::placeholder {
+		color: var(--ink-soft);
+		opacity: 0.75;
+	}
+
+	.input:focus {
+		outline: 3px solid var(--focus);
+		outline-offset: 2px;
+	}
+
+	.textarea {
+		resize: none;
+		min-height: 118px;
+	}
+
+	/* ---------------------------------------------------------- pills/badges */
+	.pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		padding: 4px 10px;
+		border-radius: 999px;
+		border: 2px solid var(--pop-border);
+		font-family: var(--font-display);
+		font-size: 12px;
+		font-weight: 600;
+		line-height: 1.2;
+		white-space: nowrap;
+		color: var(--on-accent);
+		background: var(--card);
+	}
+
+	.pill-mint {
+		background: var(--mint);
+	}
+
+	.pill-coral {
+		background: var(--coral);
+	}
+
+	.pill-sky {
+		background: var(--sky);
+	}
+
+	.pill-butter {
+		background: var(--butter);
+	}
+
+	.pill-soft {
+		background: var(--sunken);
+		color: var(--ink);
+		border-color: var(--hairline);
+	}
+
+	.pill-ghost {
+		background: transparent;
+		border-color: var(--hairline);
+		color: var(--ink-soft);
+	}
+
+	/* ---------------------------------------------------------------- sheets */
+	.sheet-backdrop {
+		position: fixed;
+		inset: 0;
+		z-index: 60;
+		display: flex;
+		align-items: flex-end;
+		justify-content: center;
+		background: var(--scrim);
+		animation: fade-in 0.16s ease-out;
+	}
+
+	.sheet-panel {
+		width: 100%;
+		max-width: 560px;
+		max-height: 92dvh;
+		overflow-y: auto;
+		background: var(--paper);
+		border: 2px solid var(--pop-border);
+		border-bottom: 0;
+		border-radius: 28px 28px 0 0;
+		padding: 10px 20px calc(24px + env(safe-area-inset-bottom));
+		animation: sheet-up 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
+		overscroll-behavior: contain;
+	}
+
+	.sheet-grip {
+		width: 44px;
+		height: 5px;
+		border-radius: 999px;
+		background: var(--hairline);
+		margin: 0 auto 12px;
+	}
+
+	/* ------------------------------------------------------------- nav dock */
+	.nav-dock {
+		position: fixed;
+		left: 0;
+		right: 0;
+		bottom: calc(12px + env(safe-area-inset-bottom));
+		z-index: 40;
+		display: flex;
+		justify-content: center;
+		pointer-events: none;
+		padding-inline: 16px;
+	}
+
+	.nav-dock-inner {
+		pointer-events: auto;
+		display: flex;
+		gap: 4px;
+		padding: 6px;
+		background: var(--card);
+		border: 2px solid var(--pop-border);
+		border-radius: 999px;
+		box-shadow: 4px 4px 0 0 var(--pop-shadow);
+	}
+
+	.nav-link {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 2px;
+		min-width: 82px;
+		min-height: 52px;
+		padding: 6px 14px;
+		border-radius: 999px;
+		border: 2px solid transparent;
+		color: var(--ink-soft);
+		font-family: var(--font-display);
+		font-size: 12px;
+		font-weight: 600;
+		line-height: 1;
+		text-decoration: none;
+		transition:
+			background 0.12s ease-out,
+			color 0.12s ease-out;
+	}
+
+	.nav-link[aria-current='page'] {
+		background: var(--nav-active);
+		color: var(--on-accent);
+		border-color: var(--pop-border);
+		box-shadow: 2px 2px 0 0 var(--pop-shadow);
+	}
+
+	/* ---------------------------------------------------------------- toasts */
+	.toast {
+		pointer-events: auto;
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		max-width: min(92vw, 480px);
+		padding: 10px 16px;
+		border-radius: 999px;
+		border: 2px solid var(--pop-border);
+		background: var(--card);
+		color: var(--ink);
+		font-family: var(--font-display);
+		font-size: 15px;
+		font-weight: 600;
+		box-shadow: 3px 3px 0 0 var(--pop-shadow);
+		animation: toast-in 0.2s ease-out;
+	}
+
+	.toast-in {
+		animation: toast-in 0.2s ease-out;
+	}
+
+	/* -------------------------------------------------------------- skeleton */
+	.skeleton {
+		background: var(--sunken);
+		border-radius: 14px;
+		animation: pulse-soft 1.4s ease-in-out infinite;
+	}
+
+	/* ------------------------------------------------------------- misc bits */
+	.eyebrow {
+		font-family: var(--font-display);
+		font-size: 12px;
+		font-weight: 600;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--ink-soft);
+	}
+
+	.link-quiet {
+		color: var(--ink-soft);
+		text-decoration: underline;
+		text-decoration-style: dotted;
+		text-underline-offset: 3px;
+	}
+
+	.link-quiet:hover {
+		color: var(--ink);
+	}
+}
+
+/* ------------------------------------------------------------------ keyframes */
+@keyframes fade-in {
+	from {
+		opacity: 0;
+	}
+	to {
+		opacity: 1;
+	}
+}
+
+@keyframes sheet-up {
+	from {
+		transform: translateY(28px);
+		opacity: 0.6;
+	}
+	to {
+		transform: translateY(0);
+		opacity: 1;
+	}
+}
+
+@keyframes toast-in {
+	from {
+		transform: translateY(-10px) scale(0.97);
+		opacity: 0;
+	}
+	to {
+		transform: translateY(0) scale(1);
+		opacity: 1;
+	}
+}
+
+@keyframes pulse-soft {
+	0%,
+	100% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0.55;
+	}
+}
+
+@keyframes pop-in {
+	0% {
+		transform: scale(0.96);
+		opacity: 0;
+	}
+	70% {
+		transform: scale(1.01);
+	}
+	100% {
+		transform: scale(1);
+		opacity: 1;
+	}
+}
+
+.animate-pop-in {
+	animation: pop-in 0.24s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+/* ------------------------------------------------------------------- Maps (MapLibre) */
+.maplibregl-map {
+	font-family: var(--font-sans);
+	background: var(--sunken);
+}
+
+.maplibregl-canvas:focus {
+	outline: none;
+}
+
+.maplibregl-ctrl-attrib {
+	background: color-mix(in srgb, var(--card) 90%, transparent) !important;
+	color: var(--ink-soft) !important;
+	border-radius: 12px !important;
+	font-family: var(--font-sans);
+	font-size: 10px !important;
+	line-height: 1.4 !important;
+	padding: 2px 8px !important;
+	margin: 0 0 6px 6px !important;
+}
+
+.maplibregl-ctrl-attrib a {
+	color: var(--ink) !important;
+	text-decoration: none;
+}
+
+.maplibregl-ctrl-attrib a:hover {
+	text-decoration: underline;
+}
+
+.maplibregl-ctrl-bottom-right .maplibregl-ctrl-group {
+	margin: 0 10px 10px 0;
+	background: var(--card) !important;
+	border: 2px solid var(--pop-border);
+	border-radius: 14px;
+	overflow: hidden;
+	box-shadow: 3px 3px 0 0 var(--pop-shadow);
+}
+
+.maplibregl-ctrl-group button {
+	width: 40px !important;
+	height: 40px !important;
+	background: var(--card) !important;
+	border-bottom: 2px solid var(--hairline) !important;
+}
+
+.maplibregl-ctrl-group button + button {
+	border-top: 0 !important;
+}
+
+.maplibregl-ctrl-group button:last-child {
+	border-bottom: 0 !important;
+}
+
+.maplibregl-ctrl-group button:hover {
+	background: var(--sunken) !important;
+}
+
+.maplibregl-ctrl-group button:focus-visible {
+	outline: 3px solid var(--focus);
+	outline-offset: -3px;
+}
+
+@media (prefers-color-scheme: dark) {
+	.maplibregl-ctrl-group button .maplibregl-ctrl-icon {
+		filter: invert(1) brightness(1.1);
+	}
+}
+
+/* Shared marker resets — MapLibre puts its own class on our marker roots. */
+.map-pin-wrap,
+.photo-pin-wrap,
+.map-dot-wrap {
+	background: transparent !important;
+	border: 0 !important;
+}
+
+/* Live location pins: a teardrop whose tip lands on the exact coordinate (bottom centre of the
+   44×56 box) above a small ground dot. The pin is filled with the role colour, outlined in ink. */
+.map-pin-svg {
+	display: block;
+	overflow: visible;
+	transform-origin: 50% 100%;
+	animation: pin-pop 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
+	filter: drop-shadow(2px 2px 0 var(--pop-shadow));
+}
+
+.map-pin-body {
+	fill: var(--sky);
+	stroke: var(--pop-border);
+	stroke-width: 2.5;
+	stroke-linejoin: round;
+}
+
+.map-pin-wrap.is-coral .map-pin-body {
+	fill: var(--coral);
+}
+
+.map-pin-halo {
+	fill: var(--card);
+	stroke: var(--pop-border);
+	stroke-width: 2;
+}
+
+.map-pin-dot {
+	fill: var(--sky);
+}
+
+.map-pin-wrap.is-coral .map-pin-dot {
+	fill: var(--coral);
+}
+
+.map-dot-wrap {
+	pointer-events: none;
+}
+
+.map-dot {
+	display: block;
+	width: 11px;
+	height: 11px;
+	box-sizing: border-box;
+	border-radius: 999px;
+	border: 2px solid var(--pop-border);
+	background: var(--sky);
+	box-shadow: 1px 1px 0 0 var(--pop-shadow);
+}
+
+.map-dot.is-coral {
+	background: var(--coral);
+}
+
+/* Photo-history markers: a pin (tip = the picture's coordinate) whose head holds the photo. */
+.photo-pin-wrap {
+	cursor: pointer;
+	z-index: 1;
+}
+
+.photo-pin-wrap.is-selected {
+	z-index: 3;
+}
+
+.photo-pin {
+	position: relative;
+	width: 52px;
+	height: 64px;
+	transform-origin: 50% 100%;
+	transition: transform 0.14s ease-out;
+}
+
+.photo-pin.is-selected {
+	transform: scale(1.14);
+}
+
+.photo-pin-svg {
+	display: block;
+	overflow: visible;
+	filter: drop-shadow(2px 2px 0 var(--pop-shadow));
+}
+
+.photo-pin-body {
+	fill: var(--card);
+	stroke: var(--pop-border);
+	stroke-width: 2.5;
+	stroke-linejoin: round;
+}
+
+.photo-pin.is-selected .photo-pin-body {
+	stroke: var(--coral);
+	stroke-width: 3.5;
+}
+
+.photo-pin-thumb {
+	position: absolute;
+	left: 11px;
+	top: 8px;
+	width: 30px;
+	height: 30px;
+	box-sizing: border-box;
+	overflow: hidden;
+	border-radius: 999px;
+	border: 2px solid var(--pop-border);
+	background: var(--sunken);
+}
+
+.photo-pin-thumb img {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	pointer-events: none;
+}
+
+@keyframes pin-pop {
+	from {
+		transform: scale(0.82);
+		opacity: 0.4;
+	}
+	to {
+		transform: scale(1);
+		opacity: 1;
+	}
+}

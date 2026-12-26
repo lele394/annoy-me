@@ -1,0 +1,127 @@
+<script lang="ts">
+	import type { Message, Role } from '#lib/shared/types.ts';
+	import { dayLabel, formatClock, formatCoords, kindLabel } from '#lib/client/format.ts';
+	import Icon from './Icon.svelte';
+	import KindTile from './KindTile.svelte';
+
+	interface Props {
+		message: Message;
+		viewerRole: Role;
+		otherName: string;
+		canDelete?: boolean;
+		busy?: boolean;
+		ondelete?: (message: Message) => void;
+	}
+
+	let { message, viewerRole, otherName, canDelete = false, busy = false, ondelete }: Props = $props();
+
+	let own = $derived(message.sender === viewerRole);
+	let senderName = $derived(own ? 'You' : otherName);
+	let location = $derived(message.location);
+	let mapUrl = $derived(
+		location
+			? `https://www.openstreetmap.org/?mlat=${location.lat.toFixed(6)}&mlon=${location.lon.toFixed(6)}#map=16/${location.lat.toFixed(5)}/${location.lon.toFixed(5)}`
+			: ''
+	);
+</script>
+
+<div class="space-y-4">
+	<div class="flex items-center gap-3">
+		<KindTile kind={message.kind} />
+		<div>
+			<p class="font-display text-lg leading-tight">{kindLabel(message.kind)}</p>
+			<p class="text-xs text-[var(--ink-soft)]">
+				from {senderName} · {dayLabel(message.createdAt)} · {formatClock(message.createdAt)}
+			</p>
+		</div>
+	</div>
+
+	{#if message.media}
+		<figure
+			class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
+		>
+			<img
+				src={message.media.fullUrl}
+				alt={message.body ?? 'Photo shared with you'}
+				class="block max-h-[58dvh] w-full object-contain"
+			/>
+		</figure>
+	{/if}
+
+	{#if message.body}
+		<p
+			class="whitespace-pre-wrap break-words text-[17px] leading-relaxed {message.media
+				? 'italic text-[var(--ink-soft)]'
+				: 'font-medium'}"
+		>
+			{message.body}
+		</p>
+	{/if}
+
+	{#if location}
+		<div class="flex items-center gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-3">
+			<span
+				class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+			>
+				<Icon name="map-pin" size={19} />
+			</span>
+			<div class="min-w-0 flex-1">
+				<p class="eyebrow text-[10px]">Saved location</p>
+				<p class="font-display text-[16px] leading-tight">{formatCoords(location.lat, location.lon)}</p>
+				<p class="text-xs text-[var(--ink-soft)]">
+					{location.source === 'exif'
+						? "From the photo's own GPS tags"
+						: 'From the sender’s device location'}{#if location.source === 'device' && location.accuracyM}{' '}· ± {Math.round(location.accuracyM)} m{/if}
+				</p>
+			</div>
+			<a
+				class="btn btn-sm btn-sky shrink-0"
+				href={mapUrl}
+				target="_blank"
+				rel="noopener noreferrer"
+				aria-label="Open this location in OpenStreetMap"
+			>
+				Map ↗
+			</a>
+		</div>
+	{/if}
+
+	<div class="flex flex-wrap items-center gap-2">
+		{#if message.readAt}
+			<span class="pill pill-mint"><Icon name="check" size={13} /> Read {formatClock(message.readAt)}</span>
+		{:else if own}
+			<span class="pill pill-soft">Sent — not read yet</span>
+		{:else}
+			<span class="pill pill-coral">Unread</span>
+		{/if}
+		{#if message.kind === 'notify' || message.kind === 'picture' || message.kind === 'drawing'}
+			<span class="pill pill-ghost">
+				{#if message.preview}
+					<Icon name="eye" size={13} /> Preview shown
+				{:else}
+					<Icon name="eye-off" size={13} /> Preview hidden
+				{/if}
+			</span>
+		{/if}
+	</div>
+
+	{#if message.media}
+		<a
+			class="btn btn-sm"
+			href={message.media.fullUrl}
+			download={`annoy-${message.seq}.webp`}
+			rel="noopener"
+		>
+			<Icon name="download" size={16} /> Save image
+		</a>
+	{/if}
+
+	{#if canDelete && ondelete}
+		<div class="flex items-center justify-between gap-3 border-t-2 border-dashed border-[var(--hairline)] pt-4">
+			<p class="text-xs text-[var(--ink-soft)]">Gone for good once deleted.</p>
+			<button type="button" class="btn btn-danger btn-sm" disabled={busy} onclick={() => ondelete(message)}>
+				<Icon name="trash" size={16} /> {busy ? 'Deleting…' : 'Delete'}
+			</button>
+		</div>
+	{/if}
+</div>

@@ -1,0 +1,137 @@
+# Annoy Me
+
+A tiny, private, **self-hosted progressive web app** for two people.
+
+- **Same app, same experience for both people:** each person opens an invite link (Safari on iPhone → Add to Home Screen, or Chrome on Android → Install app) and gets the same Home — **Latest** (the 3 newest messages), the **other person's status card** ("how they're doing": presence, last known spot, battery — or "Sharing is paused"), a live-map preview, buttons to send **or answer with** a quiet note, a real notification, a picture, or a doodle, and the shared thread. History, Live map, Settings and push work the same for both.
+- **You both share:** each person has their own sharing switches (location, battery, pause, delete own history); location is sampled every ~5 min while that person's app is open and sharing is on. The **Live map** shows only each person's **latest spot** — You in sky, the other person in coral (no track history) — with your own "Sharing is on / Share now" card and a **Request update!** button that pushes "*{name} has requested a location update*" to the other person so their app takes a fresh fix. There's no he/she anywhere: copy uses "they/them" or names.
+- **Pictures can keep their location:** the composer's "Save location with this picture" switch (default ON) uses the photo's own EXIF GPS when present, otherwise your current location at send time; OFF strips all location; if neither exists the picture goes out without one. Every picture lands in **History** with its location (or "No location saved").
+- **Only the two of you, ever:** each person joins once (one-time invite); after that you can only create **device links for your own account** (they never rename you or change settings). Logins never expire — you're signed out only when you sign out or remove the device.
+- **One small Node.js server** you run yourself holds everything (SQLite + local image files) behind Cloudflare. No App Store, no Apple Developer account, no Firebase project, no third-party accounts, no sign-up page.
+
+> Full design documentation lives in [`design_docs/`](./design_docs/README.md) — including the visual system ([12-visual-design.md](./design_docs/12-visual-design.md)) and the design review ([13-design-review.md](./design_docs/13-design-review.md)).
+
+## Stack
+
+Node 26 · SvelteKit 3 (adapter-node) · Svelte 5 · TypeScript · Tailwind CSS 4 · `node:sqlite` · `web-push` (VAPID) · `sharp` (WebP re-encode) · `exifr` (photo GPS read) · MapLibre GL + OpenFreeMap vector tiles (reskinned "Sticker & Ink" styles) · `idb` · Vitest.
+
+## Quick start
+
+> Node is installed at `C:\Program Files\nodejs` but is not always on `PATH` in fresh shells.
+
+```powershell
+$env:Path = "C:\Program Files\nodejs;$env:Path"
+cd C:\Users\leo\Downloads\gem-annoy-me
+
+npm install
+npm run setup                        # .env with VAPID keys, data/app.db, two empty accounts (nobody joined yet)
+npm run dev                          # http://localhost:5173 → "You're first. This is your account."
+```
+
+On a fresh install the first person to open the app creates **user one** (their name + device name) and immediately gets a **24-hour single-use invite link for user two** — shown on Home with Copy / Share (and again in Settings → Devices while user two hasn't joined; a new link replaces the old one). Opening that link on the other phone joins as user two, who picks their own name. After that both accounts are locked: each person can only create device links for their own account. `npm run invite` remains the server-admin recovery path. Both people get the same Home, History, Map and Settings (the app is single-session per browser; use a private window or sign out to switch roles).
+
+### Try the production build (service worker, offline page, CSP, notifications UI)
+
+```powershell
+$env:ORIGIN = "http://localhost:3000"; $env:PORT = "3000"
+npm run build
+npm start
+```
+
+`npm run dev` runs **without** a service worker on purpose (Vite HMR cannot live inside a worker). The installable PWA, offline fallback, push subscription flow and production CSP are active in the built app. `NODE_ENV` defaults to production when unset, so the built app uses the `__Host-session` cookie and HSTS.
+
+For real deployments set `ORIGIN` to your HTTPS origin, set `BODY_SIZE_LIMIT=13M` (adapter-node's default 512 KB would reject picture uploads), and put Cloudflare (Tunnel or proxy) in front — see [`design_docs/10-operations-deployment.md`](./design_docs/10-operations-deployment.md).
+
+## Scripts
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | Vite dev server on `http://localhost:5173` (no service worker) |
+| `npm run build` / `npm start` | Build with adapter-node → `build/`, run with `node build` |
+| `npm run check` | `svelte-kit sync` + `svelte-check` (expects 0 errors / 0 warnings) |
+| `npm test` | Vitest service tests (temp SQLite per file; 70 tests) |
+| `npm run setup` | Create `.env` (+ VAPID keys), data dir, DB, seed the two accounts (unclaimed, neutral placeholders "Me" / "Partner") and default sharing. Safe to re-run |
+| `npm run map:style` | Optional: regenerate `src/lib/client/map/style-{light,dark}.json` from OpenFreeMap Liberty with the app palette |
+| `npm run invite -- --role owner\|partner [--hours 24] [--kind person\|device]` | Print a one-time invite URL (single use, hashed at rest). Default: a **person** invite while that account has never joined, a **device** link afterwards. `--kind person` is refused once the person has joined |
+| `npm run backup` | Consistent SQLite backup + uploads copy + manifest into `backups/backup-<stamp>/` (keeps 14) |
+| `npm run reset -- --yes` | **Reset the install:** move the whole data dir (DB + uploads) into `${BACKUP_DIR}/reset-<stamp>/` with a manifest, then bootstrap a fresh install (two accounts, nobody joined). Stop the app server first. Interactive confirmation when run in a terminal without `--yes`. `.env` is never changed; reset sets are never auto-pruned |
+| `npm run push:reset` | Clear push subscriptions after rotating VAPID keys (clients re-register on next launch) |
+| `node scripts/make-icons.mjs` | Regenerate `static/icons/*` from the inline Pip SVG |
+
+## What's in v0.1.0
+
+- **First-run onboarding:** a fresh install lands on `/join` → "You're first. This is your account." The first account created (`POST /auth/first-account`) becomes **user one** (`owner`) and, in the same step, gets a **24-hour single-use invite link for user two** shown on Home ("Invite your person" card with Copy / Share) and in Settings → Devices while user two hasn't joined. Home re-checks while waiting and toasts "Sam joined! 🎉" when they do. If that link expires or is replaced before user two joins, Home pops a sheet ("Your invite link expired" / "Your invite link was replaced") with a one-tap "Create a new 24-hour link"; after a reload the card says "A link is already active — it expires in …". Only two accounts ever exist; afterwards `/auth/first-account` → `409 already_claimed`
+- **Pair lock + never-expiring logins:** invites are `person` (first join, once ever — `users.claimed_at`, migration `0003_pair_lock.sql`) or `device` (adds a device to an existing account, never renames). After both people have joined, in-app person invites are refused (`409 already_claimed`) and device links for the other account are forbidden (`403`); each person creates device links for their own account in Settings, sees/removes their own devices (owner sees all), and the CLI (`npm run invite`) is the server-admin recovery path for device links. The join page previews the link kind (`GET /api/v1/auth/invite?code=`) and shows "Add this device." (no name field) for device links. Sessions never expire — only sign-out, device removal or admin revoke ends one; the cookie is re-issued for 400 days whenever the app is used after a day
+- Installable PWA: manifest, generated icon set (incl. maskable/apple/badge), hand-written service worker, offline page, install & notification help, and an **update prompt**: when a new build's worker takes over an open app, a "A new version is ready" banner offers **Reload** (only when the page is really running an old build — the worker's build id is compared with the page's; a long-lived open PWA also checks for updates on returning to the foreground)
+- **Home** `/` (both roles): header, **Latest** strip (the 3 newest messages, one tap → detail sheet, "All messages ↓"), notifications notice, install card, the other person's status card + live-map preview, 2×2 send tiles (quiet note / notify / picture / **draw**), **Messages** thread with sender ("You"/other name), unread dots + coral "new" pill, Read/Sent receipts, "Mark all read", "Load older", `?m=<seq>` deep link → detail sheet with private media viewer/download, location box, Delete (either person can delete any message — same for both). Legacy `/inbox?m=` and `/sent` redirects keep old links working
+- **Symmetric Home** for both people: the other person's **status card** ("how they're doing" — presence, last known spot, battery; heart-rate UI hidden for now) and an **"Open the live map"** card below the notices. Bottom navigation for both is **Home · History · Settings**; the live map is a **"Live map" page** (`/map`, with a Home back link) opened from that card or Settings → Sharing
+- **Shared telemetry, both directions:** both people's devices sample location (foreground-only, 5-min default), heartbeat presence + battery (where `navigator.getBattery` exists) and upload under their own epoch. `GET /status` returns `{ self, other, unreadCount }` — `other` is always filtered by that person's own sharing switches. **Settings** has one layout for both: Sharing (own switches only), Notifications, Devices (owner sees all; everyone sees their own; add a device to your own account), **History** (Photos on the map, 1–100, default 30), Your name, Data & backups, Help & about. Live map draws only the latest spots (You sky / the other person coral) with legend, the same "Sharing is on / Share now" (or "Your location is off") card, and **Request update!**; either person can delete any message or picture. Copy is gender-neutral (they/them/their)
+- **Composer** (both roles): quiet note / notify with preview toggle / picture with caption + preview toggle, client-side downscale, **location switch** ("Save location with this picture", default ON: photo EXIF GPS via `exifr`, else device location, else sent without + toast; OFF = stripped) / **drawing canvas** (Paper or Night background, 7 colours, eraser, undo, clear → PNG)
+- **History** `/history` (both roles): **Timeline** as a Locket-style grid of square photo tiles (3 columns, 4 from 520 px) grouped by month ("December 2026") with unread-dot + location-pin overlays, tap → detail sheet, Load older; **Map** tab with thumbnail pins and a horizontal snap-scroll photo rail (tap a pin → its card highlights; tap a card → detail sheet with Saved location box + **Map ↗** OpenStreetMap link, read state, Save image, Delete)
+- **Web Push for both roles**: VAPID, subscription upsert, hint payload builder (`/?m=<seq>`), jobs fan out to the recipient's subscriptions (partner → owner, owner → partner), SQLite job queue with backoff/retry, auto-disable on 404/410, test notification, service-worker push/click handlers, plus `PushNotice` on Home and `PushControls` in Settings for both roles that explain push state (needs HTTPS, needs Home Screen install, needs the production build, blocked, …)
+- Sharing controls for **both people** (own switches): location master switch, share battery, pause (hides your card/marker from the other person), delete own history (epoch-protected so stale outbox data can't resurrect it). No track-history switch/window — live-map tracks were dropped
+- Foreground telemetry for both: 5-minute geolocation samples while the app is open, IndexedDB outbox with batch upload/backoff, heartbeat + battery (where supported)
+- Live map: **MapLibre GL + OpenFreeMap vector tiles**, reskinned to Sticker & Ink in light and dark mode (own bundled style: paper land, mint parks, sky water, butter/coral ink-cased main roads, calm labels) for both — **You** (sky) and the other person (coral) as precise teardrop pins whose tips land on a ground dot at the exact coordinate (accuracy circles around them), latest spots only (no tracks), **both pins framed with ~15 % padding on each side**, legend, auto-refresh while visible (30 s), recenter, the same "Sharing is on / Share now" card for both, and **Request update!** (`POST /telemetry/request` → push "Location request / *{name} has requested a location update*"; the other app takes a fresh fix when open, or on opening from the notification). Short, plain copy
+- History map: the same themed vector map with precise **photo pins** (thumbnail in the pin head, tip on the spot), and the History Map tab (pins + rail + badge) shows only the newest **30** located pictures by default — change it per person in Settings → History ("Photos on the map", 1–100); the timeline stays unlimited; footer says "newest X of Y located pictures (change the limit in Settings)" when capped
+- **Interaction retention:** only the newest **200** quiet notes / notifications are kept (pictures and drawings are saved forever and never count) — set `MESSAGE_RETENTION_COUNT` in `.env` (0 = keep every interaction)
+- Retention purge, orphan-media cleanup, backup script
+- "Sticker & Ink" design system: light/dark tokens, Fredoka display font, 40 hand-drawn icons, Pip the blob mascot
+
+**Hidden for now:** the heart-rate UI (status-card tile, "Share heart rate" switch, manual log) — the server-side field/sample slot remains so it can return later.
+
+**Not built yet:** a data-export command (`npm run export` — deferred, not done for now; to export today just copy/zip the `data/` folder or run `npm run backup`), ntfy provider + AES-256-GCM envelope (spec only), COROS import, native Android companion / home-screen widgets (**widgets are dropped for now**), Playwright E2E + Lighthouse CI, deployment files, and the real iPhone/Android device pass for push/HEIC/offline.
+
+### Testing on your phone over LAN (no HTTPS)
+
+`npm run dev` now binds all interfaces (`vite dev --host`). `npm run invite -- --role owner` prints the usual `localhost` link **plus `http://<lan-ip>:5173/...` links** for the same Wi-Fi. In development the API accepts an `Origin` whose host matches the request's `Host`, so joins/messages work on the LAN without editing `.env` (production still requires an exact `ORIGIN` match; `http://0.0.0.0:5173` is treated as localhost in dev and rejected in prod).
+
+Plain-http LAN is **not a secure context** — joining, Home, messaging, pictures and drawing work (UUIDs fall back to `crypto.getRandomValues`), and picture location **from EXIF GPS** works (it is read client-side), but device geolocation, push notifications, the service worker and install need HTTPS. Home shows a "Notifications need HTTPS" notice in that case, and a photo without GPS is sent without a location (toast); use a Cloudflare Tunnel or the deployed HTTPS site for the full experience.
+
+## How it works (short)
+
+```
+Her iPhone (PWA) ─┐
+                  ├─ HTTPS (short GET/POST) ─▶ Cloudflare ─▶ Node 26 (SvelteKit adapter-node) ─▶ SQLite + uploads/
+Your Android (PWA)┘                                              │
+                                                                 └─ outbound Web Push (VAPID, aes128gcm) ─▶ recipient's service worker (either direction)
+```
+
+- The **server is the source of truth**; push payloads are only hints (`seq`, kind, short text, `/?m=<seq>`), the app fetches real content with its session cookie. Push jobs go to the other person's subscriptions (partner → owner, owner → partner); quiet notes never push.
+- **No inbound connections to phones, no IP tracking, no long polling / WebSockets.** Clients only make outbound short requests; polling happens only while a tab is visible (30 s) or on the 60 s heartbeat.
+- **Pictures stay private:** client downscales to JPEG ≤ 2560 px (canvas also converts HEIC), server validates magic bytes and re-encodes with `sharp` to WebP full (≤ 2560 px, q82) + thumb (480 px), stripping EXIF/metadata. Files live in `DATA_DIR/uploads`, served only to a signed-in member of the pair. **Picture location** (when the toggle is on) is read from the original file's EXIF GPS with `exifr` (or the device position at send time) and stored on the message row (`messages.photo_*`, migration `0002_photo_location.sql`) — never inside the image and never in push payloads.
+- **Telemetry is foreground-only and mutual** in a PWA: each person's app samples their location every 5 min while it is open and their sharing is on, and either can pause or delete their own history. All-day background tracking needs the future native companion; the API/schema already support it.
+- **Security:** invite codes + session tokens are random 256-bit values stored only as SHA-256; `__Host-session` HttpOnly cookie; **sessions never expire** and are ended only by sign-out, device removal or admin revoke; **pair lock** — each person joins once, then only own-account device links (never renaming) can be created in-app; same-origin `Origin` checks + JSON content-type on API mutations; role guards on every endpoint; CSP with script hashes; `Referrer-Policy: strict-origin-when-cross-origin` (OSM needs an origin Referer; invite paths never leave the origin); rate limits on auth/messages/media/telemetry/invites.
+
+## Project layout
+
+See [`design_docs/02-architecture.md` §5](./design_docs/02-architecture.md#5-repository-layout-planned) for the annotated tree. Key folders:
+
+```
+src/lib/server/      services (auth, messages, push, media, telemetry), db + migrations, config/http/guards
+src/lib/client/      fetch wrapper, IndexedDB, session/telemetry/unread/toast/install stores, push helpers
+src/lib/components/  Icon, Pip, BottomNav (Home · History · Settings), Sheet, Switch, KindTile, MessageListItem, MessageDetail, StatusCard, Composer, DrawingCanvas, MapView, PhotoMap (History pins + rail), PushNotice, PushControls, ToastHost
+src/lib/shared/      API types, constants, Zod schemas
+src/routes/          (app) Home / History / Live map (page) / Settings (+ legacy /inbox & /sent redirects), join, help, and /api/v1 endpoints
+src/service-worker.ts
+scripts/             setup, invite, backup, reset, reset-push, make-icons, build-map-style
+tests/               7 Vitest files (70 tests)
+design_docs/         00–13 + adr/
+```
+
+## Gotchas
+
+- **PowerShell 5.1 + UTF-8:** `Get-Content`/`Set-Content` default to ANSI on Windows and corrupt em dashes/emoji. Edit with proper UTF-8 tools (or Node).
+- **Dev has no service worker.** Use `npm run build && npm start` to test install/offline/push.
+- **`ORIGIN` must match exactly** what the browser uses (scheme + host + port); otherwise joins/POSTs fail with 403.
+- **Uploads over ~512 KB fail in production** unless `BODY_SIZE_LIMIT` is raised (e.g. `13M`).
+- **Paused = hidden:** while a person's sharing is paused, the API returns `null` for their location, battery and heart rate (and `0` sample count) in the other person's `other` status card; each person's switches only affect how the other sees them.
+- **Invite rules & onboarding:** a fresh install shows "You're first. This is your account." — the first account created is user one and immediately gets a 24-hour invite link for user two (Home + Settings → Devices; a newer link replaces an older unused one). Each person joins once; afterwards `npm run invite -- --role partner` prints a device link, and `--kind person` is refused. In the app, device links are only for your own account — nobody can re-invite or rename the other person. Dev-only: when the app is opened over the LAN (e.g. `http://192.168.1.10:5173`), invite links created in-app are rewritten to the address you opened them from, so they work on a phone on the same Wi-Fi.
+- **Deleted something before?** Earlier builds sent body-less DELETEs without a JSON content type, which the CSRF guard rejected; `apiFetch` now sends `{}` with `Content-Type: application/json` on every body-less mutation, so deleting messages/pictures/devices from the UI works.
+- **Map tab is gone:** the live map is the **Live map** page (`/map`) reached from Home ("Open the live map") and Settings → Sharing; the bottom nav is Home · History · Settings. It shows latest spots only — old tracks are gone, and older samples are never returned by the API.
+- **Request update! needs their notifications:** if the other person has no push subscription the toast says "Couldn't send — {name} has notifications off."; the recipient's app can only take a fresh fix while it is open (or when they tap the notification to open it) and their location sharing is on. Requests are rate-limited to 5/min.
+- **History map looks short?** It only shows the newest `historyMapLimit` located photos (default 30). Change Settings → History → "Photos on the map (1–100)" and Save.
+- **Maps need network + WebGL2:** the basemap comes from OpenFreeMap vector tiles (`tiles.openfreemap.org`, no API key; attribution shown); the style itself is bundled and reskinned. If tiles cannot load, pins still show on the themed background. After upgrading an older install run `npm install` (MapLibre replaces Leaflet) and rebuild; `npm run map:style` is only for refreshing the style from upstream.
+- **Old notes disappeared?** That is interaction retention: the newest `MESSAGE_RETENTION_COUNT` text interactions (default 200) are kept; pictures and drawings are kept forever. Raise the value (or set 0) in `.env` and restart.
+- **"A new version is ready" banner:** a deploy replaced the service worker under an open app. Tap **Reload** (or dismiss and reload later); drafts in the composer are not saved, so send/copy anything important first.
+- **"Your invite link expired / was replaced" popup:** only the newest unexpired link for your person works, and a link can only be shown once — tap **Create a new 24-hour link** and send the fresh URL.
+- **Export my data:** there is no export command yet (deferred); for now copy/zip the `data/` folder (`app.db` + `uploads/`) or run `npm run backup`.
+- **Start over:** owner: Settings → Data & backups → **Reset install…** (type `RESET`), or on the server: stop the app, then `npm run reset -- --yes`. Both move the database + uploads into `${BACKUP_DIR}/reset-<stamp>/` (never auto-pruned) and return the app to "You're first. This is your account." — `.env` (VAPID keys, ORIGIN, retention) stays. Every device is signed out; push subscriptions re-register on the next sign-in.
