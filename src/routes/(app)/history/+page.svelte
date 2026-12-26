@@ -116,9 +116,11 @@
 		}
 	}
 
-	// The map shows only the newest N located pictures (Settings → History, default 30).
+	// The timeline lists pictures and drawings; the map shows only the newest N located pictures
+	// (Settings → History, default 30). Drawings never carry a location.
 	let mapLimit = $derived(me?.config.historyMapLimit ?? 30);
-	let locatedPhotos = $derived(photos.filter((photo) => photo.location !== null));
+	let pictures = $derived(photos.filter((photo) => photo.kind === 'picture'));
+	let locatedPhotos = $derived(pictures.filter((photo) => photo.location !== null));
 	let locatedCount = $derived(locatedPhotos.length);
 	let mappedPhotos = $derived(locatedPhotos.slice(0, mapLimit));
 	// Same for both people: either of you can delete any picture in the shared history.
@@ -147,7 +149,9 @@
 	async function load(initial = true) {
 		if (!navigator.onLine || session.readOnly) {
 			offlineMode = true;
-			photos = (await cachedMessages()).filter((message) => message.kind === 'picture');
+			photos = (await cachedMessages()).filter(
+				(message) => message.kind === 'picture' || message.kind === 'drawing'
+			);
 			loading = false;
 			return;
 		}
@@ -285,7 +289,7 @@
 			{#if view === 'trips'}
 				{trips.length} trip{trips.length === 1 ? '' : 's'}
 			{:else}
-				{photos.length}{hasMore ? '+' : ''} picture{photos.length === 1 ? '' : 's'}
+				{photos.length}{hasMore ? '+' : ''} {photos.length === 1 ? 'memory' : 'memories'}
 			{/if}
 		</span>
 	</header>
@@ -293,7 +297,8 @@
 		{#if view === 'trips'}
 			Trips you've taken — on your own or together — each with its own photo wall, notes and map.
 		{:else}
-			Every picture you send each other, grouped by month — and pinned on a map whenever a location was saved.
+			Every picture and doodle you send each other, grouped by month — pictures with a saved location are
+			pinned on a map too.
 		{/if}
 	</p>
 
@@ -468,9 +473,9 @@
 		{#if photos.length === 0}
 			<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
 				<Pip size={116} pose="wink" soft />
-				<h2 class="mt-2 text-[22px] leading-tight">No pictures yet</h2>
+				<h2 class="mt-2 text-[22px] leading-tight">Nothing here yet</h2>
 				<p class="mt-1 max-w-[270px] text-sm leading-relaxed text-[var(--ink-soft)]">
-					Send one from Home and it will live here — with its location, if you keep it.
+					Send a picture or a doodle from Home and it will live here — with its location, if you keep it.
 				</p>
 				<a class="btn btn-primary mt-4" href="/"><Icon name="image" size={18} /> Send a picture</a>
 			</div>
@@ -485,7 +490,7 @@
 									type="button"
 									onclick={() => openPhoto(photo)}
 									class="relative aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
-									aria-label={`Picture from ${photo.sender === myRole ? 'you' : otherName} on ${month.label} at ${formatClock(photo.createdAt)}`}
+									aria-label={`${photo.kind === 'drawing' ? 'Doodle' : 'Picture'} from ${photo.sender === myRole ? 'you' : otherName} on ${month.label} at ${formatClock(photo.createdAt)}`}
 								>
 									{#if photo.media}
 										<img
@@ -512,6 +517,13 @@
 										>
 											<Icon name="map-pin" size={13} />
 										</span>
+									{:else if photo.kind === 'drawing'}
+										<span
+											class="absolute bottom-1.5 left-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--mint)] text-[var(--on-accent)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+											aria-hidden="true"
+										>
+											<Icon name="pencil" size={13} />
+										</span>
 									{/if}
 								</button>
 							{/each}
@@ -525,7 +537,7 @@
 				{/if}
 			</div>
 		{/if}
-	{:else if photos.length === 0}
+	{:else if pictures.length === 0}
 		<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
 			<Pip size={116} pose="wink" soft />
 			<h2 class="mt-2 text-[22px] leading-tight">No pictures yet</h2>
@@ -591,13 +603,18 @@
 			{#if locatedCount > mappedPhotos.length}
 				newest {mappedPhotos.length} of {locatedCount} located pictures (change the limit in Settings)
 			{:else}
-				{locatedCount} of {photos.length} pictures have a location
+				{locatedCount} of {pictures.length} picture{pictures.length === 1 ? '' : 's'} {pictures.length === 1 ? 'has' : 'have'} a
+				location
 			{/if}
 		</p>
 	{/if}
 </main>
 
-<Sheet open={detail !== null} title="Picture" onclose={() => (detail = null)}>
+<Sheet
+	open={detail !== null}
+	title={detail?.kind === 'drawing' ? 'Doodle' : 'Picture'}
+	onclose={() => (detail = null)}
+>
 	{#if detail}
 		<MessageDetail
 			message={detail}

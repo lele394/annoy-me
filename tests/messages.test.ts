@@ -331,21 +331,37 @@ describe('photo locations and history', () => {
 		expect(plain.location).toBeNull();
 	});
 
-	it('lists every picture from both people newest first, with location, without other kinds', async () => {
+	it('lists every picture and drawing from both people newest first, with location, without notes/notifications', async () => {
 		const partner = authFor('partner');
 		const owner = authFor('owner');
 		await messages.createMessage(partner, { clientId: makeClientId(), kind: 'silent', body: 'not a picture' });
 		await messages.createMessage(owner, { clientId: makeClientId(), kind: 'notify', body: 'not a picture either' });
 
+		// A drawing belongs on the timeline like a picture — it never has a location.
+		const drawingUpload = await media.createMediaFromUpload(await tinyPng(), partner.user.id);
+		const drawing = messages.createMessage(partner, {
+			clientId: makeClientId(),
+			kind: 'drawing',
+			mediaId: drawingUpload.id,
+			body: 'a little doodle'
+		}).message;
+
 		const history = messages.listPhotoHistory({ limit: 100 });
-		expect(history.photos.length).toBeGreaterThanOrEqual(3);
-		expect(history.photos.every((p) => p.kind === 'picture')).toBe(true);
+		expect(history.photos.length).toBeGreaterThanOrEqual(4);
+		expect(history.photos.every((p) => p.kind === 'picture' || p.kind === 'drawing')).toBe(true);
 		expect(history.photos.every((p) => p.media !== null)).toBe(true);
 		// newest first
 		const seqs = history.photos.map((p) => p.seq);
 		expect([...seqs].sort((a, b) => b - a)).toEqual(seqs);
 		// both senders appear
 		expect(new Set(history.photos.map((p) => p.sender))).toEqual(new Set(['owner', 'partner']));
+		// the drawing is in the timeline list, with its media + caption and no location
+		expect(history.photos.find((p) => p.seq === drawing.seq)).toMatchObject({
+			kind: 'drawing',
+			body: 'a little doodle',
+			sender: 'partner',
+			location: null
+		});
 		// the located pictures carry their coordinates and source
 		expect(history.photos.some((p) => p.location?.lat === 48.8566 && p.location.source === 'exif')).toBe(true);
 		expect(history.photos.some((p) => p.location?.lat === 51.5 && p.location.source === 'device')).toBe(true);

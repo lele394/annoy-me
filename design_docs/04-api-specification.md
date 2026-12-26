@@ -232,7 +232,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | GET | `/messages/{seq}` | ✓ | any | Single message |
 | POST | `/messages/read` | ✓ | any | Mark the other person's messages up to `upTo` as read (high-water mark) |
 | DELETE | `/messages/{seq}` | ✓ | owner or sender | Delete message (+ media if unreferenced) |
-| GET | `/history/photos` | ✓ | any | Picture history for the timeline + map (`before`, `limit`) |
+| GET | `/history/photos` | ✓ | any | Picture **and drawing** history for the timeline + located pictures for the map (`before`, `limit`) |
 | POST | `/media` | ✓ | any | Upload image → processed WebP media |
 | GET | `/media/{id}` | ✓ | any signed-in member | Fetch `full` (default) or `thumb` variant |
 | GET | `/status` | ✓ | any | `{ self, other }` status cards + caller's unread count (`self` raw, `other` filtered by their sharing) |
@@ -418,13 +418,13 @@ Side effects: updates the caller's device `last_seen_at`, `app_state`, battery f
 
 ### 4.27 `GET /history/photos` (any role)
 Query: `before` (optional positive integer seq, exclusive, for older pages) · `limit` (1–200, default 100). Invalid values → `400 validation_error`.
-Returns every **picture** message from both senders (never `silent`/`notify`/`drawing`), newest first, each a full `Message` (media + `location` + read state):
+Returns every **picture and drawing** message from both senders (never `silent`/`notify`), newest first, each a full `Message` (media + `location` + read state):
 ```json
 { "photos": [ Message, … ], "hasMore": true }
 ```
-- `hasMore` = more pictures exist with `seq < photos[last].seq`; the client pages with `?before=<last seq>`.
-- Both roles receive the same list. No location is synthesized: pictures sent with the toggle off or without GPS/device position have `location: null` and appear only in the timeline, not on the map.
-- The client builds the History timeline (Locket-style tiles by month) and the History map from this endpoint. The map shows only the newest `Me.config.historyMapLimit` pictures with `location !== null` (pins + photo rail); the timeline still lists every picture. Offline, it falls back to the cached `messages_cache` filtered to `kind === 'picture'`.
+- `hasMore` = more pictures or drawings exist with `seq < photos[last].seq`; the client pages with `?before=<last seq>` (paging spans both kinds).
+- Both roles receive the same list. No location is synthesized: pictures sent with the toggle off or without GPS/device position have `location: null` and appear only in the timeline, not on the map. Drawings (`kind: "drawing"`, media + optional caption) are included in `photos` just like pictures and always have `location: null`, so they show up in the timeline tiles but never on the map.
+- The client builds the History timeline (Locket-style tiles by month, pictures **and** drawings) and the History map from this endpoint. The map shows only the newest `Me.config.historyMapLimit` pictures with `location !== null` (pins + photo rail); the timeline lists every picture and drawing. Offline, it falls back to the cached `messages_cache` filtered to `kind === 'picture' || kind === 'drawing'`.
 
 ### 4.28 `POST /telemetry/request` (any role)
 Lets a person ask the other for a fresh location ("Request update!" on the Live map). No request body needed. Pushes the hint `{ v: 1, type: "location_request", title: "Location request", body: "<requester> has requested a location update", tag: "location-request", url: "/" }` synchronously to the **other person's** enabled push subscriptions (not queued). The recipient's app takes a fresh location fix (and heartbeat) as soon as the push arrives while it is open, or when they tap the notification and open it (if their sharing is on; if paused, nothing is sent). Rate limit: 5 / minute / user (429 + `Retry-After`). Response: `200 { "sent": 1, "failed": 0, "errors": [] }` — `sent: 0, failed: 0` means the other person has no notifications on; `400 push_disabled` when VAPID/push is not configured on the server. The response never reveals more than counts/short error codes (`gone`, `timeout`, `unauthorized`, `server_error`, `network_error`).

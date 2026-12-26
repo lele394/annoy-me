@@ -2,7 +2,10 @@ import { api, json, ApiError } from '#lib/server/http.ts';
 import { requireAuth } from '#lib/server/guards.ts';
 import { listPhotoHistory } from '#lib/server/services/messages.ts';
 
-/** Timeline + map data: every picture from both people, newest first, with location when saved. */
+/**
+ * Timeline + map data: every picture and drawing from both people, newest first, with the saved
+ * location of pictures (drawings never carry one, so they only appear in the timeline).
+ */
 export const GET = api(async (event) => {
 	requireAuth(event);
 	const beforeRaw = event.url.searchParams.get('before');

@@ -367,8 +367,9 @@ export interface PhotoHistoryQuery {
 }
 
 /**
- * Every picture sent by either person (newest first), with its media info and saved location.
- * Feeds the History page (timeline + photo map).
+ * Every picture **and drawing** sent by either person (newest first), with media info and the
+ * saved location of pictures. Feeds the History page: the timeline shows both kinds as tiles;
+ * only pictures can carry a location, so the map naturally only picks up located pictures.
  */
 export function listPhotoHistory(query: PhotoHistoryQuery): { photos: Message[]; hasMore: boolean } {
 	const { before, limit } = query;
@@ -376,12 +377,14 @@ export function listPhotoHistory(query: PhotoHistoryQuery): { photos: Message[];
 	if (before !== undefined) {
 		rows = db()
 			.prepare(
-				`${SELECT_MESSAGE} WHERE m.kind = 'picture' AND m.seq < ? ORDER BY m.seq DESC LIMIT ?`
+				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing') AND m.seq < ? ORDER BY m.seq DESC LIMIT ?`
 			)
 			.all(before, limit + 1) as unknown as MessageRow[];
 	} else {
 		rows = db()
-			.prepare(`${SELECT_MESSAGE} WHERE m.kind = 'picture' ORDER BY m.seq DESC LIMIT ?`)
+			.prepare(
+				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing') ORDER BY m.seq DESC LIMIT ?`
+			)
 			.all(limit + 1) as unknown as MessageRow[];
 	}
 	const hasMore = rows.length > limit;
