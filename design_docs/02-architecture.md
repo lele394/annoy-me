@@ -209,7 +209,7 @@ Chosen in [ADR-0002](./adr/0002-node-sveltekit-sqlite-stack.md). Majors as of De
 | Trips | `trips` + `trip_images` tables (migration `0006`), service `services/trips.ts`, pure clustering helper `src/lib/shared/trip-cluster.ts` (40 m radius, centroid pins), `TripMap.svelte` on the same MapLibre + OpenFreeMap map. Personal trip → creator only owns it; duo trip → both people. Photos reuse the `media` pipeline and the shared client photo helpers (`client/images.ts`) | Keeps albums out of the message thread; grouping keeps the map readable when many photos were taken at one spot; no length limit for notes | See [03 §3.13–3.14](./03-data-model.md), [04 §4.30–4.36](./04-api-specification.md), [05 §2.7a](./05-pwa-client.md) |
 | Client storage | **`idb`** wrapper over IndexedDB (`kv`, `telemetry_outbox`, `messages_cache`) | Telemetry outbox, cached session/sharing, last-sync cursor, 200-message read cache |
 | Logging | **Built-in JSON logger** (`src/lib/server/logger.ts`) | ~30 lines, no dependency; callers only pass safe fields, so tokens/coordinates/bodies never reach logs |
-| Testing | **Vitest 5** (service-level tests on a temp SQLite DB + installer helper tests + trip clustering + version info, 101 tests) — **Playwright planned for M6** (not installed yet) | See [09 §4](./09-roadmap.md) |
+| Testing | **Vitest 5** (service-level tests on a temp SQLite DB + installer/updater helper tests + trip clustering + version info, 117 tests) — **Playwright planned for M6** (not installed yet) | See [09 §4](./09-roadmap.md) |
 | Service worker | Hand-written `src/service-worker.ts`; `$app/manifest` (`immutable`, `assets`) for precache; registered **only in production builds** (`serviceWorker.register` false in dev) | Full control of push/cache; avoids a PWA plugin lagging SvelteKit 3 |
 | Deploy | `adapter-node` build (`node build`) as a systemd unit or Docker container behind Cloudflare Tunnel or Nginx/Caddy | Single small process |
 | Config | Env vars read in `src/lib/server/config.ts` (simple `.env` loader; existing env wins); SvelteKit options in `vite.config.ts`; `#lib/*` subpath imports with explicit `.ts` for server/shared modules | SvelteKit 3 conventions (verified against installed 3.7.0) |
@@ -266,12 +266,13 @@ gem-annoy-me/
 │  │                                # settings/sharing, telemetry/locations, telemetry/request, telemetry/heart-rate,
 │  │                                # auth/state, auth/first-account, admin/reset, trips, trips/[id], trips/[id]/images, trips/[id]/images/[imageId]
 ├─ static/  manifest.webmanifest  offline.html  robots.txt  icons/ (192, 512, maskable, apple-touch, badge-72, favicon.svg)
-├─ scripts/  _lib.mjs  install.mjs  install-lib.mjs  setup.mjs  invite.mjs  backup.mjs  reset.mjs  reset-push.mjs  make-icons.mjs  build-map-style.mjs  build-info.mjs  bump-version.mjs  install-hooks.mjs
+├─ install.sh  update.sh             # wrappers: scripts/ensure-node.sh (Node >= 26 / nvm) → scripts/install.mjs | scripts/update.mjs
+├─ scripts/  _lib.mjs  install.mjs  install-lib.mjs  update.mjs  update-lib.mjs  ensure-node.sh  setup.mjs  invite.mjs  backup.mjs  reset.mjs  reset-push.mjs  make-icons.mjs  build-map-style.mjs  build-info.mjs  bump-version.mjs  install-hooks.mjs
 ├─ .githooks/pre-commit              # bumps the patch version in package.json + package-lock.json and stages them with the commit
 ├─ install.sh                       # one-command production installer wrapper (Node >= 26 check; if node is missing/older and nvm is available: nvm install --lts + nvm alias default 'lts/*', sudo-aware; then scripts/install.mjs)
 ├─ deploy/cloudflared-config.yml.example   # Cloudflare Tunnel ingress sample (hostname → http://127.0.0.1:3000)
 ├─ .github/workflows/ci.yml         # CI: npm ci → check → test → build on Node 26
-├─ tests/    setup.ts  helpers.ts  auth.test.ts  messages.test.ts  telemetry.test.ts  media.test.ts  push-hints.test.ts  rate-limit.test.ts  install.test.ts  install-script.test.ts  trips.test.ts  trip-cluster.test.ts  version.test.ts  (101 tests)
+├─ tests/    setup.ts  helpers.ts  auth.test.ts  messages.test.ts  telemetry.test.ts  media.test.ts  push-hints.test.ts  rate-limit.test.ts  install.test.ts  install-script.test.ts  trips.test.ts  trip-cluster.test.ts  version.test.ts  update.test.ts  (117 tests)
 ├─ data/                            # gitignored: app.db (+wal/shm), uploads/YYYY/MM/med_*-{full,thumb}.webp
 ├─ backups/                         # gitignored: backup-<stamp>/{app.db, uploads/, manifest.json} + reset-<stamp>/{data/, manifest.json}
 ├─ logs/                            # gitignored: launchd stdout/stderr logs

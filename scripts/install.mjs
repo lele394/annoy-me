@@ -643,7 +643,7 @@ async function main() {
 	console.log(`  1. Cloudflare Tunnel: route your hostname to ${localUrl}  (sample config: deploy/cloudflared-config.yml.example)`);
 	console.log(`  2. Open ${env.origin} → "You're first. This is your account." → create your account`);
 	console.log('     → copy the 24-hour invite link for your person from Home.');
-	console.log('  3. Updating later: git pull && ./install.sh   (rebuilds + restarts; .env, data/ and backups/ are kept)');
+	console.log('  3. Updating later: git pull && ./update.sh   (stops, rebuilds + restarts; .env, data/ and backups/ are kept)');
 	if (!service) {
 		console.log(`  ${process.platform === 'win32' ? '4' : '3'}. Start the app: npm start   (listens on ${localUrl})`);
 	}
