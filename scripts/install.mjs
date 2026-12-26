@@ -222,6 +222,47 @@ function homeForUser(username) {
 	return null;
 }
 
+/** uid/gid of $SUDO_USER when the installer runs as root through sudo, else null. */
+function sudoIds() {
+	const sudoUser = process.env.SUDO_USER;
+	if (!sudoUser || sudoUser === 'root' || process.platform === 'win32') return null;
+	if (process.getuid?.() !== 0) return null;
+	try {
+		for (const line of fs.readFileSync('/etc/passwd', 'utf8').split('\n')) {
+			const parts = line.split(':');
+			if (parts[0] === sudoUser && parts.length > 3) {
+				const uid = Number(parts[2]);
+				const gid = Number(parts[3]);
+				if (Number.isInteger(uid) && Number.isInteger(gid)) return { name: sudoUser, uid, gid };
+			}
+		}
+	} catch {
+		// ignore
+	}
+	return null;
+}
+
+/**
+ * `sudo ./install.sh` runs npm ci / build / DB creation as root, while the service runs as the
+ * invoking user. Root-owned `data/`, `.env` (mode 0600) or `build/` would make the service exit
+ * immediately with EACCES — hand those runtime files to the service user before starting it.
+ */
+function handRuntimeFilesToServiceUser(extraPaths = []) {
+	const ids = sudoIds();
+	if (!ids) return null;
+	const targets = [
+		ENV_FILE,
+		path.join(ROOT, 'node_modules'),
+		path.join(ROOT, 'build'),
+		path.join(ROOT, '.svelte-kit'),
+		...extraPaths
+	].filter((target) => fs.existsSync(target));
+	if (targets.length === 0) return null;
+	// -R recursive, -h changes the symlinks themselves (e.g. node_modules/.bin) without following them.
+	run('chown', ['-Rh', `${ids.uid}:${ids.gid}`, ...targets]);
+	return ids.name;
+}
+
 function groupForUser(username) {
 	try {
 		let gid = null;
@@ -509,6 +550,13 @@ async function main() {
 		runNpm(['run', 'build']);
 		if (!fs.existsSync(path.join(ROOT, 'build', 'index.js'))) fail('npm run build finished but build/index.js is missing');
 		step('Build ready (build/)');
+	}
+
+	// When run through sudo, hand everything the service user needs to that user (not root).
+	const backupDir = path.resolve(ROOT, process.env.BACKUP_DIR || 'backups');
+	const handedTo = handRuntimeFilesToServiceUser([database.dataDir, backupDir]);
+	if (handedTo) {
+		step(`Runtime files handed to ${handedTo} (the service user) — .env, data/, build/, node_modules/`);
 	}
 
 	// 6. Service
