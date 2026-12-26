@@ -182,7 +182,7 @@ Priority: **V1** = required for launch · **S** = stretch · **F** = future (des
 | Security | HTTPS only; HttpOnly session cookies; **pair-locked accounts** (each person joins once; then only same-account device links that never rename); **never-expiring sessions** that are revocable per device; strict role authorization on every endpoint; private media; CSP; rate limits ([08](./08-security-privacy.md)) |
 | Privacy | No analytics, no third-party scripts/fonts; **OpenFreeMap vector tile/glyph requests (`tiles.openfreemap.org`) are the only third-party requests** when a map is opened (the style itself is bundled and reskinned by us); messages/location stay on the server; EXIF stripped from stored images; photo GPS is kept only when the per-picture toggle is ON (in `messages.photo_*`, never in push payloads); location retention default 30 days; text interactions capped at newest 200 (`MESSAGE_RETENTION_COUNT`), images kept forever |
 | Reliability | SQLite WAL + nightly backup; push failures retried then surfaced; messages never depend on push delivery; app degrades to cached read-only data offline |
-| Operability | Single process; env-var config validated at boot; `/api/v1/health`; structured logs without sensitive payloads; forward-only SQL migrations; one-command reset that always backs up first (CLI + owner Settings) |
+| Operability | Single process; env-var config validated at boot; `/api/v1/health`; structured logs without sensitive payloads; forward-only SQL migrations; one-command production install (`./install.sh`: Node check, `.env`, DB, build, systemd/launchd service; behind a Cloudflare Tunnel sample); one-command reset that always backs up first (CLI + owner Settings); CI (check + tests + build) |
 
 ## 8. Success criteria for v1
 

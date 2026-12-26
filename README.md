@@ -2,6 +2,47 @@
 
 A tiny, private, **self-hosted progressive web app** for two people.
 
+## Quick start
+
+**Requirements:** Node.js **26+** and npm. Installing the app on a phone (PWA), push notifications and device location also need an **HTTPS** address — put a Cloudflare Tunnel in front of the app ([sample config](./deploy/cloudflared-config.yml.example)).
+
+**Production (Linux server behind a tunnel — one command):**
+
+```bash
+git clone https://github.com/lele394/annoy-me.git && cd annoy-me
+./install.sh --origin https://annoy.example.com
+```
+
+`install.sh` checks Node, installs dependencies, writes `.env` from `.env.example` (fresh VAPID keys, `ORIGIN`, `PORT`, `HOST`, `BODY_SIZE_LIMIT=13M`), creates the database, builds the app, registers it as a service and starts it:
+
+- **Linux:** systemd — a system unit (`/etc/systemd/system/annoy-me.service`, when run with `sudo`; runs as the checkout owner) or a per-user unit (`~/.config/systemd/user/annoy-me.service`, the default without root, with lingering enabled so it starts at boot).
+- **macOS:** launchd LaunchAgent (`~/Library/LaunchAgents/com.annoyme.annoy-me.plist`, logs in `logs/`).
+- **Windows:** no automatic service — `node scripts/install.mjs --origin https://… --no-service` does everything else; start with `npm start`.
+
+Then point your Cloudflare Tunnel at `http://127.0.0.1:3000`, open the origin, create the first account ("You're first. This is your account.") and copy the 24-hour invite link for your person.
+
+| Installer option | What it does |
+|---|---|
+| `--origin https://…` | Public HTTPS address people open (your tunnel hostname); saved as `ORIGIN`. Re-run with a new value to update `.env` and restart the service |
+| `--port 3000` · `--host 127.0.0.1` | Local listener (loopback behind the tunnel by default) |
+| `--service <kind>` · `--no-service` | Choose `systemd`, `systemd-user`, `launchd` or `none` (default: auto for the OS / user) |
+| `--name annoy-me` | Service name |
+| `--skip-install` · `--skip-build` | Skip `npm ci` / `npm run build` (quick config-only re-runs) |
+
+- **Updating later:** `git pull && ./install.sh` — rebuilds and restarts; `.env`, `data/` and `backups/` are kept.
+- **No root?** `./install.sh` without `sudo` sets up the per-user systemd service and asks for nothing else.
+- **Full runbook** (tunnel, backups, restore, upgrades, logs, troubleshooting): [`design_docs/10-operations-deployment.md`](./design_docs/10-operations-deployment.md).
+
+**Local development (no install / PWA / push):**
+
+```powershell
+npm install
+npm run setup                        # .env with VAPID keys, data/app.db, two empty accounts (nobody joined yet)
+npm run dev                          # http://localhost:5173 → "You're first. This is your account."
+```
+
+## Highlights
+
 - **Same app, same experience for both people:** each person opens an invite link (Safari on iPhone → Add to Home Screen, or Chrome on Android → Install app) and gets the same Home — **Latest** (the 3 newest messages), the **other person's status card** ("how they're doing": presence, last known spot, battery — or "Sharing is paused"), a live-map preview, buttons to send **or answer with** a quiet note, a real notification, a picture, or a doodle, and the shared thread. History, Live map, Settings and push work the same for both.
 - **You both share:** each person has their own sharing switches (location, battery, pause, delete own history); location is sampled every ~5 min while that person's app is open and sharing is on. The **Live map** shows only each person's **latest spot** — You in sky, the other person in coral (no track history) — with your own "Sharing is on / Share now" card and a **Request update!** button that pushes "*{name} has requested a location update*" to the other person so their app takes a fresh fix. There's no he/she anywhere: copy uses "they/them" or names.
 - **Pictures can keep their location:** the composer's "Save location with this picture" switch (default ON) uses the photo's own EXIF GPS when present, otherwise your current location at send time; OFF strips all location; if neither exists the picture goes out without one. Every picture lands in **History** with its location (or "No location saved").
@@ -14,9 +55,9 @@ A tiny, private, **self-hosted progressive web app** for two people.
 
 Node 26 · SvelteKit 3 (adapter-node) · Svelte 5 · TypeScript · Tailwind CSS 4 · `node:sqlite` · `web-push` (VAPID) · `sharp` (WebP re-encode) · `exifr` (photo GPS read) · MapLibre GL + OpenFreeMap vector tiles (reskinned "Sticker & Ink" styles) · `idb` · Vitest.
 
-## Quick start
+## Development
 
-> Node is installed at `C:\Program Files\nodejs` but is not always on `PATH` in fresh shells.
+> On this Windows machine Node is installed at `C:\Program Files\nodejs` but is not always on `PATH` in fresh shells.
 
 ```powershell
 $env:Path = "C:\Program Files\nodejs;$env:Path"
@@ -45,10 +86,11 @@ For real deployments set `ORIGIN` to your HTTPS origin, set `BODY_SIZE_LIMIT=13M
 
 | Command | What it does |
 |---|---|
+| `./install.sh [--origin https://…]` · `npm run install:app -- …` | **Production install:** Node check, `npm ci`, `.env` from `.env.example` (VAPID keys, `ORIGIN`, `PORT`/`HOST`, `BODY_SIZE_LIMIT=13M`), database, build, service registration and start (systemd / launchd). See [Quick start](#quick-start) |
 | `npm run dev` | Vite dev server on `http://localhost:5173` (no service worker) |
-| `npm run build` / `npm start` | Build with adapter-node → `build/`, run with `node build` |
+| `npm run build` / `npm start` | Build with adapter-node → `build/`; `npm start` runs `node --env-file-if-exists=.env build` (loads `.env` before adapter-node reads `PORT` / `HOST` / `BODY_SIZE_LIMIT`) |
 | `npm run check` | `svelte-kit sync` + `svelte-check` (expects 0 errors / 0 warnings) |
-| `npm test` | Vitest service tests (temp SQLite per file; 70 tests) |
+| `npm test` | Vitest service + installer tests (temp SQLite per file; 83 tests) |
 | `npm run setup` | Create `.env` (+ VAPID keys), data dir, DB, seed the two accounts (unclaimed, neutral placeholders "Me" / "Partner") and default sharing. Safe to re-run |
 | `npm run map:style` | Optional: regenerate `src/lib/client/map/style-{light,dark}.json` from OpenFreeMap Liberty with the app palette |
 | `npm run invite -- --role owner\|partner [--hours 24] [--kind person\|device]` | Print a one-time invite URL (single use, hashed at rest). Default: a **person** invite while that account has never joined, a **device** link afterwards. `--kind person` is refused once the person has joined |
@@ -112,8 +154,9 @@ src/lib/components/  Icon, Pip, BottomNav (Home · History · Settings), Sheet, 
 src/lib/shared/      API types, constants, Zod schemas
 src/routes/          (app) Home / History / Live map (page) / Settings (+ legacy /inbox & /sent redirects), join, help, and /api/v1 endpoints
 src/service-worker.ts
-scripts/             setup, invite, backup, reset, reset-push, make-icons, build-map-style
-tests/               7 Vitest files (70 tests)
+scripts/             install, install-lib, setup, invite, backup, reset, reset-push, make-icons, build-map-style
+deploy/              cloudflared-config.yml.example  ·  .github/workflows/ci.yml
+tests/               8 Vitest files (83 tests)
 design_docs/         00–13 + adr/
 ```
 
@@ -134,4 +177,5 @@ design_docs/         00–13 + adr/
 - **"A new version is ready" banner:** a deploy replaced the service worker under an open app. Tap **Reload** (or dismiss and reload later); drafts in the composer are not saved, so send/copy anything important first.
 - **"Your invite link expired / was replaced" popup:** only the newest unexpired link for your person works, and a link can only be shown once — tap **Create a new 24-hour link** and send the fresh URL.
 - **Export my data:** there is no export command yet (deferred); for now copy/zip the `data/` folder (`app.db` + `uploads/`) or run `npm run backup`.
+- **Installing / `./install.sh` fails:** it needs Node 26+ on `PATH` for the user running it; on Linux `sudo ./install.sh` writes a system unit running as the checkout owner (or run without `sudo` for a per-user unit), and `--service` must be `systemd`, `systemd-user`, `launchd` or `none`. Re-running is safe: `.env`, `data/` and `backups/` are kept; only the keys you pass (`--origin`, `--port`, `--host`) change. After editing `ORIGIN`, restart the service (`sudo systemctl restart annoy-me`).
 - **Start over:** owner: Settings → Data & backups → **Reset install…** (type `RESET`), or on the server: stop the app, then `npm run reset -- --yes`. Both move the database + uploads into `${BACKUP_DIR}/reset-<stamp>/` (never auto-pruned) and return the app to "You're first. This is your account." — `.env` (VAPID keys, ORIGIN, retention) stays. Every device is signed out; push subscriptions re-register on the next sign-in.
