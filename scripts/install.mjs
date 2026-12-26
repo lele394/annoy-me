@@ -210,6 +210,18 @@ function usernameForUid(uid) {
 	return null;
 }
 
+function homeForUser(username) {
+	try {
+		for (const line of fs.readFileSync('/etc/passwd', 'utf8').split('\n')) {
+			const parts = line.split(':');
+			if (parts[0] === username && parts.length > 5) return parts[5];
+		}
+	} catch {
+		// ignore
+	}
+	return null;
+}
+
 function groupForUser(username) {
 	try {
 		let gid = null;
@@ -293,6 +305,15 @@ function installSystemdSystem(name) {
 	const unitPath = path.join('/etc/systemd/system', unit);
 	const user = resolveServiceUser();
 	const group = groupForUser(user);
+	// A Node that lives in root's home (e.g. root's nvm) cannot be executed by the service user.
+	const rootHome = homeForUser('root');
+	const nodePath = process.execPath;
+	if (user !== 'root' && rootHome && (nodePath === rootHome || nodePath.startsWith(`${rootHome}${path.sep}`))) {
+		fail(
+			`Node at ${nodePath} lives in root's home, which the service user "${user}" cannot run.\n` +
+				`  Install Node 26 for ${user} (e.g. with nvm) or system-wide, or run ./install.sh without sudo for a per-user service.`
+		);
+	}
 	const content = renderSystemdUnit({
 		nodePath: process.execPath,
 		appDir: ROOT,

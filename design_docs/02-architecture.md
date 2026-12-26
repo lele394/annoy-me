@@ -265,7 +265,7 @@ gem-annoy-me/
 │  │                                # auth/state, auth/first-account, admin/reset
 ├─ static/  manifest.webmanifest  offline.html  robots.txt  icons/ (192, 512, maskable, apple-touch, badge-72, favicon.svg)
 ├─ scripts/  _lib.mjs  install.mjs  install-lib.mjs  setup.mjs  invite.mjs  backup.mjs  reset.mjs  reset-push.mjs  make-icons.mjs  build-map-style.mjs
-├─ install.sh                       # one-command production installer wrapper (checks Node >= 26, runs scripts/install.mjs)
+├─ install.sh                       # one-command production installer wrapper (Node >= 26 check; if node is missing/older and nvm is available: nvm install --lts + nvm alias default 'lts/*', sudo-aware; then scripts/install.mjs)
 ├─ deploy/cloudflared-config.yml.example   # Cloudflare Tunnel ingress sample (hostname → http://127.0.0.1:3000)
 ├─ .github/workflows/ci.yml         # CI: npm ci → check → test → build on Node 26
 ├─ tests/    setup.ts  helpers.ts  auth.test.ts  messages.test.ts  telemetry.test.ts  media.test.ts  push-hints.test.ts  rate-limit.test.ts  install.test.ts  install-script.test.ts  (83 tests)
