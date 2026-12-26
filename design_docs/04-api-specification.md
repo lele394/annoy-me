@@ -47,6 +47,9 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | `silent`/`notify` body | 1–2000 chars after trim |
 | Caption (`picture`/`drawing` body) | ≤ 500 chars |
 | Media upload request | ≤ 12 MB; ≤ 25 MP source; output long edge ≤ 2560 px WebP (thumb 480 px) |
+| Trip name | 1–80 chars after trim |
+| Trip notes ("What happened") | **No length limit** — any string is stored and returned as-is (line breaks preserved); only the server's HTTP body limit (13 MB) applies |
+| Trip photos | any number per trip (media rate limit applies); location optional, same shape/rules as picture location (`lat`/`lon`/`accuracyM`/`source`), only the uploader's own fresh upload, and a media row can be used by at most one message or one trip photo |
 | Telemetry batch | 1–500 samples; request ≤ 256 KB |
 | `GET /messages` limit | default 50, max 100 |
 | `GET /history/photos` limit | default 100, max 200 (returns `photos` + `hasMore`) |
@@ -62,6 +65,7 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | Location retention | 30 days default (`LOCATION_RETENTION_DAYS`) |
 
 ### 1.5 Idempotency
+- `POST /trips/{id}/images` is not idempotent on its own: each call attaches one media row; retrying with the same `mediaId` returns `409 conflict` ("already in a trip") after the first success. The client uploads a fresh media row per attempt.
 - `POST /messages` requires `clientId` (UUID v4). Replaying the same `clientId` from the same sender returns `200` with the existing message (no duplicate, no new push jobs). Same `clientId` from a different sender ⇒ `409 conflict`.
 - `POST /telemetry/locations` dedupes on `(deviceId, clientId)`; duplicates are counted, not errors.
 - `POST /messages/read`, `PATCH /settings/sharing`, `POST /auth/logout`, `DELETE` endpoints are naturally idempotent.
@@ -78,7 +82,11 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | `GET /auth/invite` (public link preview) | 60 / hour / IP |
 | `POST /invites` | 10 / hour / user (both roles) |
 | `POST /messages` | 60 / min / user |
-| `POST /media` | 20 / hour / user |
+| `POST /media` | 120 / hour / user (same bucket for message pictures and trip photos — enough for adding a batch of trip photos) |
+| `POST /trips` | 30 / hour / user |
+| `PATCH /trips/{id}`, `DELETE /trips/{id}` | 300 / hour / user each |
+| `POST /trips/{id}/images` | 300 / hour / user |
+| `DELETE /trips/{id}/images/{imageId}` | 300 / hour / user |
 | `POST /telemetry/locations` | 120 / hour / user |
 | `POST /push/test` | 10 / hour / user |
 | Heartbeats, status polls, reads, `/health` | not separately limited in v1 (Cloudflare / proxy limits apply at the edge) |
@@ -171,6 +179,35 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 
 ---
 
+### `TripSummary`, `TripDetail`, `TripImage`
+```json
+// TripSummary (GET /trips, list items)
+{ "id": "trip_…", "title": "Lisbon weekend", "kind": "duo", "createdBy": "owner",
+  "imageCount": 7, "locatedCount": 6,
+  "coverThumbUrl": "/api/v1/media/med_…?variant=thumb", "coverFullUrl": "/api/v1/media/med_…",
+  "notesPreview": "Sun, tiles and too many pastéis. Day 1: Belém …",
+  "createdAt": "2026-12-26T23:58:00.000Z", "updatedAt": "2026-12-27T00:02:11.000Z",
+  "canEdit": true }
+
+// TripDetail (GET/POST/PATCH /trips…): the summary + the full notes + images oldest-first
+{ "id": "trip_…", "title": "…", "kind": "personal", "createdBy": "partner", "imageCount": 1, "locatedCount": 1,
+  "coverThumbUrl": "…", "coverFullUrl": "…", "notesPreview": "…", "createdAt": "…", "updatedAt": "…",
+  "canEdit": false,
+  "notes": "Four days of silence, one very loud frog.\n…",
+  "images": [
+    { "id": "timg_…", "tripId": "trip_…",
+      "media": { "id": "med_…", "width": 2560, "height": 1920, "mime": "image/webp", "sizeBytes": 412345,
+                 "thumbUrl": "/api/v1/media/med_…?variant=thumb", "fullUrl": "/api/v1/media/med_…" },
+      "addedBy": "partner", "createdAt": "2026-12-27T00:01:00.000Z",
+      "location": { "lat": 46.2044, "lon": 6.1432, "accuracyM": 15, "source": "device" } }
+  ] }
+```
+- `kind`: `"personal"` (owned by its creator only) or `"duo"` (owned by both people). `canEdit` = the caller owns the trip: personal → `createdBy` is the caller; duo → always true for signed-in members. Owners can edit name + notes, add/remove photos and delete the trip; the other person can view everything but every write returns `403 forbidden`.
+- `notes` is returned in full with no length limit and line breaks preserved. `notesPreview` is the first ~160 characters with whitespace collapsed.
+- `images` are ordered oldest first (`created_at`, insertion order). `location` is `null` for photos added without one; `source: "exif"` comes from GPS tags (`accuracyM` null), `source: "device"` from the uploader's position at upload time.
+
+---
+
 ## 3. Endpoint index
 
 | Method | Path | Auth | Role | Purpose |
@@ -206,6 +243,13 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | POST | `/telemetry/heart-rate` | ✓ | owner | Add a manual HR sample (COROS slot; UI hidden) |
 | POST | `/devices/self/heartbeat` | ✓ | any | Presence + battery for either person; returns the caller's own sharing settings |
 | POST | `/admin/reset` | ✓ | owner | Move the data directory into a backup set, then bootstrap a fresh install (all sessions end, cookie cleared) |
+| GET | `/trips` | ✓ | any | List every trip (newest first): summary + counts + cover + `notesPreview` + `canEdit` |
+| POST | `/trips` | ✓ | any | Create a trip `{ title, kind: "personal"\|"duo", notes? }` → `{ trip }` (caller becomes creator/owner) |
+| GET | `/trips/{id}` | ✓ | any | One trip with `notes` (full, unlimited) and `images` oldest-first + `canEdit` |
+| PATCH | `/trips/{id}` | ✓ | owner(s) | Edit `title` and/or `notes` (no length limit); `403` for the non-creator on a personal trip |
+| DELETE | `/trips/{id}` | ✓ | owner(s) | Delete the trip, its photos + unreferenced media files |
+| POST | `/trips/{id}/images` | ✓ | owner(s) | Add a photo to a trip `{ mediaId, location? }` (personal → creator only; duo → both) |
+| DELETE | `/trips/{id}/images/{imageId}` | ✓ | owner(s) | Remove one photo from a trip (+ media files when unreferenced) |
 
 ---
 
@@ -387,6 +431,29 @@ Lets a person ask the other for a fresh location ("Request update!" on the Live 
 
 ### 4.29 `POST /admin/reset` (owner only)
 Request: `{ "confirm": "RESET" }` (exact string, else `400 validation_error`). Owner guard → `403 forbidden` for the partner, `401` anonymous; rate limit 3 / hour / owner. Behaviour (synchronous, in-process): checkpoint + close the DB handle → create `${BACKUP_DIR}/reset-<timestamp>/` → move the whole `DATA_DIR` (`app.db`, `-wal`, `-shm`, `uploads/`, anything else) to `reset-…/data/` (same-volume rename, copy + delete across volumes) → write `manifest.json` (`counts` of the old DB, `mediaFiles`, `reason: "install-reset"`) → recreate `DATA_DIR` + fresh DB (all migrations) with two unclaimed placeholder accounts (`Me` / `Partner`) and default sharing rows. If the fresh install cannot be created the old data is moved back (rollback). The caller's session cookie is cleared; every existing session stops resolving (new database). `200 { "backupName", "backupPath", "counts", "mediaFiles" }` (`backupPath` relative to the working directory, e.g. `backups/reset-20261226-004942`). `.env` is never modified; reset sets are not pruned by `npm run backup`. On failure `500 reset_failed` with a readable message (data untouched or restored).
+
+---
+
+### 4.30 `GET /trips` (any role)
+`200 { "trips": TripSummary[] }` — every trip of the pair, newest first (both people see personal and duo trips). No trip codes/secret data. `canEdit` is computed for the caller.
+
+### 4.31 `POST /trips` (any role)
+Request: `{ "title": "Lisbon weekend", "kind": "personal" | "duo", "notes": "…" }` (`title` 1–80 trimmed; `kind` required; `notes` optional string, **no length limit**). Inserts the trip with `created_by = caller` and returns `201 { "trip": TripDetail }` (with `canEdit: true`). Errors: `400 validation_error`. Rate limit 30 / hour / user.
+
+### 4.32 `GET /trips/{id}` (any role)
+`200 { "trip": TripDetail }` — full notes and photos oldest-first. `404 not_found` for unknown ids. Viewing is allowed for both people, whatever the kind.
+
+### 4.33 `PATCH /trips/{id}` (owner(s) only)
+Request (any subset, at least one): `{ "title"?: string, "notes"?: string }` — `notes` has **no length limit** and is stored verbatim (line breaks kept). Owner check: `kind = 'duo'` → either signed-in member; `personal` → only `created_by` (`403 forbidden` otherwise — "Only the creator of a personal trip can add photos or edit it."). `200 { "trip": TripDetail }`. Bumps `updated_at`. Errors: `400 validation_error`, `403 forbidden`, `404 not_found`. Rate limit 300 / hour / user.
+
+### 4.34 `DELETE /trips/{id}` (owner(s) only)
+Deletes the trip (cascades `trip_images`) and then deletes each photo's media files when nothing else references them. `204`. `403 forbidden` for the non-creator on a personal trip, `404 not_found` if unknown. Rate limit 300 / hour / user.
+
+### 4.35 `POST /trips/{id}/images` (owner(s) only)
+Request: `{ "mediaId": "med_…", "location"?: { lat, lon, accuracyM?, source: "exif"|"device" } | null }`. The media must be the caller's own upload from `POST /media` and not already attached to a message (`409 conflict` "already sent in a message") or to any trip (`409 conflict` "already in a trip"); another user's upload → `400 validation_error`. Personal trip → only the creator (`403 forbidden`); duo trip → both people. `201 { "image": TripImage }`; bumps the trip's `updated_at`. Rate limit 300 / hour / user.
+
+### 4.36 `DELETE /trips/{id}/images/{imageId}` (owner(s) only)
+Removes the photo from the trip (owner(s): creator on a personal trip, either person on a duo trip), bumps `updated_at`, deletes the media row + files when no message or trip photo references them anymore. `204`. `403 forbidden` / `404 not_found`. Rate limit 300 / hour / user.
 
 ---
 

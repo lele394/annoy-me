@@ -15,7 +15,8 @@ The PWA is the **only** client in v1: one SvelteKit app shared by both people, w
 | `/join/[code]` | public | — | Invite landing + redeem form. A **person invite** asks for an optional name + device name and says "You've got an invite."; a **device link** says "Add this device." (no name field). Shows clear errors for used/expired/claimed links |
 | `/inbox` (`?m=<seq>`) | session | both | **Legacy redirect** → `/?m=<seq>` (or `/`) so old links/notifications still open the right message |
 | `/sent` | session | both | **Legacy redirect** → `/` (Sent is merged into Home) |
-| `/history` | session | both | **History**: every picture from both people — Timeline (square tiles, month groups) and Map (photo pins + horizontal photo rail → detail sheet) |
+| `/history` | session | both | **History**: every picture from both people — Timeline (square tiles, month groups), Map (photo pins + horizontal photo rail → detail sheet) and **Trips** (trips list, New trip sheet; `?tab=timeline|map|trips`) |
+| `/trips/[id]` | session | both | **Trip page**: name + kind + owner, map of geolocated trip photos grouped by spot (`TripMap`), "What happened" notes (editable by owner(s), unlimited), photo wall by day, add photos (multi-select / camera, location toggle), edit sheet, delete photo/trip (owner(s) only) |
 | `/map` | session | both | **Live map** page (not a tab; Home back link): themed vector map with latest spots only (You sky, the other person coral), Request update!, your own "Sharing is on / off" card — same for both people |
 | `/settings` | session | both | One layout for both: Sharing (own switches), Notifications, Devices (invite your person while unclaimed + own device links; owner sees all devices, everyone sees their own), History (map limit), Your name, Data & backups (+ owner-only **Reset install**), Help & about, Sign out |
 | `/help` | public | — | Install + notification troubleshooting for iOS Safari and Android Chrome |
@@ -147,6 +148,19 @@ Every **picture** message from either person, from `GET /api/v1/history/photos?l
 - **Refresh & offline** — same initial load then 30 s visible-tab sync (`?limit=100`, keeping older loaded pages and re-matching the open detail/selection); on `online` it resyncs. Offline (or read-only session): falls back to the cached `messages_cache` filtered to `kind === 'picture'`, banner stays in the app shell, deleting/marking read disabled.
 
 Picture locations shown here are **message data**, not telemetry: they are not affected by either person's sharing switches or "Delete location history"; a picture's location disappears only when that picture message is deleted. The map is capped to the newest `historyMapLimit` (default 30) located pictures — see §2.7.
+
+### 2.7a Trips (History → **Trips** tab + `/trips/[id]`)
+
+- **Tab:** History has three sticker tabs — **Timeline**, **Map**, **Trips** (suitcase icon, count pill). `?tab=trips|map` opens that tab directly. Header pill reads "{n} trips" on the Trips tab and the subtitle becomes "Trips you've taken — on your own or together — each with its own photo wall, notes and map." Intro row: short line + coral **New trip** button.
+- **List** (`GET /api/v1/trips`, polled every 30 s while the tab is visible): cards with a 92 px cover tile (newest photo, or suitcase icon when empty; photo-count badge bottom-right), title, kind pill (**Duo** coral `users` / **Personal** sky `user`), "by you / by {name} · N photos · M on the map", a 2-line notes preview ("No notes yet." when empty) and a chevron. Empty state: happy Pip, "No trips yet", copy, **Create a trip**. Error: sleepy Pip + Try again; offline shows "You're offline — trips need a connection."
+- **New trip sheet:** "Trip name" (1–80), "Who's it for?" two radio cards — **Personal** ("Just yours — only you can add photos and edit it.") and **Duo** ("Both of you can add photos and edit it."), "What happened? (optional — you can edit it later)" textarea (no maxlength), **Create trip** → `POST /api/v1/trips` → toast "Trip created" → `/trips/<id>`.
+- **Trip page** (`/trips/[id]`): back link "‹ Trips" → `/history?tab=trips`; eyebrow "duo trip" / "personal trip"; title (30 px) with a pencil button for owners; pills Duo/Personal, "{n} photos"; "made by you / by {name} · Dec 26, 2026". Loads `GET /api/v1/trips/{id}` and refreshes on mount, visibility/online and every 30 s while visible; 404 → "Trip not found" card with a link back; open photo/cluster sheets stay in sync with refreshes.
+- **Map** (when at least one photo has a location): `TripMap` (320 px high) shows every geolocated photo; photos within ~40 m of each other are grouped into one pin (`clusterTripImages`): a single photo uses the photo pin, a group uses a butter teardrop with the newest thumb and a coral **count badge**. Tap a single pin → the photo sheet; tap a group pin → the **"Photos here"** sheet (grid of that group's thumbs → photo sheet). Fit shows all pins (~15 % padding, pin-head headroom); recenter button top-right. Footer: "Map data © OpenStreetMap contributors · Tiles by OpenFreeMap · N of M photos on the map". Photos with no location show only in the grid (a dashed note explains when none are located).
+- **Notes card ("What happened"):** read-only text with line breaks preserved; owners get an **Edit** button opening the "Edit trip" sheet (name + notes; textarea has **no maxlength**; "No length limit — write as much as you like."). Non-owners on a personal trip see a lock note: "This is a personal trip — only {name} can edit it or add photos." The header pencil opens the same sheet.
+- **Photos:** heading + a line saying who can add ("Both of you can add photos to this duo trip." / "Only you can add photos to this personal trip." / "Personal trip — only {name} can add photos."). Owners get **Add photos** (hidden `<input type=file accept="image/*" multiple>`) and **Take photo** (`capture="environment"`) buttons, a **"Save location with these photos"** switch (default ON; uses each photo's EXIF GPS via `readExifGps`, else the device location via `currentDeviceLocation` once per batch, else adds without a location + toast; OFF = no location read) and a progress line "Adding photo 2 of 5… keep this screen open." Each file: `downscaleImage` (client canvas JPEG, ≤ 2560 px) → `POST /api/v1/media` → `POST /api/v1/trips/{id}/images { mediaId, location? }`. Toasts: "Photo added" / "N photos added" / partial "Added X photos — Y failed" / "Couldn't get your location — those photos were added without it." Grid: square tiles (3 columns, 4 from 520 px) grouped by day ("Today", "Yesterday", "Mon, Dec 22"); location-pin badge when located; on duo trips a small sky (you) / coral (them) dot in the corner shows who added the photo. Empty trip: Pip + "No photos in this trip yet".
+- **Photo sheet:** title "Photo", trip name, "added by you/{name} · day · time", full image, Saved location box (coords, "From the photo's own GPS tags" / "From your device location · ± N m" / "From {name}’s device location", sky **Map ↗** to OpenStreetMap) or "No location saved for this photo.", **Save image** (`download`), and for owners **Delete** (confirm → `DELETE /api/v1/trips/{id}/images/{imageId}` → toast "Photo deleted").
+- **Delete trip** (owners only, bottom): dashed row + danger **Delete trip** → confirm naming the photo count → `DELETE /api/v1/trips/{id}` → toast "Trip deleted" → `/history?tab=trips`.
+- **Permissions mirror the server:** `canEdit` from the API decides whether any Add/Edit/Delete control is rendered (personal trip → creator only; duo trip → both). The server enforces it too (`403 forbidden`).
 
 ### 2.8 `/help` — install & notification troubleshooting
 
@@ -329,6 +343,7 @@ Location history for the map, status, and media are **not** persisted in Indexed
 | `client/push.ts` | `enablePush`, `syncPush` (launch re-register + key-rotation resubscribe), `disablePush`, `permissionState`, platform helpers; never hangs |
 | `client/install.svelte.ts` | Captures `beforeinstallprompt` for the Android install button |
 | `client/poller.ts` | `createVisiblePoller(fn, intervalMs)` |
+| `client/images.ts` | Shared client photo helpers used by the composer (pictures) and Trips: `readExifGps(file)` (exifr, dynamic import), `downscaleImage(file, { maxEdge, maxBytes })` (canvas → JPEG, strips metadata), `currentDeviceLocation()` (geolocation with 8 s timeout) |
 | `client/update.svelte.ts` | `update.ready` flag + `markReady()`, `dismiss()`, `reload()`; flipped by the root layout on `controllerchange` when the new worker's build differs from the page's; rendered by `UpdatePrompt.svelte` |
 | `client/api.ts`, `client/idb.ts`, `client/format.ts`, `client/uuid.ts` | Fetch wrapper, IndexedDB helpers, time/coords/bytes formatters, `newUuid()` (`crypto.randomUUID()` when available, otherwise a `crypto.getRandomValues()` UUID v4 — needed on plain-http LAN origins where `randomUUID` is undefined) |
 
@@ -345,6 +360,8 @@ Runs `fn` immediately, then every `intervalMs` **only while `document.visibility
 ---
 
 ## 7. Client-side image pipeline
+
+The helpers below live in `src/lib/client/images.ts` and are shared by the message composer (pictures) and Trips (trip photos); trip clustering lives in `src/lib/shared/trip-cluster.ts`.
 
 ```
 <input type="file" accept="image/*">  or  <input type="file" accept="image/*" capture="environment">

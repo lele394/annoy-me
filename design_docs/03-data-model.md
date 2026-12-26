@@ -48,6 +48,8 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 
 **Migration `0005_history_map_limit.sql`** (History map limit, 2026-12-26): adds `users.history_map_limit INTEGER NOT NULL DEFAULT 30 CHECK (history_map_limit BETWEEN 1 AND 100)` — how many of the newest located pictures the caller's History map shows (configurable in Settings → History; exposed as `Me.config.historyMapLimit`). No data migration needed.
 
+**Migration `0006_trips.sql`** (Trips, 2026-12-27): adds `trips` (title, kind `personal`|`duo`, `created_by`, free-form `notes`, timestamps) and `trip_images` (a trip's photos: `trip_id`, `media_id`, `added_by`, optional location `lat`/`lon`/`accuracy_m`/`location_source`, `created_at`). Photos still go through the normal `media` pipeline (WebP re-encode, thumbnails, EXIF stripped from the file); `trip_images` links them to a trip. Additive only — existing data untouched.
+
 Connection pragmas (set on open):
 
 ```sql
@@ -263,6 +265,35 @@ Enqueue rule: for each non-`silent` message, insert one `pending` job per subscr
 
 ---
 
+### 3.13 `trips`
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | TEXT | PK | `trip_` + 16 b64url chars (random, non-enumerable) |
+| `title` | TEXT | NOT NULL, 1–80 chars after trim (validated in the service) | Trip name |
+| `kind` | TEXT | NOT NULL CHECK IN (`personal`,`duo`) | `personal` → only the creator owns it; `duo` → both people own it |
+| `created_by` | TEXT | NOT NULL REFERENCES `users`(id) ON DELETE CASCADE | Creator (always the owner of a personal trip) |
+| `notes` | TEXT | NOT NULL DEFAULT '' | Free-form "What happened" text — **no length limit** (SQLite TEXT; only the HTTP request limit applies) |
+| `created_at` | INTEGER | NOT NULL | Server time; the trips list is ordered by this (newest first) |
+| `updated_at` | INTEGER | NOT NULL | Bumped on name/notes edits and when photos are added/removed |
+
+### 3.14 `trip_images`
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | TEXT | PK | `timg_` + 16 b64url chars |
+| `trip_id` | TEXT | NOT NULL REFERENCES `trips`(id) ON DELETE CASCADE | Deleting a trip removes its image rows |
+| `media_id` | TEXT | NOT NULL REFERENCES `media`(id) ON DELETE CASCADE | One media row per trip photo; a media row can be used by at most one message **or** one trip photo (enforced in the services) |
+| `added_by` | TEXT | NOT NULL REFERENCES `users`(id) ON DELETE CASCADE | Who added the photo (on a personal trip always the creator) |
+| `lat` / `lon` | REAL | NULL, CHECK ranges | Saved location (EXIF GPS or device location), NULL when added without one |
+| `accuracy_m` | REAL | NULL, ≥ 0 | Only for `device` locations |
+| `location_source` | TEXT | NULL or CHECK IN (`exif`,`device`) | Where the location came from |
+| `created_at` | INTEGER | NOT NULL | Server time; photos are shown oldest first (story order); newest = cover |
+
+Indexes: `trips_created(created_at DESC)`, `trip_images_trip(trip_id, created_at)`, `trip_images_media(media_id)`.
+
+---
+
 ## 4. Derived read models (no extra tables)
 
 ### 4.1 Status cards (`GET /api/v1/status` — symmetric)
@@ -314,7 +345,7 @@ Each `Message` carries its `location` (`{lat, lon, accuracyM, source}` or `null`
 | Location retention | hourly + at boot | `DELETE FROM location_samples WHERE recorded_at < now − LOCATION_RETENTION_DAYS × 86 400 000` (default 30 days) |
 | Interaction retention | on every new message + hourly + at boot | `DELETE FROM messages WHERE kind IN ('silent','notify') AND seq NOT IN (SELECT seq FROM messages WHERE kind IN ('silent','notify') ORDER BY seq DESC LIMIT ?)` with `MESSAGE_RETENTION_COUNT` (default **200**, `0` = off). Pictures and drawings (`kind IN ('picture','drawing')`) are never pruned and never counted. Deleting old text rows cascades their `push_jobs` (FK `ON DELETE CASCADE`); no files are involved |
 | Push log pruning | hourly | `DELETE FROM push_jobs WHERE status IN ('sent','failed','cancelled') AND created_at < now − 30 days` |
-| Orphan media | hourly | Media rows with no referencing message and `created_at < now − 24 h`: delete files, then row |
+| Orphan media | hourly | Media rows with no referencing message **and no referencing trip photo** (`NOT EXISTS` in `messages` and `trip_images`) and `created_at < now − 24 h`: delete files, then row |
 | Expired invites | daily | `DELETE FROM invites WHERE expires_at < now − 7 days` |
 | Revoked sessions | hourly | `DELETE FROM sessions WHERE revoked_at IS NOT NULL AND revoked_at < now − 30 days` — sessions are **never** deleted or rejected for age (`expires_at` is ignored; 0 = never) |
 | Dead subscriptions | on error | `disabled_at` set by worker (row kept for the owner's Devices screen, removable with the device) |
@@ -328,7 +359,8 @@ Each `Message` carries its `location` (`{lat, lon, accuracyM, source}` or `null`
 ## 6. Media deletion rules
 
 - Deleting a message (`DELETE /api/v1/messages/:seq`) sets `media_id` to NULL via FK; the service then checks whether any message still references that media. If none: delete `<key>-full.webp` and `<key>-thumb.webp` (ignore `ENOENT`), then delete the `media` row. Deleting a picture message also removes it from History (timeline and map). The owner may delete any message; the partner only her own.
-- Uploaded media that is never attached to a message is removed by the orphan job after 24 h.
+- Deleting a trip photo (`DELETE /api/v1/trips/{id}/images/{imageId}`) deletes the `trip_images` row, then deletes the media row + files when no message or trip photo references the media anymore (`deleteMediaIfUnreferenced` checks both). Deleting a trip cascades its `trip_images` rows and runs the same cleanup for every photo. Deleting a message or a trip never removes media still used elsewhere.
+- Uploaded media that is never attached to a message or a trip is removed by the orphan job after 24 h.
 - Filesystem writes are atomic: write to `<file>.tmp`, `fs.rename()` into place, then insert the DB row; if the DB insert fails, unlink the files.
 - `sha256` allows detecting duplicates/re-encoding bugs; it is not used for deduplication in v1.
 
