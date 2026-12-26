@@ -31,6 +31,8 @@ export const LIVE_COLORS = { sky: '#6b9bff', coral: '#ff6b5c' } as const;
 /** Height of the live pin above its tip, and of the photo pin (px) — used for top fit padding. */
 export const LIVE_PIN_HEIGHT = 56;
 export const PHOTO_PIN_HEIGHT = 64;
+/** Height of a trip map pin (single photo or grouped cluster) above its tip (px). */
+export const TRIP_PIN_HEIGHT = 74;
 
 let workerConfigured = false;
 function ensureWorker(): void {
@@ -229,6 +231,47 @@ export function createPhotoPin(photo: { seq: number; thumbUrl: string | null; ti
 		thumb.appendChild(img);
 	}
 	pin.appendChild(thumb);
+	root.appendChild(pin);
+	return root;
+}
+
+/**
+ * Trip map marker for several photos taken at (roughly) the same place: a butter teardrop pin
+ * (tip on the group's centre) with the newest photo's thumbnail in its head and a coral count
+ * badge. Single photos on a trip use `createPhotoPin` as usual.
+ */
+export function createTripClusterPin(
+	cluster: { count: number; thumbUrl: string | null; title: string },
+	selected = false
+): HTMLDivElement {
+	const root = document.createElement('div');
+	root.className = 'trip-cluster-wrap';
+	root.title = cluster.title;
+	root.setAttribute('role', 'button');
+	root.setAttribute('aria-label', cluster.title);
+	if (selected) root.classList.add('is-selected');
+
+	const pin = document.createElement('div');
+	pin.className = `trip-cluster-pin${selected ? ' is-selected' : ''}`;
+	pin.innerHTML = `
+		<svg class="trip-cluster-svg" width="58" height="74" viewBox="0 0 58 74" aria-hidden="true">
+			<path class="trip-cluster-body" d="M 9 40.4 A 23 23 0 1 1 49 40.4 L 29 74 Z" />
+		</svg>`;
+	const thumb = document.createElement('span');
+	thumb.className = 'trip-cluster-thumb';
+	if (cluster.thumbUrl) {
+		const img = document.createElement('img');
+		img.src = cluster.thumbUrl;
+		img.alt = '';
+		img.draggable = false;
+		img.decoding = 'async';
+		thumb.appendChild(img);
+	}
+	pin.appendChild(thumb);
+	const badge = document.createElement('span');
+	badge.className = 'trip-cluster-count';
+	badge.textContent = String(cluster.count);
+	pin.appendChild(badge);
 	root.appendChild(pin);
 	return root;
 }

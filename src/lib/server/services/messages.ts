@@ -250,6 +250,12 @@ function validateMessageInput(auth: AuthContext, input: CreateMessageInput) {
 	if (attached) {
 		throw new ApiError(409, 'conflict', `That ${kindNoun} has already been sent.`);
 	}
+	const inTrip = db()
+		.prepare('SELECT trip_id FROM trip_images WHERE media_id = ?')
+		.get(mediaId) as { trip_id: string } | undefined;
+	if (inTrip) {
+		throw new ApiError(409, 'conflict', `That ${kindNoun} is already in a trip.`);
+	}
 	return {
 		body: trimmedBody.length ? trimmedBody : null,
 		mediaId,

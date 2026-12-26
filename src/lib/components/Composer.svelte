@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { MeConfig, Message, PhotoLocation } from '#lib/shared/types.ts';
 	import { api, errorMessage } from '#lib/client/api.ts';
+	import { currentDeviceLocation, downscaleImage, readExifGps } from '#lib/client/images.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { newUuid } from '#lib/client/uuid.ts';
@@ -119,47 +120,6 @@
 		return 'No location in the photo — your current location will be used when you send.';
 	});
 
-	async function currentDeviceLocation(): Promise<PhotoLocation | null> {
-		if (typeof navigator === 'undefined' || !('geolocation' in navigator)) return null;
-		return new Promise((resolve) => {
-			navigator.geolocation.getCurrentPosition(
-				(position) =>
-					resolve({
-						lat: position.coords.latitude,
-						lon: position.coords.longitude,
-						accuracyM: position.coords.accuracy ?? null,
-						source: 'device'
-					}),
-				() => resolve(null),
-				{ enableHighAccuracy: true, timeout: 8000, maximumAge: 60_000 }
-			);
-		});
-	}
-
-	/** Read GPS tags from the original file (before the canvas downscale strips them). */
-	async function readExifGps(file: File): Promise<void> {
-		try {
-			const mod = (await import('exifr')) as unknown as {
-				gps?: (input: File) => Promise<{ latitude?: number; longitude?: number } | undefined>;
-				default?: { gps?: (input: File) => Promise<{ latitude?: number; longitude?: number } | undefined> };
-			};
-			const gps = mod.gps ?? mod.default?.gps;
-			if (!gps) return;
-			const result = await gps(file);
-			if (
-				result &&
-				typeof result.latitude === 'number' &&
-				typeof result.longitude === 'number' &&
-				Number.isFinite(result.latitude) &&
-				Number.isFinite(result.longitude)
-			) {
-				exifGps = { lat: result.latitude, lon: result.longitude };
-			}
-		} catch {
-			// No EXIF / no GPS tags / unsupported file — the device location fallback covers it.
-		}
-	}
-
 	function toggleLocation(next: boolean) {
 		keepLocation = next;
 		// The picture's meaning changes → make a retry a fresh message.
@@ -182,55 +142,7 @@
 		error = null;
 	}
 
-	async function loadImageElement(url: string): Promise<HTMLImageElement> {
-		return new Promise((resolve, reject) => {
-			const img = new Image();
-			img.onload = () => resolve(img);
-			img.onerror = () => reject(new Error('decode failed'));
-			img.src = url;
-		});
-	}
-
-	async function downscaleImage(file: File): Promise<Blob> {
-		const maxEdge = 2560;
-		let width = 0;
-		let height = 0;
-		let source: CanvasImageSource | null = null;
-		let bitmap: ImageBitmap | null = null;
-		try {
-			bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-			width = bitmap.width;
-			height = bitmap.height;
-			source = bitmap;
-		} catch {
-			const objectUrl = URL.createObjectURL(file);
-			try {
-				const img = await loadImageElement(objectUrl);
-				width = img.naturalWidth;
-				height = img.naturalHeight;
-				source = img;
-			} finally {
-				URL.revokeObjectURL(objectUrl);
-			}
-		}
-		if (!source || !width || !height) throw new Error('empty image');
-		const scale = Math.min(1, maxEdge / Math.max(width, height));
-		const w = Math.max(1, Math.round(width * scale));
-		const h = Math.max(1, Math.round(height * scale));
-		const canvas = document.createElement('canvas');
-		canvas.width = w;
-		canvas.height = h;
-		const ctx = canvas.getContext('2d');
-		if (!ctx) throw new Error('canvas unavailable');
-		ctx.fillStyle = '#ffffff';
-		ctx.fillRect(0, 0, w, h);
-		ctx.drawImage(source, 0, 0, w, h);
-		bitmap?.close?.();
-		const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
-		if (!blob) throw new Error('encode failed');
-		if (blob.size > config.maxUploadBytes) throw new Error('too large');
-		return blob;
-	}
+	let fileToken = 0;
 
 	async function onFileChosen(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
@@ -246,9 +158,13 @@
 		pendingClientId = null;
 		preparing = true;
 		stage = 'preparing';
-		void readExifGps(file);
+		const token = ++fileToken;
+		// EXIF GPS is read from the original file before the downscale strips all metadata.
+		void readExifGps(file).then((gps) => {
+			if (gps && token === fileToken) exifGps = gps;
+		});
 		try {
-			preparedBlob = await downscaleImage(file);
+			preparedBlob = await downscaleImage(file, { maxBytes: config.maxUploadBytes });
 		} catch {
 			error = "Couldn't read that image — try another one.";
 			preparedBlob = null;

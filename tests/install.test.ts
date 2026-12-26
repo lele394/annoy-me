@@ -96,7 +96,7 @@ describe('install reset (backup + fresh state)', () => {
 			{ id: 'usr_partner', role: 'partner', display_name: 'Partner', claimed_at: null }
 		]);
 		expect(count('sharing_settings')).toBe(2);
-		expect(count('schema_migrations')).toBe(5);
+		expect(count('schema_migrations')).toBe(6);
 		expect(fs.existsSync(config.uploadsDir)).toBe(true);
 		expect(fs.readdirSync(config.uploadsDir)).toEqual([]);
 

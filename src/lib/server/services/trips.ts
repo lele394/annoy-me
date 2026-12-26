@@ -1,0 +1,307 @@
+import { db, tx } from '../db';
+import { newId } from '../ids';
+import { ApiError } from '../http';
+import { deleteMediaIfUnreferenced, getMediaRow, mediaApiFromRow } from './media';
+import type { AuthContext } from './auth';
+import type { PhotoLocation, Role, TripDetail, TripImage, TripKind, TripSummary } from '#lib/shared/types.ts';
+
+export const TRIP_TITLE_MAX = 80;
+const NOTES_PREVIEW_MAX = 160;
+
+interface TripRow {
+	id: string;
+	title: string;
+	kind: TripKind;
+	created_by: string;
+	created_by_role: Role;
+	notes: string;
+	created_at: number;
+	updated_at: number;
+}
+
+interface TripListRow extends TripRow {
+	image_count: number;
+	located_count: number;
+	cover_media_id: string | null;
+}
+
+interface TripImageRow {
+	id: string;
+	trip_id: string;
+	media_id: string;
+	added_by: string;
+	added_by_role: Role;
+	lat: number | null;
+	lon: number | null;
+	accuracy_m: number | null;
+	location_source: 'exif' | 'device' | null;
+	created_at: number;
+}
+
+const SELECT_TRIP = `SELECT t.id, t.title, t.kind, t.created_by, u.role AS created_by_role, t.notes, t.created_at, t.updated_at
+	FROM trips t JOIN users u ON u.id = t.created_by`;
+
+function iso(ms: number): string {
+	return new Date(ms).toISOString();
+}
+
+/** Personal trip → only its creator owns it; duo trip → both people own it. */
+function canEditTrip(trip: { kind: TripKind; created_by: string }, auth: AuthContext): boolean {
+	return trip.kind === 'duo' || trip.created_by === auth.user.id;
+}
+
+function getTripRow(id: string): TripRow | undefined {
+	return db().prepare(`${SELECT_TRIP} WHERE t.id = ?`).get(id) as TripRow | undefined;
+}
+
+function requireTrip(id: string): TripRow {
+	const trip = getTripRow(id);
+	if (!trip) throw new ApiError(404, 'not_found', 'That trip could not be found.');
+	return trip;
+}
+
+function requireOwner(trip: TripRow, auth: AuthContext): void {
+	if (!canEditTrip(trip, auth)) {
+		throw new ApiError(
+			403,
+			'forbidden',
+			'Only the creator of a personal trip can add photos or edit it.'
+		);
+	}
+}
+
+function previewOf(notes: string): string {
+	const flat = notes.replace(/\s+/g, ' ').trim();
+	return flat.length > NOTES_PREVIEW_MAX ? `${flat.slice(0, NOTES_PREVIEW_MAX - 1).trimEnd()}…` : flat;
+}
+
+function rowToImage(row: TripImageRow): TripImage {
+	const mediaRow = getMediaRow(row.media_id);
+	if (!mediaRow) throw new ApiError(404, 'not_found', 'That photo could not be found.');
+	let location: PhotoLocation | null = null;
+	if (row.lat !== null && row.lon !== null) {
+		location = {
+			lat: row.lat,
+			lon: row.lon,
+			accuracyM: row.accuracy_m,
+			source: row.location_source === 'exif' ? 'exif' : 'device'
+		};
+	}
+	return {
+		id: row.id,
+		tripId: row.trip_id,
+		media: mediaApiFromRow(mediaRow),
+		addedBy: row.added_by_role,
+		location,
+		createdAt: iso(row.created_at)
+	};
+}
+
+function listTripImages(tripId: string): TripImage[] {
+	const rows = db()
+		.prepare(
+			`SELECT ti.id, ti.trip_id, ti.media_id, ti.added_by, u.role AS added_by_role,
+			        ti.lat, ti.lon, ti.accuracy_m, ti.location_source, ti.created_at
+			 FROM trip_images ti JOIN users u ON u.id = ti.added_by
+			 WHERE ti.trip_id = ?
+			 ORDER BY ti.created_at ASC, ti.rowid ASC`
+		)
+		.all(tripId) as unknown as TripImageRow[];
+	return rows.map(rowToImage);
+}
+
+function summaryBase(row: TripRow, auth: AuthContext) {
+	return {
+		id: row.id,
+		title: row.title,
+		kind: row.kind,
+		createdBy: row.created_by_role,
+		notesPreview: previewOf(row.notes),
+		createdAt: iso(row.created_at),
+		updatedAt: iso(row.updated_at),
+		canEdit: canEditTrip(row, auth)
+	};
+}
+
+/** Every trip (newest first) with counts, cover photo and whether the caller can edit it. */
+export function listTrips(auth: AuthContext): TripSummary[] {
+	const rows = db()
+		.prepare(
+			`SELECT t.id, t.title, t.kind, t.created_by, u.role AS created_by_role, t.notes, t.created_at, t.updated_at,
+			        (SELECT COUNT(*) FROM trip_images ti WHERE ti.trip_id = t.id) AS image_count,
+			        (SELECT COUNT(*) FROM trip_images ti WHERE ti.trip_id = t.id AND ti.lat IS NOT NULL) AS located_count,
+			        (SELECT ti.media_id FROM trip_images ti WHERE ti.trip_id = t.id
+			          ORDER BY ti.created_at DESC, ti.rowid DESC LIMIT 1) AS cover_media_id
+			 FROM trips t JOIN users u ON u.id = t.created_by
+			 ORDER BY t.created_at DESC, t.rowid DESC`
+		)
+		.all() as unknown as TripListRow[];
+	return rows.map((row) => {
+		const cover = row.cover_media_id ? getMediaRow(row.cover_media_id) : undefined;
+		const coverApi = cover ? mediaApiFromRow(cover) : null;
+		return {
+			...summaryBase(row, auth),
+			imageCount: row.image_count,
+			locatedCount: row.located_count,
+			coverThumbUrl: coverApi?.thumbUrl ?? null,
+			coverFullUrl: coverApi?.fullUrl ?? null
+		};
+	});
+}
+
+/** One trip with its photos (oldest first). Any signed-in member of the pair may view it. */
+export function getTrip(auth: AuthContext, id: string): TripDetail {
+	const row = requireTrip(id);
+	const images = listTripImages(id);
+	const newest = images.length > 0 ? images[images.length - 1] : null;
+	let locatedCount = 0;
+	for (const image of images) if (image.location) locatedCount += 1;
+	return {
+		...summaryBase(row, auth),
+		notes: row.notes,
+		images,
+		imageCount: images.length,
+		locatedCount,
+		coverThumbUrl: newest?.media.thumbUrl ?? null,
+		coverFullUrl: newest?.media.fullUrl ?? null
+	};
+}
+
+export interface CreateTripInput {
+	title: string;
+	kind: TripKind;
+	notes?: string;
+}
+
+export function createTrip(auth: AuthContext, input: CreateTripInput): TripDetail {
+	const title = input.title.trim();
+	if (title.length < 1 || title.length > TRIP_TITLE_MAX) {
+		throw new ApiError(400, 'validation_error', `Trip name must be between 1 and ${TRIP_TITLE_MAX} characters.`);
+	}
+	if (input.kind !== 'personal' && input.kind !== 'duo') {
+		throw new ApiError(400, 'validation_error', 'Trip kind must be "personal" or "duo".');
+	}
+	const notes = input.notes ?? '';
+	const id = newId('trip', 12);
+	const now = Date.now();
+	db()
+		.prepare(
+			'INSERT INTO trips (id, title, kind, created_by, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+		)
+		.run(id, title, input.kind, auth.user.id, notes, now, now);
+	return getTrip(auth, id);
+}
+
+export interface UpdateTripInput {
+	title?: string;
+	/** Free-form; no length limit. */
+	notes?: string;
+}
+
+export function updateTrip(auth: AuthContext, id: string, patch: UpdateTripInput): TripDetail {
+	const trip = requireTrip(id);
+	requireOwner(trip, auth);
+	const title = patch.title !== undefined ? patch.title.trim() : trip.title;
+	if (title.length < 1 || title.length > TRIP_TITLE_MAX) {
+		throw new ApiError(400, 'validation_error', `Trip name must be between 1 and ${TRIP_TITLE_MAX} characters.`);
+	}
+	const notes = patch.notes !== undefined ? patch.notes : trip.notes;
+	db()
+		.prepare('UPDATE trips SET title = ?, notes = ?, updated_at = ? WHERE id = ?')
+		.run(title, notes, Date.now(), id);
+	return getTrip(auth, id);
+}
+
+/** Delete a trip and its photos (files are removed when nothing else references the media). */
+export async function deleteTrip(auth: AuthContext, id: string): Promise<void> {
+	const trip = requireTrip(id);
+	requireOwner(trip, auth);
+	const mediaIds = (
+		db().prepare('SELECT media_id FROM trip_images WHERE trip_id = ?').all(id) as Array<{ media_id: string }>
+	).map((row) => row.media_id);
+	tx((database) => {
+		database.prepare('DELETE FROM trips WHERE id = ?').run(id);
+	});
+	for (const mediaId of mediaIds) {
+		await deleteMediaIfUnreferenced(mediaId);
+	}
+}
+
+export interface AddTripImageInput {
+	mediaId: string;
+	location?: {
+		lat: number;
+		lon: number;
+		accuracyM?: number | null;
+		source: 'exif' | 'device';
+	} | null;
+}
+
+/**
+ * Attach a freshly uploaded media item to a trip. Only the trip's owner(s) may add photos:
+ * the creator of a personal trip, or either person on a duo trip. The photo must be the
+ * uploader's own upload and not already used by a message or another trip.
+ */
+export function addTripImage(auth: AuthContext, tripId: string, input: AddTripImageInput): TripImage {
+	const trip = requireTrip(tripId);
+	requireOwner(trip, auth);
+	const media = getMediaRow(input.mediaId);
+	if (!media || media.sender_id !== auth.user.id) {
+		throw new ApiError(400, 'validation_error', 'That photo could not be found. Try uploading it again.');
+	}
+	const sent = db().prepare('SELECT seq FROM messages WHERE media_id = ?').get(input.mediaId) as
+		| { seq: number }
+		| undefined;
+	if (sent) throw new ApiError(409, 'conflict', 'That photo was already sent in a message.');
+	const inTrip = db().prepare('SELECT trip_id FROM trip_images WHERE media_id = ?').get(input.mediaId) as
+		| { trip_id: string }
+		| undefined;
+	if (inTrip) throw new ApiError(409, 'conflict', 'That photo is already in a trip.');
+
+	const location = input.location ?? null;
+	const id = newId('timg', 12);
+	const now = Date.now();
+	tx((database) => {
+		database
+			.prepare(
+				`INSERT INTO trip_images
+				   (id, trip_id, media_id, added_by, lat, lon, accuracy_m, location_source, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			)
+			.run(
+				id,
+				tripId,
+				input.mediaId,
+				auth.user.id,
+				location?.lat ?? null,
+				location?.lon ?? null,
+				location?.accuracyM ?? null,
+				location?.source ?? null,
+				now
+			);
+		database.prepare('UPDATE trips SET updated_at = ? WHERE id = ?').run(now, tripId);
+	});
+	const row = db()
+		.prepare(
+			`SELECT ti.id, ti.trip_id, ti.media_id, ti.added_by, u.role AS added_by_role,
+			        ti.lat, ti.lon, ti.accuracy_m, ti.location_source, ti.created_at
+			 FROM trip_images ti JOIN users u ON u.id = ti.added_by WHERE ti.id = ?`
+		)
+		.get(id) as unknown as TripImageRow;
+	return rowToImage(row);
+}
+
+/** Remove one photo from a trip (owner(s) only) and delete the file when nothing else uses it. */
+export async function deleteTripImage(auth: AuthContext, tripId: string, imageId: string): Promise<void> {
+	const trip = requireTrip(tripId);
+	requireOwner(trip, auth);
+	const row = db()
+		.prepare('SELECT media_id FROM trip_images WHERE id = ? AND trip_id = ?')
+		.get(imageId, tripId) as { media_id: string } | undefined;
+	if (!row) throw new ApiError(404, 'not_found', 'That photo could not be found.');
+	tx((database) => {
+		database.prepare('DELETE FROM trip_images WHERE id = ?').run(imageId);
+		database.prepare('UPDATE trips SET updated_at = ? WHERE id = ?').run(Date.now(), tripId);
+	});
+	await deleteMediaIfUnreferenced(row.media_id);
+}

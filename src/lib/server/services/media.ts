@@ -196,7 +196,7 @@ export async function deleteMediaRowAndFiles(row: MediaRow): Promise<void> {
 	db().prepare('DELETE FROM media WHERE id = ?').run(row.id);
 }
 
-/** Delete media if no message references it anymore. */
+/** Delete media if neither a message nor a trip photo references it anymore. */
 export async function deleteMediaIfUnreferenced(mediaId: string): Promise<void> {
 	const row = getMediaRow(mediaId);
 	if (!row) return;
@@ -204,17 +204,22 @@ export async function deleteMediaIfUnreferenced(mediaId: string): Promise<void> 
 		n: number;
 	};
 	if (ref.n > 0) return;
+	const tripRef = db().prepare('SELECT COUNT(*) AS n FROM trip_images WHERE media_id = ?').get(mediaId) as {
+		n: number;
+	};
+	if (tripRef.n > 0) return;
 	await deleteMediaRowAndFiles(row);
 }
 
-/** Remove uploads that were never attached to a message within 24 hours. */
+/** Remove uploads that were never attached to a message or a trip within 24 hours. */
 export async function cleanupOrphanMedia(now = Date.now()): Promise<number> {
 	const cutoff = now - 24 * 60 * 60 * 1000;
 	const rows = db()
 		.prepare(
 			`SELECT m.* FROM media m
 			 WHERE m.created_at < ?
-			   AND NOT EXISTS (SELECT 1 FROM messages msg WHERE msg.media_id = m.id)`
+			   AND NOT EXISTS (SELECT 1 FROM messages msg WHERE msg.media_id = m.id)
+			   AND NOT EXISTS (SELECT 1 FROM trip_images ti WHERE ti.media_id = m.id)`
 		)
 		.all(cutoff) as unknown as MediaRow[];
 	for (const row of rows) {

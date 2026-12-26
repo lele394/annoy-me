@@ -6,7 +6,8 @@ import { LIMITS } from '#lib/shared/constants.ts';
 
 export const POST = api(async (event) => {
 	const auth = requireAuth(event);
-	checkRateLimit(`media:${auth.user.id}`, 20, 60 * 60 * 1000);
+	// Generous enough for adding a batch of trip photos at once; still bounded per hour.
+	checkRateLimit(`media:${auth.user.id}`, 120, 60 * 60 * 1000);
 	let form: FormData;
 	try {
 		form = await event.request.formData();

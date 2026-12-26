@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { api, errorMessage } from '#lib/client/api.ts';
 	import { cachedMessages } from '#lib/client/idb.ts';
 	import { formatClock, formatCoords, monthLabel, timeAgo } from '#lib/client/format.ts';
@@ -12,7 +14,16 @@
 	import PhotoMap from '#lib/components/PhotoMap.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
-	import type { Message, PhotoHistoryResponse } from '#lib/shared/types.ts';
+	import type {
+		Message,
+		PhotoHistoryResponse,
+		TripDetail,
+		TripKind,
+		TripSummary,
+		TripsResponse
+	} from '#lib/shared/types.ts';
+
+	type HistoryView = 'timeline' | 'map' | 'trips';
 
 	let me = $derived(session.me);
 	let myRole = $derived(me?.user.role ?? 'owner');
@@ -24,11 +35,86 @@
 	let loadingOlder = $state(false);
 	let loadError = $state<string | null>(null);
 	let offlineMode = $state(false);
-	let view = $state<'timeline' | 'map'>('timeline');
+	let view = $state<HistoryView>(initialView());
 	let selectedSeq = $state<number | null>(null);
 	let detail = $state<Message | null>(null);
 	let deleting = $state(false);
 	let nowMs = $state(Date.now());
+
+	// ---- Trips tab
+	let trips = $state<TripSummary[]>([]);
+	let tripsLoading = $state(false);
+	let tripsError = $state<string | null>(null);
+	let tripsLoadedOnce = $state(false);
+	let createOpen = $state(false);
+	let newTitle = $state('');
+	let newKind = $state<TripKind>('duo');
+	let newNotes = $state('');
+	let creating = $state(false);
+	let createError = $state<string | null>(null);
+
+	function initialView(): HistoryView {
+		const tab = page.url.searchParams.get('tab');
+		return tab === 'map' || tab === 'trips' ? tab : 'timeline';
+	}
+
+	function selectView(next: HistoryView) {
+		view = next;
+		if (next === 'trips') void loadTrips(!tripsLoadedOnce);
+	}
+
+	async function loadTrips(initial = true) {
+		if (!navigator.onLine || session.readOnly) {
+			if (initial) tripsError = "You're offline — trips need a connection.";
+			tripsLoading = false;
+			return;
+		}
+		if (initial) tripsLoading = true;
+		try {
+			const res = await api.get<TripsResponse>('/api/v1/trips');
+			trips = res.trips;
+			tripsLoadedOnce = true;
+			tripsError = null;
+		} catch (err) {
+			if (initial || trips.length === 0) tripsError = errorMessage(err, "Couldn't load your trips.");
+		} finally {
+			tripsLoading = false;
+		}
+	}
+
+	function openCreate() {
+		newTitle = '';
+		newKind = 'duo';
+		newNotes = '';
+		createError = null;
+		createOpen = true;
+	}
+
+	async function createTrip(event: SubmitEvent) {
+		event.preventDefault();
+		if (creating) return;
+		const title = newTitle.trim();
+		if (!title) {
+			createError = 'Give your trip a name first.';
+			return;
+		}
+		creating = true;
+		createError = null;
+		try {
+			const res = await api.post<{ trip: TripDetail }>('/api/v1/trips', {
+				title,
+				kind: newKind,
+				notes: newNotes
+			});
+			createOpen = false;
+			toasts.show('Trip created', 'success');
+			await goto(`/trips/${res.trip.id}`);
+		} catch (err) {
+			createError = errorMessage(err, "Couldn't create that trip.");
+		} finally {
+			creating = false;
+		}
+	}
 
 	// The map shows only the newest N located pictures (Settings → History, default 30).
 	let mapLimit = $derived(me?.config.historyMapLimit ?? 30);
@@ -164,11 +250,16 @@
 		const onOnline = () => {
 			offlineMode = false;
 			void sync();
+			if (view === 'trips') void loadTrips(false);
 		};
 		window.addEventListener('online', onOnline);
-		const poller = createVisiblePoller(() => sync(), 30_000);
+		const poller = createVisiblePoller(() => {
+			void sync();
+			if (view === 'trips') void loadTrips(false);
+		}, 30_000);
 		const ticker = window.setInterval(() => (nowMs = Date.now()), 15_000);
 		void (async () => {
+			if (view === 'trips') void loadTrips(true);
 			await load(true);
 			poller.start();
 		})();
@@ -191,21 +282,29 @@
 			<h1 class="mt-1 text-[32px] leading-none">History</h1>
 		</div>
 		<span class="pill pill-soft mb-1">
-			{photos.length}{hasMore ? '+' : ''} picture{photos.length === 1 ? '' : 's'}
+			{#if view === 'trips'}
+				{trips.length} trip{trips.length === 1 ? '' : 's'}
+			{:else}
+				{photos.length}{hasMore ? '+' : ''} picture{photos.length === 1 ? '' : 's'}
+			{/if}
 		</span>
 	</header>
 	<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
-		Every picture you send each other, grouped by month — and pinned on a map whenever a location was saved.
+		{#if view === 'trips'}
+			Trips you've taken — on your own or together — each with its own photo wall, notes and map.
+		{:else}
+			Every picture you send each other, grouped by month — and pinned on a map whenever a location was saved.
+		{/if}
 	</p>
 
 	<!-- view switch -->
-	<div class="mt-4 grid grid-cols-2 gap-2" role="tablist" aria-label="History view">
+	<div class="mt-4 grid grid-cols-3 gap-2" role="tablist" aria-label="History view">
 		<button
 			type="button"
 			role="tab"
 			aria-selected={view === 'timeline'}
-			onclick={() => (view = 'timeline')}
-			class="flex min-h-11 items-center justify-center gap-2 rounded-[16px] border-2 font-display text-[14px] font-semibold transition-transform active:scale-[0.98] {view === 'timeline'
+			onclick={() => selectView('timeline')}
+			class="flex min-h-11 items-center justify-center gap-1.5 rounded-[16px] border-2 px-1 font-display text-[14px] font-semibold transition-transform active:scale-[0.98] {view === 'timeline'
 				? 'border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]'
 				: 'border-[var(--hairline)] bg-[var(--card)] text-[var(--ink-soft)]'}"
 		>
@@ -215,8 +314,8 @@
 			type="button"
 			role="tab"
 			aria-selected={view === 'map'}
-			onclick={() => (view = 'map')}
-			class="flex min-h-11 items-center justify-center gap-2 rounded-[16px] border-2 font-display text-[14px] font-semibold transition-transform active:scale-[0.98] {view === 'map'
+			onclick={() => selectView('map')}
+			class="flex min-h-11 items-center justify-center gap-1.5 rounded-[16px] border-2 px-1 font-display text-[14px] font-semibold transition-transform active:scale-[0.98] {view === 'map'
 				? 'border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]'
 				: 'border-[var(--hairline)] bg-[var(--card)] text-[var(--ink-soft)]'}"
 		>
@@ -225,9 +324,121 @@
 				<span class="pill pill-soft !border-0 !px-1.5 !py-0 !text-[11px]">{mappedPhotos.length}</span>
 			{/if}
 		</button>
+		<button
+			type="button"
+			role="tab"
+			aria-selected={view === 'trips'}
+			onclick={() => selectView('trips')}
+			class="flex min-h-11 items-center justify-center gap-1.5 rounded-[16px] border-2 px-1 font-display text-[14px] font-semibold transition-transform active:scale-[0.98] {view === 'trips'
+				? 'border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]'
+				: 'border-[var(--hairline)] bg-[var(--card)] text-[var(--ink-soft)]'}"
+		>
+			<Icon name="suitcase" size={17} /> Trips
+			{#if tripsLoadedOnce && trips.length > 0}
+				<span class="pill pill-soft !border-0 !px-1.5 !py-0 !text-[11px]">{trips.length}</span>
+			{/if}
+		</button>
 	</div>
 
-	{#if loading}
+	{#if view === 'trips'}
+		<!-- Trips tab -->
+		<div class="mt-4 flex items-center justify-between gap-3">
+			<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
+				Create a trip for a getaway or a day out. Add photos — the ones with a location light up on its map.
+			</p>
+			<button type="button" class="btn btn-sm btn-coral shrink-0" onclick={openCreate}>
+				<Icon name="plus" size={16} /> New trip
+			</button>
+		</div>
+
+		{#if tripsLoading && !tripsLoadedOnce}
+			<div class="mt-4 space-y-3">
+				{#each [0, 1] as index (index)}
+					<div class="card-pop-sm flex gap-3 p-3">
+						<div class="skeleton h-[92px] w-[92px] !rounded-[16px]"></div>
+						<div class="flex-1 space-y-2 py-1">
+							<div class="skeleton h-4 w-1/2"></div>
+							<div class="skeleton h-3 w-1/3"></div>
+							<div class="skeleton h-3 w-3/4"></div>
+						</div>
+					</div>
+				{/each}
+			</div>
+		{:else if tripsError && trips.length === 0}
+			<div class="card-pop mt-4 p-5">
+				<div class="flex items-center gap-3">
+					<Pip size={64} pose="sleepy" soft />
+					<div>
+						<p class="font-display text-[17px] leading-tight">Couldn't load your trips</p>
+						<p class="text-sm text-[var(--ink-soft)]">{tripsError}</p>
+					</div>
+				</div>
+				<button type="button" class="btn btn-sm mt-4" onclick={() => loadTrips(true)}>
+					<Icon name="refresh" size={16} /> Try again
+				</button>
+			</div>
+		{:else if trips.length === 0}
+			<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
+				<Pip size={112} pose="happy" />
+				<h2 class="mt-2 text-[22px] leading-tight">No trips yet</h2>
+				<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
+					Create a trip for a getaway or a day out. Add photos — the ones with a location light up on the trip's map.
+				</p>
+				<button type="button" class="btn btn-primary mt-4" onclick={openCreate}>
+					<Icon name="suitcase" size={18} /> Create a trip
+				</button>
+			</div>
+		{:else}
+			<ul class="mt-4 space-y-3">
+				{#each trips as trip (trip.id)}
+					<li>
+						<a
+							href={`/trips/${trip.id}`}
+							class="card-pop-sm flex items-stretch gap-3 overflow-hidden p-3 transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
+							aria-label={`Open trip ${trip.title}`}
+						>
+							<span
+								class="relative flex h-[92px] w-[92px] shrink-0 items-center justify-center overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+							>
+								{#if trip.coverThumbUrl}
+									<img src={trip.coverThumbUrl} alt="" class="h-full w-full object-cover" loading="lazy" />
+								{:else}
+									<Icon name="suitcase" size={30} class="text-[var(--ink-soft)]" />
+								{/if}
+								{#if trip.imageCount > 0}
+									<span
+										class="absolute bottom-1 right-1 rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)] px-1.5 text-[10px] font-bold leading-[15px]"
+									>
+										{trip.imageCount}
+									</span>
+								{/if}
+							</span>
+							<span class="min-w-0 flex-1 py-0.5">
+								<span class="flex items-start justify-between gap-2">
+									<span class="line-clamp-2 font-display text-[19px] font-semibold leading-[1.1]">{trip.title}</span>
+									<Icon name="chevron-right" size={18} class="mt-0.5 shrink-0 text-[var(--ink-soft)]" />
+								</span>
+								<span class="mt-1.5 flex flex-wrap items-center gap-1.5">
+									<span class="pill {trip.kind === 'duo' ? 'pill-coral' : 'pill-sky'} !px-2 !py-0.5 !text-[11px]">
+										<Icon name={trip.kind === 'duo' ? 'users' : 'user'} size={12} />
+										{trip.kind === 'duo' ? 'Duo' : 'Personal'}
+									</span>
+									<span class="text-[11px] text-[var(--ink-soft)]">
+										{trip.createdBy === myRole ? 'by you' : `by ${otherName}`} · {trip.imageCount} photo{trip.imageCount === 1 ? '' : 's'}{#if trip.locatedCount > 0}
+											· {trip.locatedCount} on the map
+										{/if}
+									</span>
+								</span>
+								<span class="mt-1 line-clamp-2 block text-xs leading-snug text-[var(--ink-soft)]">
+									{trip.notesPreview || 'No notes yet.'}
+								</span>
+							</span>
+						</a>
+					</li>
+				{/each}
+			</ul>
+		{/if}
+	{:else if loading}
 		<div class="mt-5 space-y-2.5">
 			{#each [0, 1, 2] as index (index)}
 				<div class="card-pop-sm flex items-center gap-3 p-3">
@@ -397,4 +608,97 @@
 			ondelete={deleteDetail}
 		/>
 	{/if}
+</Sheet>
+
+<!-- Create a trip -->
+<Sheet open={createOpen} title="New trip" onclose={() => { if (!creating) createOpen = false; }}>
+	<form onsubmit={createTrip} class="space-y-4">
+		<div>
+			<label class="field-label" for="trip-title">Trip name</label>
+			<input
+				id="trip-title"
+				class="input"
+				type="text"
+				maxlength="80"
+				placeholder="Lisbon weekend, Summer road trip…"
+				value={newTitle}
+				oninput={(event) => (newTitle = event.currentTarget.value)}
+				disabled={creating}
+			/>
+		</div>
+
+		<fieldset>
+			<legend class="field-label">Who's it for?</legend>
+			<div class="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Trip kind">
+				<button
+					type="button"
+					role="radio"
+					aria-checked={newKind === 'personal'}
+					disabled={creating}
+					onclick={() => (newKind = 'personal')}
+					class="rounded-[18px] border-2 p-3 text-left transition-transform active:scale-[0.98] {newKind === 'personal'
+						? 'border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]'
+						: 'border-[var(--hairline)] bg-[var(--card)]'}"
+				>
+					<span class="flex items-center gap-2 font-display text-[16px] font-semibold leading-none">
+						<Icon name="user" size={18} /> Personal
+					</span>
+					<span class="mt-1.5 block text-xs leading-snug {newKind === 'personal' ? 'opacity-90' : 'text-[var(--ink-soft)]'}">
+						Just yours — only you can add photos and edit it.
+					</span>
+				</button>
+				<button
+					type="button"
+					role="radio"
+					aria-checked={newKind === 'duo'}
+					disabled={creating}
+					onclick={() => (newKind = 'duo')}
+					class="rounded-[18px] border-2 p-3 text-left transition-transform active:scale-[0.98] {newKind === 'duo'
+						? 'border-[var(--pop-border)] bg-[var(--coral)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]'
+						: 'border-[var(--hairline)] bg-[var(--card)]'}"
+				>
+					<span class="flex items-center gap-2 font-display text-[16px] font-semibold leading-none">
+						<Icon name="users" size={18} /> Duo
+					</span>
+					<span class="mt-1.5 block text-xs leading-snug {newKind === 'duo' ? 'opacity-90' : 'text-[var(--ink-soft)]'}">
+						Both of you can add photos and edit it.
+					</span>
+				</button>
+			</div>
+		</fieldset>
+
+		<div>
+			<label class="field-label" for="trip-notes">What happened? <span class="normal-case tracking-normal opacity-70">(optional — you can edit it later)</span></label>
+			<textarea
+				id="trip-notes"
+				class="input textarea"
+				rows="4"
+				placeholder="Where you went, what you did, what you'd remember…"
+				value={newNotes}
+				oninput={(event) => (newNotes = event.currentTarget.value)}
+				disabled={creating}
+			></textarea>
+		</div>
+
+		{#if createError}
+			<p
+				class="rounded-[16px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-2.5 text-sm font-medium"
+				role="alert"
+			>
+				{createError}
+			</p>
+		{/if}
+
+		<button type="submit" class="btn btn-primary btn-lg btn-block" disabled={creating || !newTitle.trim()}>
+			{#if creating}
+				<span
+					class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+					aria-hidden="true"
+				></span>
+				Creating…
+			{:else}
+				<Icon name="suitcase" size={19} /> Create trip
+			{/if}
+		</button>
+	</form>
 </Sheet>

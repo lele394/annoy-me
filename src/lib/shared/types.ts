@@ -88,6 +88,54 @@ export interface PhotoHistoryResponse {
 	hasMore: boolean;
 }
 
+export type TripKind = 'personal' | 'duo';
+
+/** One photo inside a trip (stored through the normal media pipeline, linked to the trip). */
+export interface TripImage {
+	id: string;
+	tripId: string;
+	media: MessageMedia;
+	/** Who added it to the trip. */
+	addedBy: Role;
+	/** Saved location of the photo (EXIF GPS or device location at upload), or null. */
+	location: PhotoLocation | null;
+	createdAt: string;
+}
+
+export interface TripSummary {
+	id: string;
+	title: string;
+	kind: TripKind;
+	/** Who created the trip. */
+	createdBy: Role;
+	imageCount: number;
+	/** How many of the trip's photos have a saved location (show up on the trip map). */
+	locatedCount: number;
+	/** Newest photo, used as the card cover (null when the trip has no photos yet). */
+	coverThumbUrl: string | null;
+	coverFullUrl: string | null;
+	/** First ~160 characters of the notes, whitespace collapsed, for the list card. */
+	notesPreview: string;
+	createdAt: string;
+	updatedAt: string;
+	/**
+	 * Whether the caller owns this trip: can edit the title + notes, add/remove photos and delete
+	 * the trip. Personal trip → creator only; duo trip → both people.
+	 */
+	canEdit: boolean;
+}
+
+export interface TripDetail extends TripSummary {
+	/** Free-form notes — no length limit. */
+	notes: string;
+	/** Oldest first (story order). */
+	images: TripImage[];
+}
+
+export interface TripsResponse {
+	trips: TripSummary[];
+}
+
 export interface MessagesResponse {
 	messages: Message[];
 	hasMore: boolean;

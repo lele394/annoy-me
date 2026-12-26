@@ -26,7 +26,12 @@
 			match: (p) =>
 				p === '/' || p.startsWith('/inbox') || p.startsWith('/sent') || p.startsWith('/map')
 		},
-		{ href: '/history', label: 'History', icon: 'clock', match: (p) => p.startsWith('/history') },
+		{
+			href: '/history',
+			label: 'History',
+			icon: 'clock',
+			match: (p) => p.startsWith('/history') || p.startsWith('/trips')
+		},
 		{ href: '/settings', label: 'Settings', icon: 'settings', match: (p) => p.startsWith('/settings') }
 	];
 

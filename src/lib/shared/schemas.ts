@@ -81,6 +81,32 @@ export const PhotoLocationSchema = z.object({
 	source: z.enum(['exif', 'device'])
 });
 
+export const TripKindSchema = z.enum(['personal', 'duo']);
+
+export const TripCreateSchema = z.object({
+	title: trimmed(1, 80),
+	kind: TripKindSchema,
+	/** Free-form trip notes — deliberately unlimited. */
+	notes: z.string().optional()
+});
+
+export const TripPatchSchema = z
+	.object({
+		title: trimmed(1, 80).optional(),
+		/** Free-form trip notes — deliberately unlimited. */
+		notes: z.string().optional()
+	})
+	.refine((value) => value.title !== undefined || value.notes !== undefined, {
+		message: 'Provide a title or notes to update'
+	});
+
+export const TripImageCreateSchema = z.object({
+	mediaId: z
+		.string()
+		.regex(/^med_[A-Za-z0-9_-]{10,64}$/),
+	location: PhotoLocationSchema.nullish()
+});
+
 export const MessageCreateSchema = z.object({
 	clientId: z.uuid(),
 	kind: MessageKindSchema,

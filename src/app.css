@@ -687,6 +687,7 @@
 /* Shared marker resets — MapLibre puts its own class on our marker roots. */
 .map-pin-wrap,
 .photo-pin-wrap,
+.trip-cluster-wrap,
 .map-dot-wrap {
 	background: transparent !important;
 	border: 0 !important;
@@ -804,6 +805,90 @@
 	width: 100%;
 	height: 100%;
 	object-fit: cover;
+	pointer-events: none;
+}
+
+/* Trip map cluster markers: a bigger butter pin holding the newest thumb + a coral count badge. */
+.trip-cluster-wrap {
+	cursor: pointer;
+	z-index: 2;
+}
+
+.trip-cluster-wrap.is-selected {
+	z-index: 4;
+}
+
+.trip-cluster-pin {
+	position: relative;
+	width: 58px;
+	height: 74px;
+	transform-origin: 50% 100%;
+	transition: transform 0.14s ease-out;
+}
+
+.trip-cluster-pin.is-selected {
+	transform: scale(1.12);
+}
+
+.trip-cluster-svg {
+	display: block;
+	overflow: visible;
+	filter: drop-shadow(2px 2px 0 var(--pop-shadow));
+}
+
+.trip-cluster-body {
+	fill: var(--butter);
+	stroke: var(--pop-border);
+	stroke-width: 2.5;
+	stroke-linejoin: round;
+}
+
+.trip-cluster-pin.is-selected .trip-cluster-body {
+	stroke: var(--coral);
+	stroke-width: 3.5;
+}
+
+.trip-cluster-thumb {
+	position: absolute;
+	left: 12px;
+	top: 12px;
+	width: 34px;
+	height: 34px;
+	box-sizing: border-box;
+	overflow: hidden;
+	border-radius: 999px;
+	border: 2px solid var(--pop-border);
+	background: var(--card);
+}
+
+.trip-cluster-thumb img {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	pointer-events: none;
+}
+
+.trip-cluster-count {
+	position: absolute;
+	right: -5px;
+	top: -5px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 24px;
+	height: 24px;
+	padding: 0 5px;
+	box-sizing: border-box;
+	border-radius: 999px;
+	border: 2px solid var(--pop-border);
+	background: var(--coral);
+	color: var(--on-accent);
+	font-family: var(--font-display);
+	font-size: 12px;
+	font-weight: 700;
+	line-height: 1;
+	box-shadow: 1px 1px 0 0 var(--pop-shadow);
 	pointer-events: none;
 }
 
