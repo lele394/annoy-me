@@ -22,7 +22,7 @@
 		slideWindowDown,
 		slideWindowUp
 	} from '#lib/shared/window.ts';
-	import { formatClock, formatCoords } from '#lib/client/format.ts';
+	import { formatClock, formatCoords, formatDateTime } from '#lib/client/format.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -78,6 +78,30 @@
 		count: number;
 		uploaders: Array<{ name: string; count: number }>;
 	} | null>(null);
+
+	interface PhotoMetaEntry {
+		name: string;
+		gps: { lat: number; lon: number } | null;
+		takenAt: number | null;
+		takenAtSource: 'exif' | 'file' | null;
+	}
+
+	/** Phone-side metadata report for the last batch of added photos (geotags + date-time). */
+	let photoMetaReport = $state<{ entries: PhotoMetaEntry[] } | null>(null);
+	let metaReportSummary = $derived.by(() => {
+		const entries = photoMetaReport?.entries ?? [];
+		if (entries.length === 0) return null;
+		return {
+			photos: entries.length,
+			withGps: entries.filter((entry) => entry.gps !== null).length,
+			withTakenAt: entries.filter((entry) => entry.takenAt !== null).length
+		};
+	});
+	let showIosPickerHint = $derived.by(() => {
+		if (typeof navigator === 'undefined') return false;
+		const ua = navigator.userAgent || '';
+		return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+	});
 
 	let locatedImages = $derived(trip ? trip.images.filter((image) => image.location !== null) : []);
 	/** Photos without GPS info in the file — listed as a count, never pinned on the map. */
@@ -354,6 +378,8 @@
 		uploading = true;
 		uploadDone = 0;
 		uploadTotal = files.length;
+		photoMetaReport = null;
+		const metaEntries: PhotoMetaEntry[] = [];
 		let added = 0;
 		let addedVideos = 0;
 		let failed = 0;
@@ -397,6 +423,8 @@
 					const prepared = await prepareTripImage(file, { maxBytes, keepLocation });
 					const meta = prepared.meta;
 					const blob = prepared.blob;
+					// Phone-extracted metadata (geotag + capture date) is sent as separate JSON fields
+					// below — location and takenAt do not depend on EXIF surviving inside the image bytes.
 					let location: PhotoLocation | null = null;
 					if (keepLocation && meta.gps) {
 						location = { lat: meta.gps.lat, lon: meta.gps.lon, accuracyM: null, source: 'exif' };
@@ -412,6 +440,12 @@
 					if (location) payload.location = location;
 					await api.post<{ image: TripImage }>(`/api/v1/trips/${tripRef}/images`, payload);
 					added += 1;
+					metaEntries.push({
+						name: file.name || 'photo',
+						gps: meta.gps,
+						takenAt: meta.takenAt,
+						takenAtSource: meta.takenAtSource
+					});
 				} catch (err) {
 					if (err instanceof ApiError && err.code === 'duplicate_media') {
 						// Same picture already uploaded (by either person): skip it and remember who did.
@@ -433,6 +467,7 @@
 		} finally {
 			uploading = false;
 		}
+		if (metaEntries.length > 0) photoMetaReport = { entries: metaEntries };
 		if (added > 0) await load(false);
 		if (duplicates > 0) {
 			duplicatePopup = {
@@ -743,6 +778,72 @@
 					<p class="mt-2 text-center text-xs text-[var(--ink-soft)]" role="status" aria-live="polite">
 						Adding {Math.min(uploadDone + 1, uploadTotal)} of {uploadTotal}… keep this screen open.
 					</p>
+				{/if}
+				{#if photoMetaReport && metaReportSummary}
+					<div
+						class="mt-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-3.5 py-3 text-xs leading-relaxed"
+						role="status"
+						aria-live="polite"
+					>
+						<div class="flex items-center justify-between gap-2">
+							<p class="eyebrow text-[10px]">Read on this phone</p>
+							<button
+								type="button"
+								class="link-quiet text-[11px]"
+								onclick={() => (photoMetaReport = null)}
+							>
+								Hide
+							</button>
+						</div>
+						<p class="mt-1 font-display text-[15px] leading-tight">
+							{#if metaReportSummary.withGps === metaReportSummary.photos}
+								{metaReportSummary.photos === 1
+									? 'Geotag found in this photo'
+									: `Geotags found in all ${metaReportSummary.photos} photos`}
+							{:else if metaReportSummary.withGps > 0}
+								Geotag found in {metaReportSummary.withGps} of {metaReportSummary.photos} photos
+							{:else}
+								{metaReportSummary.photos === 1
+									? 'No geotag found in this photo'
+									: `No geotags found in these ${metaReportSummary.photos} photos`}
+							{/if}
+						</p>
+						<p class="mt-0.5 text-[var(--ink-soft)]">
+							Date-time found in {metaReportSummary.withTakenAt} of {metaReportSummary.photos}
+							{metaReportSummary.photos === 1 ? 'photo' : 'photos'}. This metadata is read locally from the
+							original file and sent separately from the image.
+						</p>
+						<ul class="mt-2 space-y-1">
+							{#each photoMetaReport.entries.slice(0, 6) as entry, index (index)}
+								<li class="flex flex-wrap gap-x-1.5">
+									<span class="font-semibold">{entry.name}</span>
+									<span class="text-[var(--ink-soft)]">
+										{#if entry.gps}
+											geotag {formatCoords(entry.gps.lat, entry.gps.lon)}
+										{:else}
+											no geotag
+										{/if}
+										·
+										{#if entry.takenAt !== null}
+											{formatDateTime(new Date(entry.takenAt).toISOString())}{#if entry.takenAtSource === 'file'}{' '}
+												(file date){/if}
+										{:else}
+											no date-time
+										{/if}
+									</span>
+								</li>
+							{/each}
+							{#if photoMetaReport.entries.length > 6}
+								<li class="text-[var(--ink-soft)]">+{photoMetaReport.entries.length - 6} more…</li>
+							{/if}
+						</ul>
+						{#if showIosPickerHint && metaReportSummary.withGps < metaReportSummary.photos}
+							<p class="mt-2 text-[var(--ink-soft)]">
+								On iPhone, the photo picker only shares location when you tap Options → Include Location. Photos
+								taken with the in-app camera don't include a GPS tag.
+							</p>
+						{/if}
+					</div>
 				{/if}
 			{/if}
 

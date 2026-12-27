@@ -7,6 +7,7 @@
 		duplicateUploaderSentence,
 		parseDuplicateDetails
 	} from '#lib/shared/duplicates.ts';
+	import { formatCoords, formatDateTime } from '#lib/client/format.ts';
 	import { currentDeviceLocation, prepareImage } from '#lib/client/images.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -63,8 +64,10 @@
 	let selectedFile = $state<File | null>(null);
 	let preparedBlob = $state<Blob | null>(null);
 	let preparing = $state(false);
-	/** GPS coordinates found in the chosen picture's EXIF tags (null = none). */
+	/** GPS coordinates found in the chosen picture's EXIF tags on this phone (null = none). */
 	let exifGps = $state<{ lat: number; lon: number } | null>(null);
+	/** Capture date-time read from the picture's EXIF tags on this phone (ms; null = none). */
+	let exifTakenAt = $state<number | null>(null);
 	/** Picture location toggle: on = keep/attach location, off = strip all location data. */
 	let keepLocation = $state(true);
 
@@ -129,6 +132,13 @@
 		return 'No location in the photo — your current location will be used when you send.';
 	});
 
+	/** Only show the iPhone picker tip on iOS when the file we received had no geotag. */
+	let showIosPickerHint = $derived.by(() => {
+		if (exifGps || typeof navigator === 'undefined') return false;
+		const ua = navigator.userAgent || '';
+		return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+	});
+
 	function toggleLocation(next: boolean) {
 		keepLocation = next;
 		// The picture's meaning changes → make a retry a fresh message.
@@ -175,12 +185,14 @@
 			if (token !== fileToken) return;
 			preparedBlob = prepared.blob;
 			exifGps = prepared.meta.gps;
+			exifTakenAt = prepared.meta.takenAt;
 			uploadedMediaId = null;
 		} catch {
 			if (token === fileToken) {
 				error = "Couldn't read that image — try another one.";
 				preparedBlob = null;
 				exifGps = null;
+				exifTakenAt = null;
 			}
 		} finally {
 			if (token === fileToken) {
@@ -201,6 +213,7 @@
 		selectedFile = file;
 		preparedBlob = null;
 		exifGps = null;
+		exifTakenAt = null;
 		uploadedMediaId = null;
 		pendingClientId = null;
 		duplicate = null;
@@ -233,6 +246,7 @@
 			selectedFile = null;
 			preparedBlob = null;
 			exifGps = null;
+			exifTakenAt = null;
 			uploadedMediaId = null;
 			if (previewUrl) URL.revokeObjectURL(previewUrl);
 			previewUrl = null;
@@ -505,6 +519,36 @@
 					disabled={busy}
 				/>
 			</div>
+			{#if selectedFile && preparedBlob && !preparing}
+				<div
+					class="mt-2.5 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-3.5 py-2.5 text-xs leading-relaxed"
+					role="status"
+					aria-live="polite"
+				>
+					<p class="eyebrow text-[10px]">Read on this phone</p>
+					<p class="mt-1">
+						<span class="font-semibold">Geotag:</span>
+						{#if exifGps}
+							found — {formatCoords(exifGps.lat, exifGps.lon)}
+						{:else}
+							not in this file
+						{/if}
+						<span class="mx-1 text-[var(--hairline)]">·</span>
+						<span class="font-semibold">Date-time:</span>
+						{#if exifTakenAt !== null}
+							{formatDateTime(new Date(exifTakenAt).toISOString())}
+						{:else}
+							not in this file
+						{/if}
+					</p>
+					{#if !exifGps && showIosPickerHint}
+						<p class="mt-1 text-[var(--ink-soft)]">
+							On iPhone, the photo picker only shares location when you tap Options → Include Location. Photos
+							taken with the in-app camera don't include a GPS tag.
+						</p>
+					{/if}
+				</div>
+			{/if}
 		{:else}
 			<DrawingCanvas bind:this={canvasRef} onchange={onDrawChange} />
 			<label class="field-label mt-4" for="composer-draw-caption">Caption (optional)</label>

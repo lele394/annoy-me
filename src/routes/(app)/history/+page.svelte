@@ -229,6 +229,8 @@
 		isVideo: boolean;
 		unread: boolean;
 		likes: Likes;
+		/** Who uploaded/sent the memory (message sender or trip media uploader) — accent dot. */
+		owner: Role;
 		hasLocation: boolean;
 		ariaLabel: string;
 	}
@@ -255,6 +257,7 @@
 				isVideo: false,
 				unread: photo.sender !== myRole && !photo.readAt,
 				likes: photo.likes ?? emptyLikes(),
+				owner: photo.sender,
 				hasLocation: photo.location !== null,
 				ariaLabel: `${kindWord} from ${sender} on ${when} at ${formatClock(photo.createdAt)}${likesAriaSuffix(photo.likes, myRole, otherName)}`
 			});
@@ -273,8 +276,9 @@
 				isVideo,
 				unread: false,
 				likes: item.likes ?? emptyLikes(),
+				owner: item.addedBy,
 				hasLocation: item.location !== null,
-				ariaLabel: `${isVideo ? 'Video' : 'Photo'} from trip ${item.tripTitle}, ${when}${likesAriaSuffix(item.likes, myRole, otherName)}`
+				ariaLabel: `${isVideo ? 'Video' : 'Photo'} from trip ${item.tripTitle}, ${when}, added by ${item.addedBy === myRole ? 'you' : otherName}${likesAriaSuffix(item.likes, myRole, otherName)}`
 			});
 		}
 		tiles.sort((a, b) => {
@@ -1264,6 +1268,13 @@
 											<Icon name="pencil" size={13} />
 										</span>
 									{/if}
+									<!-- Upload owner dot: who sent this picture/doodle or added this trip photo/video -->
+									<span
+										class="pointer-events-none absolute bottom-1.5 right-1.5 h-3.5 w-3.5 rounded-full border-2 border-[var(--pop-border)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+										style="background: {colorFor(tile.owner)};"
+										title={`Added by ${tile.owner === myRole ? 'you' : otherName}`}
+										aria-hidden="true"
+									></span>
 								</button>
 							{/each}
 						</div>

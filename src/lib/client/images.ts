@@ -17,17 +17,23 @@ export interface ExifGps {
 	lon: number;
 }
 
-/** Metadata read from the image file itself (before the canvas downscale strips it). */
+/** Metadata read from the image file itself, on the phone (before any canvas/upload stripping). */
 export interface ExifMeta {
 	gps: ExifGps | null;
 	/** Capture time in ms (EXIF DateTimeOriginal → CreateDate → DateTimeDigitized → ModifyDate), or null. */
 	takenAt: number | null;
+	/** True when the file had any readable EXIF block (even if it carried no GPS or date). */
+	hasExif: boolean;
 }
 
 /** What a trip photo keeps from its file: GPS tags + capture date (never the device's). */
 export interface TripImageMeta {
 	gps: ExifGps | null;
 	takenAt: number | null;
+	/** Where `takenAt` came from: the EXIF date, the file's own date, or nowhere. */
+	takenAtSource: 'exif' | 'file' | null;
+	/** True when the file had any readable EXIF block. */
+	hasExif: boolean;
 }
 
 const DEFAULT_MAX_EDGE = 2560;
@@ -41,39 +47,29 @@ function loadImageElement(url: string): Promise<HTMLImageElement> {
 	});
 }
 
-/**
- * Read GPS tags from the original file (before the canvas downscale strips them).
- * Returns null when the photo has no usable GPS tags or isn't a supported image.
- */
-export async function readExifGps(file: File): Promise<ExifGps | null> {
-	try {
-		const mod = (await import('exifr')) as unknown as {
-			gps?: (input: File) => Promise<{ latitude?: number; longitude?: number } | undefined>;
-			default?: { gps?: (input: File) => Promise<{ latitude?: number; longitude?: number } | undefined> };
-		};
-		const gps = mod.gps ?? mod.default?.gps;
-		if (!gps) return null;
-		const result = await gps(file);
-		if (
-			result &&
-			typeof result.latitude === 'number' &&
-			typeof result.longitude === 'number' &&
-			Number.isFinite(result.latitude) &&
-			Number.isFinite(result.longitude)
-		) {
-			return { lat: result.latitude, lon: result.longitude };
-		}
-	} catch {
-		// No EXIF / no GPS tags / unsupported file — the device location fallback covers it.
-	}
-	return null;
-}
-
-type ExifrParse = (input: File) => Promise<Record<string, unknown> | undefined>;
+type ExifrInput = File | Uint8Array;
+type ExifrParse = (input: ExifrInput) => Promise<Record<string, unknown> | undefined>;
+type ExifrGps = (input: ExifrInput) => Promise<{ latitude?: number; longitude?: number } | undefined>;
 
 interface ParsedExifMeta extends ExifMeta {
 	make: string | null;
 	model: string | null;
+}
+
+const EMPTY_EXIF: ParsedExifMeta = { gps: null, takenAt: null, hasExif: false, make: null, model: null };
+
+function normalizeGps(lat: unknown, lon: unknown): ExifGps | null {
+	if (
+		typeof lat === 'number' &&
+		typeof lon === 'number' &&
+		Number.isFinite(lat) &&
+		Number.isFinite(lon) &&
+		Math.abs(lat) <= 90 &&
+		Math.abs(lon) <= 180
+	) {
+		return { lat, lon };
+	}
+	return null;
 }
 
 function plausibleDate(value: unknown): number | null {
@@ -88,39 +84,116 @@ function plausibleDate(value: unknown): number | null {
 	return null;
 }
 
-/** Read GPS + capture date + camera make/model from the file's EXIF blocks (all nulls if none). */
+/**
+ * Read the only metadata the app needs from the original file **on the phone**, before any canvas
+ * re-encode or upload: GPS coordinates + capture date-time (+ whether there was any EXIF at all).
+ *
+ * exifr reads JPEG, HEIC/HEIF (how iPhones store photos) and PNG/WebP. iOS may hand the picker a
+ * file whose GPS tags were already removed by the system — then `gps` is null and the UI says so.
+ * Some Safari/Blob reads fail on the first pass, so a full-buffer retry and the dedicated `gps()`
+ * parser are used as fallbacks.
+ */
 async function readParsedExif(file: File): Promise<ParsedExifMeta> {
 	try {
 		const mod = (await import('exifr')) as unknown as {
 			parse?: ExifrParse;
-			default?: { parse?: ExifrParse };
+			gps?: ExifrGps;
+			default?: { parse?: ExifrParse; gps?: ExifrGps };
 		};
 		const parse = mod.parse ?? mod.default?.parse;
-		if (!parse) return { gps: null, takenAt: null, make: null, model: null };
-		const data = await parse(file);
-		if (!data) return { gps: null, takenAt: null, make: null, model: null };
-		const lat = data.latitude;
-		const lon = data.longitude;
-		const gps =
-			typeof lat === 'number' &&
-			typeof lon === 'number' &&
-			Number.isFinite(lat) &&
-			Number.isFinite(lon) &&
-			Math.abs(lat) <= 90 &&
-			Math.abs(lon) <= 180
-				? { lat, lon }
-				: null;
+		const gpsFn = mod.gps ?? mod.default?.gps;
+		if (!parse && !gpsFn) return EMPTY_EXIF;
+
+		let bytes: Uint8Array | null = null;
+		const readBytes = async (): Promise<Uint8Array | null> => {
+			if (bytes) return bytes;
+			try {
+				bytes = new Uint8Array(await file.arrayBuffer());
+				return bytes;
+			} catch {
+				return null;
+			}
+		};
+
+		let data: Record<string, unknown> | undefined;
+		if (parse) {
+			try {
+				data = await parse(file);
+			} catch {
+				data = undefined;
+			}
+			if (!data || Object.keys(data).length === 0) {
+				const raw = await readBytes();
+				if (raw) {
+					try {
+						data = await parse(raw);
+					} catch {
+						data = undefined;
+					}
+				}
+			}
+		}
+
+		let gpsValue = normalizeGps(data?.latitude, data?.longitude);
+		let hasExif = Boolean(data && Object.keys(data).length > 0);
+
+		// Dedicated GPS fallback: works even when a full parse returned nothing or threw.
+		if (!gpsValue && gpsFn) {
+			const inputs: Array<() => Promise<ExifrInput | null>> = [async () => file, readBytes];
+			for (const getInput of inputs) {
+				const input = await getInput();
+				if (!input) continue;
+				try {
+					const result = await gpsFn(input);
+					const found = normalizeGps(result?.latitude, result?.longitude);
+					if (found) {
+						gpsValue = found;
+						hasExif = true;
+						break;
+					}
+				} catch {
+					// Try the next input (raw bytes).
+				}
+			}
+		}
+
+		if (!data && !gpsValue) return EMPTY_EXIF;
+
 		const takenAt =
-			plausibleDate(data.DateTimeOriginal) ??
-			plausibleDate(data.CreateDate) ??
-			plausibleDate(data.DateTimeDigitized) ??
-			plausibleDate(data.ModifyDate);
+			plausibleDate(data?.DateTimeOriginal) ??
+			plausibleDate(data?.CreateDate) ??
+			plausibleDate(data?.DateTimeDigitized) ??
+			plausibleDate(data?.ModifyDate);
 		const text = (value: unknown): string | null =>
 			typeof value === 'string' && value.trim() ? value.trim() : null;
-		return { gps, takenAt, make: text(data.Make), model: text(data.Model) };
+		return {
+			gps: gpsValue,
+			takenAt,
+			hasExif,
+			make: text(data?.Make),
+			model: text(data?.Model)
+		};
 	} catch {
-		return { gps: null, takenAt: null, make: null, model: null };
+		return EMPTY_EXIF;
 	}
+}
+
+/**
+ * Read only what the app reports and uses from a chosen photo: geotag (GPS) + capture date-time,
+ * extracted on the phone from the original file. Processed separately from the image bytes, so the
+ * values can be sent to the server as JSON even if a platform strips metadata from uploads.
+ */
+export async function readPhotoMeta(file: File): Promise<ExifMeta> {
+	const parsed = await readParsedExif(file);
+	return { gps: parsed.gps, takenAt: parsed.takenAt, hasExif: parsed.hasExif };
+}
+
+/**
+ * Read GPS tags from the original file (before the canvas downscale strips them).
+ * Returns null when the photo has no usable GPS tags or isn't a supported image.
+ */
+export async function readExifGps(file: File): Promise<ExifGps | null> {
+	return (await readParsedExif(file)).gps;
 }
 
 /**
@@ -128,8 +201,7 @@ async function readParsedExif(file: File): Promise<ParsedExifMeta> {
  * whatever the file does not carry (or when it isn't a supported image).
  */
 export async function readExifMeta(file: File): Promise<ExifMeta> {
-	const parsed = await readParsedExif(file);
-	return { gps: parsed.gps, takenAt: parsed.takenAt };
+	return readPhotoMeta(file);
 }
 
 /** Earliest file date we trust as a capture date (2000-01-01 UTC); anything older = unknown. */
@@ -150,7 +222,13 @@ function tripTakenAt(takenAt: number | null, file: File): number | null {
  */
 export async function readTripImageMeta(file: File): Promise<TripImageMeta> {
 	const parsed = await readParsedExif(file);
-	return { gps: parsed.gps, takenAt: tripTakenAt(parsed.takenAt, file) };
+	const takenAt = tripTakenAt(parsed.takenAt, file);
+	return {
+		gps: parsed.gps,
+		takenAt,
+		takenAtSource: takenAt === null ? null : parsed.takenAt !== null ? 'exif' : 'file',
+		hasExif: parsed.hasExif
+	};
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -299,7 +377,12 @@ export async function readTripVideoMeta(file: File): Promise<TripImageMeta> {
 	if (takenAt === null && typeof file.lastModified === 'number' && file.lastModified >= EARLIEST_FILE_DATE) {
 		takenAt = file.lastModified;
 	}
-	return { gps: null, takenAt };
+	return {
+		gps: null,
+		takenAt,
+		takenAtSource: takenAt === null ? null : 'file',
+		hasExif: false
+	};
 }
 
 interface DownscaledJpeg {
@@ -560,7 +643,10 @@ async function attachExifToJpeg(
 export interface PreparedImage {
 	/** Upright JPEG (≤ maxEdge) carrying the original file's EXIF again. */
 	blob: Blob;
-	/** GPS + capture date read from the original file (before the canvas re-encode). */
+	/**
+	 * Phone-extracted metadata (GPS + capture date, read from the original file before the canvas
+	 * re-encode) — sent to the server separately from the uploaded image bytes.
+	 */
 	meta: ExifMeta;
 }
 
@@ -596,7 +682,7 @@ export async function prepareImage(
 	);
 	return {
 		blob,
-		meta: { gps: parsed.gps, takenAt: parsed.takenAt }
+		meta: { gps: parsed.gps, takenAt: parsed.takenAt, hasExif: parsed.hasExif }
 	};
 }
 
@@ -606,9 +692,15 @@ export async function prepareTripImage(
 	opts: PrepareImageOptions = {}
 ): Promise<{ blob: Blob; meta: TripImageMeta }> {
 	const prepared = await prepareImage(file, opts);
+	const takenAt = tripTakenAt(prepared.meta.takenAt, file);
 	return {
 		blob: prepared.blob,
-		meta: { gps: prepared.meta.gps, takenAt: tripTakenAt(prepared.meta.takenAt, file) }
+		meta: {
+			gps: prepared.meta.gps,
+			takenAt,
+			takenAtSource: takenAt === null ? null : prepared.meta.takenAt !== null ? 'exif' : 'file',
+			hasExif: prepared.meta.hasExif
+		}
 	};
 }
 
