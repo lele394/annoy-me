@@ -62,7 +62,7 @@ npm run dev                          # http://localhost:5173 → "You're first. 
 - **Only the two of you, ever:** each person joins once (one-time invite); after that you can only create **device links for your own account** (they never rename you or change settings). Logins never expire — you're signed out only when you sign out or remove the device.
 - **One small Node.js server** you run yourself holds everything (SQLite + local image files) behind Cloudflare. No App Store, no Apple Developer account, no Firebase project, no third-party accounts, no sign-up page.
 
-> Full design documentation lives in [`design_docs/`](./design_docs/README.md) — including the visual system ([12-visual-design.md](./design_docs/12-visual-design.md)) and the design review ([13-design-review.md](./design_docs/13-design-review.md)).
+> Full design documentation lives in [`design_docs/`](./design_docs/README.md) — including the visual system ([12-visual-design.md](./design_docs/12-visual-design.md)) and the design review ([13-design-review.md](./design_docs/13-design-review.md)). The docs are last fully synced to commit `f99c6b7` (v0.2.2); later changes are described as dated change notes in [`design_docs/changes/`](./design_docs/changes/) (`<date-time>-<commit_hash>.md`).
 
 ## Stack
 
