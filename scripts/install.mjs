@@ -28,7 +28,9 @@ import {
 } from './install-lib.mjs';
 
 const PROD_DEFAULT_PORT = 3000;
-const BODY_LIMIT = '13M';
+/** adapter-node request body cap: 90 MB trip videos + poster + multipart overhead (was 13M). */
+const BODY_LIMIT = '100M';
+const OLD_BODY_LIMIT = '13M';
 
 function step(message) {
 	console.log(`  • ${message}`);
@@ -134,8 +136,11 @@ async function ensureEnv(opts) {
 		generatedKeys = true;
 	}
 
-	// adapter-node reads BODY_SIZE_LIMIT before our config loader runs; 13M covers 12 MB uploads.
-	if (!current.BODY_SIZE_LIMIT) updates.push(['BODY_SIZE_LIMIT', BODY_LIMIT]);
+	// adapter-node reads BODY_SIZE_LIMIT before our config loader runs; 100M covers the 12 MB image
+	// upload and 90 MB trip videos. Installs still on the old 13M default are raised.
+	if (!current.BODY_SIZE_LIMIT || current.BODY_SIZE_LIMIT === OLD_BODY_LIMIT) {
+		updates.push(['BODY_SIZE_LIMIT', BODY_LIMIT]);
+	}
 
 	for (const [key, value] of updates) text = upsertEnvValue(text, key, value);
 	if (!existed || updates.length > 0) {
@@ -151,7 +156,7 @@ async function ensureEnv(opts) {
 	process.env.PORT = String(port);
 	process.env.HOST = host;
 
-	if (!existed) step('.env created from .env.example (VAPID keys generated, BODY_SIZE_LIMIT=13M)');
+	if (!existed) step(`.env created from .env.example (VAPID keys generated, BODY_SIZE_LIMIT=${BODY_LIMIT})`);
 	else if (updates.length > 0) step(`.env updated (${updates.map(([key]) => key).join(', ')}); existing settings kept`);
 	else step('.env already up to date');
 

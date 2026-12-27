@@ -282,6 +282,30 @@ describe('updater flow', () => {
 		expect(calls).toEqual(['stop', 'install', 'build', 'handoff', 'start', 'health', 'logs']);
 	});
 
+	it('raises an old BODY_SIZE_LIMIT (13M) to 100M before building, for videos', async () => {
+		const calls: string[] = [];
+		const { calls: order, deps } = harness({
+			readEnv: () => ({ host: '127.0.0.1', port: 3000, hasEnvFile: true, needsBodyLimitBump: true }),
+			bumpBodyLimit: () => {
+				calls.push('bump');
+			}
+		});
+		await runUpdate(OPTS, deps);
+		expect(calls).toEqual(['bump']);
+		expect(order).toEqual(['stop', 'install', 'build', 'handoff', 'start', 'health']);
+
+		// A current .env needs no body-limit change.
+		let bumped = false;
+		const current = harness({
+			readEnv: () => ({ host: '127.0.0.1', port: 3000, hasEnvFile: true, needsBodyLimitBump: false }),
+			bumpBodyLimit: () => {
+				bumped = true;
+			}
+		});
+		await runUpdate(OPTS, current.deps);
+		expect(bumped).toBe(false);
+	});
+
 	it('starts a service that was not running before the update', async () => {
 		const { calls, deps } = harness({
 			stopService: () => {

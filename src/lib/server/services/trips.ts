@@ -21,6 +21,7 @@ interface TripRow {
 
 interface TripListRow extends TripRow {
 	image_count: number;
+	video_count: number;
 	located_count: number;
 	cover_media_id: string | null;
 }
@@ -128,6 +129,8 @@ export function listTrips(auth: AuthContext): TripSummary[] {
 		.prepare(
 			`SELECT t.id, t.title, t.kind, t.created_by, u.role AS created_by_role, t.notes, t.created_at, t.updated_at,
 			        (SELECT COUNT(*) FROM trip_images ti WHERE ti.trip_id = t.id) AS image_count,
+			        (SELECT COUNT(*) FROM trip_images ti JOIN media m ON m.id = ti.media_id
+			          WHERE ti.trip_id = t.id AND m.mime LIKE 'video/%') AS video_count,
 			        (SELECT COUNT(*) FROM trip_images ti WHERE ti.trip_id = t.id AND ti.lat IS NOT NULL) AS located_count,
 			        (SELECT ti.media_id FROM trip_images ti WHERE ti.trip_id = t.id
 			          ORDER BY (ti.taken_at IS NULL) ASC, ti.taken_at DESC, ti.created_at DESC, ti.rowid DESC
@@ -142,6 +145,7 @@ export function listTrips(auth: AuthContext): TripSummary[] {
 		return {
 			...summaryBase(row, auth),
 			imageCount: row.image_count,
+			videoCount: row.video_count,
 			locatedCount: row.located_count,
 			coverThumbUrl: coverApi?.thumbUrl ?? null,
 			coverFullUrl: coverApi?.fullUrl ?? null
@@ -164,12 +168,17 @@ export function getTrip(auth: AuthContext, id: string): TripDetail {
 	}
 	if (!newest && images.length > 0) newest = images[images.length - 1];
 	let locatedCount = 0;
-	for (const image of images) if (image.location) locatedCount += 1;
+	let videoCount = 0;
+	for (const image of images) {
+		if (image.location) locatedCount += 1;
+		if (image.media.mime.startsWith('video/')) videoCount += 1;
+	}
 	return {
 		...summaryBase(row, auth),
 		notes: row.notes,
 		images,
 		imageCount: images.length,
+		videoCount,
 		locatedCount,
 		coverThumbUrl: newest?.media.thumbUrl ?? null,
 		coverFullUrl: newest?.media.fullUrl ?? null

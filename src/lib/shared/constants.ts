@@ -6,6 +6,14 @@ export const LIMITS = {
 	maxTextLength: 2000,
 	maxCaptionLength: 500,
 	maxUploadBytes: 12 * 1024 * 1024,
+	/**
+	 * Videos (Trips only) keep the original bytes — no server transcode. 90 MiB leaves headroom for
+	 * the poster + multipart overhead under Cloudflare's 100 MB per-request limit.
+	 */
+	maxVideoUploadBytes: 90 * 1024 * 1024,
+	/** Client-generated poster frame (JPEG) sent with a video; re-encoded to WebP ≤ this long edge. */
+	videoPosterLongEdge: 1280,
+	videoPosterMaxBytes: 4 * 1024 * 1024,
 	maxSourcePixels: 25_000_000,
 	mediaLongEdge: 2560,
 	thumbLongEdge: 480,

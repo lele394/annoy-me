@@ -66,9 +66,43 @@ export function sniffImage(buffer: Uint8Array): Sniffed | null {
 	return null;
 }
 
-function storagePaths(storageKey: string): { full: string; thumb: string } {
+export type SniffedVideo = { format: 'mp4' | 'mov' | 'webm'; mime: 'video/mp4' | 'video/quicktime' | 'video/webm' };
+
+/**
+ * Detect allowed video containers by magic bytes only: MP4 / QuickTime (ISO BMFF `ftyp`) and
+ * WebM (EBML with DocType `webm`). Audio-only M4A and Matroska (.mkv) are rejected.
+ */
+export function sniffVideo(buffer: Uint8Array): SniffedVideo | null {
+	if (buffer.length < 12) return null;
+	// WebM: EBML header (1A 45 DF A3) and the "webm" DocType within the first 64 bytes.
+	if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
+		const head = Buffer.from(buffer.subarray(0, Math.min(buffer.length, 64))).toString('latin1');
+		return head.includes('webm') ? { format: 'webm', mime: 'video/webm' } : null;
+	}
+	// ISO BMFF: [size:4] "ftyp" [major brand:4] …
+	if (buffer[4] === 0x66 && buffer[5] === 0x74 && buffer[6] === 0x79 && buffer[7] === 0x70) {
+		const major = Buffer.from(buffer.subarray(8, 12)).toString('latin1');
+		if (major === 'qt  ') return { format: 'mov', mime: 'video/quicktime' };
+		if (major === 'm4a ' || major === 'M4A ') return null; // audio-only
+		return { format: 'mp4', mime: 'video/mp4' };
+	}
+	return null;
+}
+
+const VIDEO_FULL_EXT: Record<string, string> = {
+	'video/mp4': 'mp4',
+	'video/quicktime': 'mov',
+	'video/webm': 'webm'
+};
+
+/**
+ * Storage filenames for a media row. Images: `-full.webp` + `-thumb.webp`. Videos: the original
+ * video file as `-full.<mp4|mov|webm>` + the client-generated poster frame as `-thumb.webp`.
+ */
+function storagePaths(storageKey: string, mime = 'image/webp'): { full: string; thumb: string } {
 	const base = path.join(config.uploadsDir, ...storageKey.split('/'));
-	return { full: `${base}-full.webp`, thumb: `${base}-thumb.webp` };
+	const ext = VIDEO_FULL_EXT[mime] ?? 'webp';
+	return { full: `${base}-full.${ext}`, thumb: `${base}-thumb.webp` };
 }
 
 async function writeAtomic(file: string, data: Buffer): Promise<void> {
@@ -171,6 +205,94 @@ export async function createMediaFromUpload(
 	return mediaToApi(row);
 }
 
+/**
+ * Store a trip video: the original video bytes (MP4 / MOV / WebM, ≤ 100 MB, no server
+ * transcode) plus a poster frame image sent by the client (generated from the video in the
+ * browser) re-encoded to WebP ≤ 1280 px. The poster is the thumbnail everywhere (tiles, pins,
+ * `<video poster>`).
+ */
+export async function createVideoMediaFromUpload(
+	video: Buffer,
+	poster: Buffer,
+	senderId: string
+): Promise<MessageMedia> {
+	if (video.length > LIMITS.maxVideoUploadBytes) {
+		const mb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
+		throw new ApiError(413, 'payload_too_large', `That video is too large (max ${mb} MB).`);
+	}
+	const sniffed = sniffVideo(video);
+	if (!sniffed) {
+		throw new ApiError(415, 'unsupported_media_type', 'Only MP4, MOV and WebM videos are accepted.');
+	}
+	if (!poster || poster.length === 0) {
+		throw new ApiError(400, 'validation_error', 'A poster image is required with a video.');
+	}
+	if (poster.length > LIMITS.videoPosterMaxBytes) {
+		throw new ApiError(413, 'payload_too_large', 'That video poster is too large.');
+	}
+	if (!sniffImage(poster)) {
+		throw new ApiError(415, 'unsupported_media_type', 'The video poster must be a JPEG, PNG or WebP image.');
+	}
+	let thumb: { data: Buffer; info: OutputInfo };
+	try {
+		thumb = await sharp(poster, { limitInputPixels: LIMITS.maxSourcePixels, failOn: 'error' })
+			.rotate()
+			.resize({
+				width: LIMITS.videoPosterLongEdge,
+				height: LIMITS.videoPosterLongEdge,
+				fit: 'inside',
+				withoutEnlargement: true
+			})
+			.webp({ quality: 78 })
+			.toBuffer({ resolveWithObject: true });
+	} catch {
+		throw new ApiError(422, 'image_unprocessable', "Couldn't process that video poster — try another one.");
+	}
+
+	const id = newId('med', 16);
+	const now = new Date();
+	const yyyy = String(now.getUTCFullYear());
+	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+	const storageKey = `${yyyy}/${mm}/${id}`;
+	const paths = storagePaths(storageKey, sniffed.mime);
+	await writeAtomic(paths.full, video);
+	await writeAtomic(paths.thumb, thumb.data);
+	const row: MediaRow = {
+		id,
+		sender_id: senderId,
+		mime: sniffed.mime,
+		width: thumb.info.width,
+		height: thumb.info.height,
+		size_bytes: video.length,
+		sha256: sha256hexBytes(video),
+		storage_key: storageKey,
+		created_at: Date.now()
+	};
+	try {
+		db()
+			.prepare(
+				`INSERT INTO media (id, sender_id, mime, width, height, size_bytes, sha256, storage_key, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			)
+			.run(
+				row.id,
+				row.sender_id,
+				row.mime,
+				row.width,
+				row.height,
+				row.size_bytes,
+				row.sha256,
+				row.storage_key,
+				row.created_at
+			);
+	} catch (err) {
+		await fsp.rm(paths.full, { force: true }).catch(() => {});
+		await fsp.rm(paths.thumb, { force: true }).catch(() => {});
+		throw err;
+	}
+	return mediaToApi(row);
+}
+
 export function getMediaRow(id: string): MediaRow | undefined {
 	return db().prepare('SELECT * FROM media WHERE id = ?').get(id) as MediaRow | undefined;
 }
@@ -185,12 +307,12 @@ export function mediaApiFromRow(row: MediaRow): MessageMedia {
 }
 
 export function mediaFilePath(row: MediaRow, variant: 'full' | 'thumb'): string {
-	const paths = storagePaths(row.storage_key);
+	const paths = storagePaths(row.storage_key, row.mime);
 	return variant === 'thumb' ? paths.thumb : paths.full;
 }
 
 export async function deleteMediaRowAndFiles(row: MediaRow): Promise<void> {
-	const paths = storagePaths(row.storage_key);
+	const paths = storagePaths(row.storage_key, row.mime);
 	await fsp.rm(paths.full, { force: true }).catch(() => {});
 	await fsp.rm(paths.thumb, { force: true }).catch(() => {});
 	db().prepare('DELETE FROM media WHERE id = ?').run(row.id);

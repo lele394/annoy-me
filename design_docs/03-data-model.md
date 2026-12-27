@@ -177,15 +177,15 @@ Indexes: `messages(created_at)`, `messages(sender_id, seq)`, partial `messages(s
 |---|---|---|---|
 | `id` | TEXT | PK | `med_` + 22 b64url chars (132 bits random, non-enumerable) |
 | `sender_id` | TEXT | NOT NULL REFERENCES `users`(id) | Who uploaded |
-| `mime` | TEXT | NOT NULL | Always `image/webp` after processing |
-| `width` | INTEGER | NOT NULL | Full variant, long edge ≤ 2560 |
+| `mime` | TEXT | NOT NULL | `image/webp` for photos/drawings; `video/mp4` \| `video/quicktime` \| `video/webm` for trip videos |
+| `width` | INTEGER | NOT NULL | Image: full variant long edge ≤ 2560. Video: poster width (≤ 1280) |
 | `height` | INTEGER | NOT NULL | |
-| `size_bytes` | INTEGER | NOT NULL | Full variant size |
-| `sha256` | TEXT | NOT NULL | Of the full variant |
-| `storage_key` | TEXT | NOT NULL UNIQUE | Relative key `YYYY/MM/<id>` → files `<key>-full.webp`, `<key>-thumb.webp` |
+| `size_bytes` | INTEGER | NOT NULL | Image: full WebP size. Video: original video bytes size |
+| `sha256` | TEXT | NOT NULL | Of the full variant (image: WebP; video: the original video bytes) |
+| `storage_key` | TEXT | NOT NULL UNIQUE | Relative key `YYYY/MM/<id>` → files `<key>-full.<ext>`, `<key>-thumb.webp` (`webp` for images; `mp4` \| `mov` \| `webm` for videos — the original video bytes; `thumb.webp` is the poster frame) |
 | `created_at` | INTEGER | NOT NULL | |
 
-`thumb` is 480 px long edge; its dimensions are derived, not stored.
+For images `thumb` is the 480 px WebP thumbnail (dimensions derived); for videos `thumb` is the client-captured poster frame (WebP, long edge ≤ 1280) and `full` is the untouched video file. No schema change was needed for videos — `mime` tells them apart; no migration.
 
 ### 3.8 `location_samples`
 

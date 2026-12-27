@@ -14,6 +14,7 @@
 	import PhotoMap from '#lib/components/PhotoMap.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
+	import { mediaCountLabel } from '#lib/shared/media.ts';
 	import type {
 		Message,
 		PhotoHistoryResponse,
@@ -295,7 +296,7 @@
 	</header>
 	<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
 		{#if view === 'trips'}
-			Trips you've taken — on your own or together — each with its own photo wall, notes and map.
+			Trips you've taken — on your own or together — each with its own photo &amp; video wall, notes and map.
 		{:else}
 			Every picture and doodle you send each other, grouped by month — pictures with a saved location are
 			pinned on a map too.
@@ -387,7 +388,8 @@
 				<Pip size={112} pose="happy" />
 				<h2 class="mt-2 text-[22px] leading-tight">No trips yet</h2>
 				<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-					Create a trip for a getaway or a day out. Add photos — the ones with a location light up on the trip's map.
+					Create a trip for a getaway or a day out. Add photos and videos — photos with a location light up on the
+					trip's map.
 				</p>
 				<button type="button" class="btn btn-primary mt-4" onclick={openCreate}>
 					<Icon name="suitcase" size={18} /> Create a trip
@@ -429,9 +431,7 @@
 										{trip.kind === 'duo' ? 'Duo' : 'Personal'}
 									</span>
 									<span class="text-[11px] text-[var(--ink-soft)]">
-										{trip.createdBy === myRole ? 'by you' : `by ${otherName}`} · {trip.imageCount} photo{trip.imageCount === 1 ? '' : 's'}{#if trip.locatedCount > 0}
-											· {trip.locatedCount} on the map
-										{/if}
+										{trip.createdBy === myRole ? 'by you' : `by ${otherName}`} · {mediaCountLabel(trip.imageCount, trip.videoCount)}{#if trip.locatedCount > 0}{' · '}{trip.locatedCount} on the map{/if}
 									</span>
 								</span>
 								<span class="mt-1 line-clamp-2 block text-xs leading-snug text-[var(--ink-soft)]">

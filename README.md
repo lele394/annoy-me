@@ -13,7 +13,7 @@ git clone https://github.com/lele394/annoy-me.git && cd annoy-me
 ./install.sh --origin https://annoy.example.com
 ```
 
-`install.sh` checks Node, installs dependencies, writes `.env` from `.env.example` (fresh VAPID keys, `ORIGIN`, `PORT`, `HOST`, `BODY_SIZE_LIMIT=13M`), creates the database, builds the app, registers it as a service and starts it:
+`install.sh` checks Node, installs dependencies, writes `.env` from `.env.example` (fresh VAPID keys, `ORIGIN`, `PORT`, `HOST`, `BODY_SIZE_LIMIT=100M`), creates the database, builds the app, registers it as a service and starts it:
 
 - **Linux:** systemd — a system unit (`/etc/systemd/system/annoy-me.service`, when run with `sudo`; runs as the checkout owner) or a per-user unit (`~/.config/systemd/user/annoy-me.service`, the default without root, with lingering enabled so it starts at boot).
 - **macOS:** launchd LaunchAgent (`~/Library/LaunchAgents/com.annoyme.annoy-me.plist`, logs in `logs/`).
@@ -48,6 +48,7 @@ npm run dev                          # http://localhost:5173 → "You're first. 
 - **Same app, same experience for both people:** each person opens an invite link (Safari on iPhone → Add to Home Screen, or Chrome on Android → Install app) and gets the same Home — **Latest** (the 3 newest messages), the **other person's status card** ("how they're doing": presence, last known spot, battery — or "Sharing is paused"), a live-map preview, buttons to send **or answer with** a quiet note, a real notification, a picture, or a doodle, and the shared thread. History, Live map, Settings and push work the same for both.
 - **You both share:** each person has their own sharing switches (location, battery, pause, delete own history); location is sampled every ~5 min while that person's app is open and sharing is on. The **Live map** shows only each person's **latest spot** — You in sky, the other person in coral (no track history) — with your own "Sharing is on / Share now" card and a **Request update!** button that pushes "*{name} has requested a location update*" to the other person so their app takes a fresh fix. There's no he/she anywhere: copy uses "they/them" or names.
 - **Pictures can keep their location:** the composer's "Save location with this picture" switch (default ON) uses the photo's own EXIF GPS when present, otherwise your current location at send time; OFF strips all location; if neither exists the picture goes out without one. Every picture lands in **History** with its location (or "No location saved").
+- **Trips with photos & videos:** History → **Trips** — either of you can create a personal or duo trip and add photos plus **videos** (MP4/MOV/WebM up to 90 MB: original bytes, a poster frame captured in the browser, a play badge on the tile, playback in the sheet with Save video). Every item is grouped by the day it was taken (photo EXIF date, video recording date from the file header, else the file's date), ordered oldest or newest from Settings → History; photos with GPS share pins on the trip map and everything else is counted as "N images with no geo-tag".
 - **Only the two of you, ever:** each person joins once (one-time invite); after that you can only create **device links for your own account** (they never rename you or change settings). Logins never expire — you're signed out only when you sign out or remove the device.
 - **One small Node.js server** you run yourself holds everything (SQLite + local image files) behind Cloudflare. No App Store, no Apple Developer account, no Firebase project, no third-party accounts, no sign-up page.
 
@@ -82,18 +83,18 @@ npm start
 
 `npm run dev` runs **without** a service worker on purpose (Vite HMR cannot live inside a worker). The installable PWA, offline fallback, push subscription flow and production CSP are active in the built app. `NODE_ENV` defaults to production when unset, so the built app uses the `__Host-session` cookie and HSTS.
 
-For real deployments set `ORIGIN` to your HTTPS origin, set `BODY_SIZE_LIMIT=13M` (adapter-node's default 512 KB would reject picture uploads), and put Cloudflare (Tunnel or proxy) in front — see [`design_docs/10-operations-deployment.md`](./design_docs/10-operations-deployment.md).
+For real deployments set `ORIGIN` to your HTTPS origin, set `BODY_SIZE_LIMIT=100M` (adapter-node's default 512 KB would reject picture and video uploads; 100M leaves room for trip videos up to 90 MB under Cloudflare's 100 MB request cap), and put Cloudflare (Tunnel or proxy) in front — see [`design_docs/10-operations-deployment.md`](./design_docs/10-operations-deployment.md).
 
 ## Scripts
 
 | Command | What it does |
 |---|---|
-| `./install.sh [--origin https://…]` · `npm run install:app -- …` | **Production install:** Node check, `npm ci`, `.env` from `.env.example` (VAPID keys, `ORIGIN`, `PORT`/`HOST`, `BODY_SIZE_LIMIT=13M`), database, build, service registration and start (systemd / launchd). See [Quick start](#quick-start) |
+| `./install.sh [--origin https://…]` · `npm run install:app -- …` | **Production install:** Node check, `npm ci`, `.env` from `.env.example` (VAPID keys, `ORIGIN`, `PORT`/`HOST`, `BODY_SIZE_LIMIT=100M`), database, build, service registration and start (systemd / launchd). See [Quick start](#quick-start) |
 | `./update.sh` · `sudo ./update.sh` · `npm run update:app -- …` | **Update after `git pull`:** detects the installed service (systemd system/user unit or launchd), stops it, runs `npm ci` when `package-lock.json` changed, rebuilds (`npm run build`), hands `build/`, `node_modules/`, `.svelte-kit/`, `.env`, `data/` and `backups/` to the service user on sudo runs, starts the service and waits for `/api/v1/health` (prints the running version + commit). Options: `--name`, `--service auto\|systemd\|systemd-user\|launchd\|none`, `--skip-install` |
 | `npm run dev` | Vite dev server on `http://localhost:5173` (no service worker) |
 | `npm run build` / `npm start` | Build with adapter-node → `build/`; `npm start` runs `node --env-file-if-exists=.env build` (loads `.env` before adapter-node reads `PORT` / `HOST` / `BODY_SIZE_LIMIT`) |
 | `npm run check` | `svelte-kit sync` + `svelte-check` (expects 0 errors / 0 warnings) |
-| `npm test` | Vitest service + installer + trips + version + updater tests (temp SQLite per file; 124 tests) |
+| `npm test` | Vitest service + installer + trips + videos + version + updater tests (temp SQLite per file; 139 tests) |
 | `npm run hooks:install` | Point git's `core.hooksPath` at `.githooks` so commits bump the patch version (already done by `npm install` via `prepare`) |
 | `npm run version:bump` | Bump the patch version in `package.json` + `package-lock.json` yourself (the pre-commit hook does this on every commit) |
 | `npm run setup` | Create `.env` (+ VAPID keys), data dir, DB, seed the two accounts (unclaimed, neutral placeholders "Me" / "Partner") and default sharing. Safe to re-run |
@@ -161,7 +162,7 @@ src/routes/          (app) Home / History / Live map (page) / Settings (+ legacy
 src/service-worker.ts
 scripts/             install, install-lib, update, update-lib, ensure-node, setup, invite, backup, reset, reset-push, make-icons, build-map-style, build-info, bump-version, install-hooks  ·  .githooks/pre-commit  ·  root: install.sh, update.sh
 deploy/              cloudflared-config.yml.example  ·  .github/workflows/ci.yml
-tests/               13 Vitest files (124 tests)
+tests/               14 Vitest files (139 tests)
 design_docs/         00–13 + adr/
 ```
 
@@ -170,7 +171,8 @@ design_docs/         00–13 + adr/
 - **PowerShell 5.1 + UTF-8:** `Get-Content`/`Set-Content` default to ANSI on Windows and corrupt em dashes/emoji. Edit with proper UTF-8 tools (or Node).
 - **Dev has no service worker.** Use `npm run build && npm start` to test install/offline/push.
 - **`ORIGIN` must match exactly** what the browser uses (scheme + host + port); otherwise joins/POSTs fail with 403.
-- **Uploads over ~512 KB fail in production** unless `BODY_SIZE_LIMIT` is raised (e.g. `13M`).
+- **Uploads over ~512 KB fail in production** unless `BODY_SIZE_LIMIT` is raised (`100M` is the default from `.env.example` / `./install.sh` / `./update.sh`, which raises an old `13M` automatically). The app's own limits: images ≤ 12 MB, trip videos ≤ 90 MB, video poster ≤ 4 MB.
+- **Video in a trip won't upload (`Couldn't read that video`):** the browser can't decode that codec — HEVC `.mov` from an iPhone plays in Safari but often not in Chrome/Firefox. Share/export it as H.264 MP4 (or WebM); the server accepts MP4, MOV and WebM up to 90 MB but does not transcode. Videos never get a map pin (browsers can't read video GPS) — they're counted in "N images with no geo-tag".
 - **Paused = hidden:** while a person's sharing is paused, the API returns `null` for their location, battery and heart rate (and `0` sample count) in the other person's `other` status card; each person's switches only affect how the other sees them.
 - **Invite rules & onboarding:** a fresh install shows "You're first. This is your account." — the first account created is user one and immediately gets a 24-hour invite link for user two (Home + Settings → Devices; a newer link replaces an older unused one). Each person joins once; afterwards `npm run invite -- --role partner` prints a device link, and `--kind person` is refused. In the app, device links are only for your own account — nobody can re-invite or rename the other person. Dev-only: when the app is opened over the LAN (e.g. `http://192.168.1.10:5173`), invite links created in-app are rewritten to the address you opened them from, so they work on a phone on the same Wi-Fi.
 - **Deleted something before?** Earlier builds sent body-less DELETEs without a JSON content type, which the CSRF guard rejected; `apiFetch` now sends `{}` with `Content-Type: application/json` on every body-less mutation, so deleting messages/pictures/devices from the UI works.

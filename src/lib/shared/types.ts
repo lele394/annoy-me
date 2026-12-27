@@ -94,7 +94,11 @@ export type TripKind = 'personal' | 'duo';
 /** Order of days and photos on the trip photo wall (per-user setting). */
 export type TripPhotoOrder = 'oldest' | 'newest';
 
-/** One photo inside a trip (stored through the normal media pipeline, linked to the trip). */
+/**
+ * One item inside a trip — a photo (`media.mime` image/webp) or a video (`media.mime` video/mp4 |
+ * video/quicktime | video/webm), linked to the trip. Videos show their poster frame as the thumb
+ * and stream the original file from `fullUrl`.
+ */
 export interface TripImage {
 	id: string;
 	tripId: string;
@@ -121,8 +125,11 @@ export interface TripSummary {
 	kind: TripKind;
 	/** Who created the trip. */
 	createdBy: Role;
+	/** Total photos + videos in the trip. */
 	imageCount: number;
-	/** How many of the trip's photos have a saved location (show up on the trip map). */
+	/** How many of `imageCount` are videos (0 when the trip is photos only). */
+	videoCount: number;
+	/** How many of the trip's items have a saved location (show up on the trip map). */
 	locatedCount: number;
 	/** Newest photo, used as the card cover (null when the trip has no photos yet). */
 	coverThumbUrl: string | null;

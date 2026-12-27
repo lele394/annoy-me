@@ -8,9 +8,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ENV_FILE, ROOT, dataDirFromEnv, loadEnv } from './_lib.mjs';
+import { ENV_FILE, ROOT, dataDirFromEnv, loadEnv, readEnvFile } from './_lib.mjs';
 import { getBuildInfo } from './build-info.mjs';
-import { MIN_NODE_MAJOR } from './install-lib.mjs';
+import { MIN_NODE_MAJOR, upsertEnvValue } from './install-lib.mjs';
 import { UPDATE_HELP, localProbeHost, parseUpdateArgs, resolveService } from './update-lib.mjs';
 
 function step(message) {
@@ -248,11 +248,26 @@ export async function runUpdate(opts, deps = {}) {
 			deps.readEnv ??
 			(() => {
 				loadEnv();
+				const hasEnvFile = fs.existsSync(ENV_FILE);
+				const fileLimit = hasEnvFile ? readEnvFile(ENV_FILE).BODY_SIZE_LIMIT?.trim() : undefined;
 				return {
 					host: process.env.HOST || '127.0.0.1',
 					port: Number(process.env.PORT || 3000),
-					hasEnvFile: fs.existsSync(ENV_FILE)
+					hasEnvFile,
+					// Videos (up to 90 MB) need a bigger adapter-node body limit than the old 13M default.
+					needsBodyLimitBump: hasEnvFile && (!fileLimit || fileLimit === '13M')
 				};
+			}),
+		bumpBodyLimit:
+			deps.bumpBodyLimit ??
+			(() => {
+				const text = fs.readFileSync(ENV_FILE, 'utf8');
+				fs.writeFileSync(ENV_FILE, upsertEnvValue(text, 'BODY_SIZE_LIMIT', '100M'), { encoding: 'utf8', mode: 0o600 });
+				try {
+					fs.chmodSync(ENV_FILE, 0o600);
+				} catch {
+					// Windows has no POSIX mode bits
+				}
 			}),
 		resolveService:
 			deps.resolveService ??
@@ -309,6 +324,10 @@ export async function runUpdate(opts, deps = {}) {
 
 	const env = h.readEnv();
 	if (!env.hasEnvFile) stepFn('.env not found — using default listener 127.0.0.1:3000 (run ./install.sh once if this is a new install)');
+	if (env.needsBodyLimitBump) {
+		await h.bumpBodyLimit();
+		stepFn('.env updated: BODY_SIZE_LIMIT=100M (room for trip videos up to 90 MB)');
+	}
 
 	const checkout = h.buildInfo();
 	stepFn(

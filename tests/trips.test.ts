@@ -314,6 +314,53 @@ describe('trips', () => {
 		expect(summary.notesPreview.endsWith('…')).toBe(true);
 	});
 
+	it('accepts videos in a trip, counts them separately and keeps them out of picture messages', async () => {
+		const trip = trips.createTrip(owner, { title: 'With video', kind: 'duo' });
+		const poster = await tinyPng();
+		const mp4 = Buffer.concat([
+			Buffer.from([0, 0, 0, 24]),
+			Buffer.from('ftypisom', 'latin1'),
+			Buffer.from([0, 0, 0, 0]),
+			Buffer.from('isommp41', 'latin1'),
+			Buffer.alloc(64, 3)
+		]);
+		const video = await media.createVideoMediaFromUpload(mp4, poster, OWNER);
+		expect(video.mime).toBe('video/mp4');
+		const still = await upload(OWNER);
+
+		// 2026-06-01 video + 2026-06-02 photo → the photo is newer, is the cover, and the map count is 1 of 2.
+		const videoImage = trips.addTripImage(owner, trip.id, { mediaId: video.id, takenAt: '2026-06-01T10:00:00.000Z' });
+		const photoImage = trips.addTripImage(owner, trip.id, {
+			mediaId: still,
+			takenAt: '2026-06-02T10:00:00.000Z',
+			location: { lat: 48.85, lon: 2.35, accuracyM: null, source: 'exif' }
+		});
+		expect(videoImage).toMatchObject({
+			takenAt: '2026-06-01T10:00:00.000Z',
+			location: null,
+			media: { mime: 'video/mp4' }
+		});
+		const detail = trips.getTrip(partner, trip.id);
+		expect(detail).toMatchObject({ imageCount: 2, videoCount: 1, locatedCount: 1 });
+		expect(detail.images.map((i) => i.id)).toEqual([videoImage.id, photoImage.id]);
+		expect(detail.coverThumbUrl).toBe(`/api/v1/media/${still}?variant=thumb`);
+		const summary = trips.listTrips(owner).find((t) => t.id === trip.id)!;
+		expect(summary).toMatchObject({ imageCount: 2, videoCount: 1, locatedCount: 1 });
+		expect(summary.coverThumbUrl).toBe(`/api/v1/media/${still}?variant=thumb`);
+
+		// A trip video cannot be sent as a picture message (videos live in trips only).
+		expectApiError(
+			() =>
+				messages.createMessage(owner, {
+					clientId: makeClientId(),
+					kind: 'picture',
+					mediaId: video.id
+				}),
+			400,
+			'validation_error'
+		);
+	});
+
 	it('rejects photos from other uploaders and photos already used in a message or another trip', async () => {
 		const trip = trips.createTrip(owner, { title: 'Ownership', kind: 'duo' });
 		const otherTrip = trips.createTrip(owner, { title: 'Other trip', kind: 'duo' });

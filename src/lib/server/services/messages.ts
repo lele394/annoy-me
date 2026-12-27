@@ -244,6 +244,9 @@ function validateMessageInput(auth: AuthContext, input: CreateMessageInput) {
 			`The ${kindNoun} could not be found. Try uploading it again.`
 		);
 	}
+	if (media.mime.startsWith('video/')) {
+		throw new ApiError(400, 'validation_error', `A ${kindNoun} must be an image — videos can only be added to trips.`);
+	}
 	const attached = db()
 		.prepare('SELECT seq FROM messages WHERE media_id = ?')
 		.get(mediaId) as { seq: number } | undefined;

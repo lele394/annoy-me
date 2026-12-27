@@ -3,6 +3,7 @@
 // fallback. Trips use only the image's own metadata (GPS tags + date), never the device.
 
 import type { PhotoLocation } from '#lib/shared/types.ts';
+import { parseMp4CreationTime } from '#lib/shared/video-meta.ts';
 
 export interface ExifGps {
 	lat: number;
@@ -126,6 +127,155 @@ export async function readTripImageMeta(file: File): Promise<TripImageMeta> {
 		takenAt = file.lastModified;
 	}
 	return { gps: meta.gps, takenAt };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Videos (Trips only — original bytes are uploaded, a poster frame is captured from the video)
+// ---------------------------------------------------------------------------------------------
+
+export interface VideoPoster {
+	blob: Blob;
+	width: number;
+	height: number;
+	durationSec: number | null;
+}
+
+const VIDEO_FILE_RE = /\.(mp4|m4v|mov|qt|webm)$/i;
+
+/** True when a chosen file looks like a video (by MIME type or file extension). */
+export function isVideoFile(file: File): boolean {
+	return file.type.startsWith('video/') || VIDEO_FILE_RE.test(file.name);
+}
+
+/**
+ * Capture a poster frame from a video in the browser (JPEG, long edge ≤ 1280 px). Seeks a little
+ * into the clip so the poster isn't a black first frame. Throws when the browser cannot decode
+ * the video (unsupported codec, corrupt file).
+ */
+export async function createVideoPoster(file: File): Promise<VideoPoster> {
+	const url = URL.createObjectURL(file);
+	const video = document.createElement('video');
+	video.preload = 'auto';
+	video.muted = true;
+	video.playsInline = true;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			const timer = window.setTimeout(() => reject(new Error('video load timed out')), 15_000);
+			video.onloadeddata = () => {
+				window.clearTimeout(timer);
+				resolve();
+			};
+			video.onerror = () => {
+				window.clearTimeout(timer);
+				reject(new Error('video decode failed'));
+			};
+			video.src = url;
+			video.load();
+		});
+		const duration = Number.isFinite(video.duration) ? video.duration : 0;
+		if (duration > 0.25) {
+			const target = Math.min(1, Math.max(0.1, duration * 0.05), duration - 0.05);
+			await new Promise<void>((resolve) => {
+				const timer = window.setTimeout(() => resolve(), 2500);
+				video.onseeked = () => {
+					window.clearTimeout(timer);
+					resolve();
+				};
+				try {
+					video.currentTime = target;
+				} catch {
+					window.clearTimeout(timer);
+					resolve();
+				}
+			});
+		}
+		const w = video.videoWidth;
+		const h = video.videoHeight;
+		if (!w || !h) throw new Error('missing video dimensions');
+		const maxEdge = 1280;
+		const scale = Math.min(1, maxEdge / Math.max(w, h));
+		const cw = Math.max(1, Math.round(w * scale));
+		const ch = Math.max(1, Math.round(h * scale));
+		const canvas = document.createElement('canvas');
+		canvas.width = cw;
+		canvas.height = ch;
+		const ctx = canvas.getContext('2d');
+		if (!ctx) throw new Error('canvas unavailable');
+		ctx.fillStyle = '#000000';
+		ctx.fillRect(0, 0, cw, ch);
+		ctx.drawImage(video, 0, 0, cw, ch);
+		const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+		if (!blob) throw new Error('encode failed');
+		return { blob, width: cw, height: ch, durationSec: duration > 0 ? duration : null };
+	} finally {
+		video.removeAttribute('src');
+		try {
+			video.load();
+		} catch {
+			// ignore
+		}
+		URL.revokeObjectURL(url);
+	}
+}
+
+/**
+ * Read the recording time stored in an MP4 / QuickTime file (`moov/mvhd` creation time) by
+ * stepping over its top-level boxes with `File.slice` reads (the `moov` box can sit at the end
+ * of the file). Returns ms since the Unix epoch, or null for WebM / missing / implausible values.
+ */
+export async function readVideoCreationDate(file: File): Promise<number | null> {
+	const fileSize = file.size;
+	const maxMoovBytes = 16 * 1024 * 1024;
+	const readBytes = async (start: number, end: number): Promise<Uint8Array> =>
+		new Uint8Array(await file.slice(start, Math.min(end, fileSize)).arrayBuffer());
+	let offset = 0;
+	for (let guard = 0; guard < 512 && offset + 8 <= fileSize; guard += 1) {
+		const head = await readBytes(offset, offset + 16);
+		if (head.length < 8) return null;
+		const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+		const size32 = dv.getUint32(0);
+		const type = String.fromCharCode(head[4], head[5], head[6], head[7]);
+		let header = 8;
+		let size: number;
+		if (size32 === 1) {
+			if (head.length < 16) return null;
+			size = Number(dv.getBigUint64(8));
+			header = 16;
+		} else if (size32 === 0) {
+			size = fileSize - offset;
+		} else {
+			size = size32;
+		}
+		if (!Number.isFinite(size) || size < header) return null;
+		if (type === 'moov') {
+			const payloadSize = Math.min(size - header, maxMoovBytes);
+			const payload = await readBytes(offset + header, offset + header + payloadSize);
+			return parseMp4CreationTime(payload);
+		}
+		if (type === 'ftyp') {
+			// Only ISO BMFF (MP4 / MOV) carries `mvhd`; WebM and others end up with null.
+		}
+		offset += size;
+	}
+	return null;
+}
+
+/**
+ * Metadata for a trip video: recording time from the MP4/QuickTime `mvhd` header (else the file's
+ * own `lastModified` date if plausible; otherwise unknown) and no location — browsers cannot read
+ * video GPS tags, so videos stay off the map and are counted in "N images with no geo-tag".
+ */
+export async function readTripVideoMeta(file: File): Promise<TripImageMeta> {
+	let takenAt: number | null = null;
+	try {
+		takenAt = await readVideoCreationDate(file);
+	} catch {
+		takenAt = null;
+	}
+	if (takenAt === null && typeof file.lastModified === 'number' && file.lastModified >= EARLIEST_FILE_DATE) {
+		takenAt = file.lastModified;
+	}
+	return { gps: null, takenAt };
 }
 
 /** Downscale a chosen photo to a JPEG (long edge <= maxEdge). The canvas strips all metadata. */

@@ -3,7 +3,15 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
-	import { downscaleImage, readTripImageMeta } from '#lib/client/images.ts';
+	import {
+		createVideoPoster,
+		downscaleImage,
+		isVideoFile,
+		readTripImageMeta,
+		readTripVideoMeta
+	} from '#lib/client/images.ts';
+	import { LIMITS } from '#lib/shared/constants.ts';
+	import { isVideoMime, mediaCountLabel, mediaNoun, videoExtension } from '#lib/shared/media.ts';
 	import { formatClock, formatCoords } from '#lib/client/format.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
@@ -54,6 +62,10 @@
 
 	/** Photos grouped by the day they were taken (from each image's own date), in the chosen order. */
 	let days = $derived(groupTripImagesByDay(trip?.images ?? [], photoOrder, nowMs));
+
+	function isVideo(image: TripImage): boolean {
+		return isVideoMime(image.media.mime);
+	}
 
 	function lowerNameOf(role: Role): string {
 		return role === myRole ? 'you' : otherName;
@@ -176,7 +188,7 @@
 	async function deleteTrip() {
 		if (!trip || deletingTrip) return;
 		const count = trip.images.length;
-		const message = `Delete "${trip.title}"? ${count > 0 ? `Its ${count} photo${count === 1 ? '' : 's'} will be removed for both of you. ` : ''}This can't be undone.`;
+		const message = `Delete "${trip.title}"? ${count > 0 ? `Its ${mediaCountLabel(count, trip.videoCount)} will be removed for both of you. ` : ''}This can't be undone.`;
 		if (!window.confirm(message)) return;
 		deletingTrip = true;
 		try {
@@ -207,12 +219,41 @@
 		uploadDone = 0;
 		uploadTotal = files.length;
 		let added = 0;
+		let addedVideos = 0;
 		let failed = 0;
 		let firstError = '';
 		try {
 			for (const file of files) {
 				try {
-					// Read the image's own metadata first (the canvas downscale strips it).
+					if (isVideoFile(file)) {
+						// Videos keep the original bytes; a poster frame is grabbed from the video in
+						// the browser. No location (browsers cannot read video GPS tags) and the date
+						// comes from the MP4/QuickTime header, else the file's own date — never "now".
+						if (file.size > LIMITS.maxVideoUploadBytes) {
+							const mb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
+							throw new ApiError(400, 'validation_error', `That video is too large (max ${mb} MB).`);
+						}
+						const meta = await readTripVideoMeta(file);
+						let poster;
+						try {
+							poster = await createVideoPoster(file);
+						} catch {
+							throw new ApiError(400, 'validation_error', "Couldn't read that video — try another one (MP4, MOV or WebM).");
+						}
+						const form = new FormData();
+						form.append('file', new File([file], file.name || 'video.mp4', { type: file.type || 'video/mp4' }));
+						form.append('poster', new File([poster.blob], 'poster.jpg', { type: 'image/jpeg' }));
+						const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
+						const payload: Record<string, unknown> = {
+							mediaId: uploaded.media.id,
+							takenAt: meta.takenAt !== null ? new Date(meta.takenAt).toISOString() : null
+						};
+						await api.post<{ image: TripImage }>(`/api/v1/trips/${tripRef}/images`, payload);
+						added += 1;
+						addedVideos += 1;
+						continue;
+					}
+					// Photos: read the image's own metadata first (the canvas downscale strips it).
 					const meta = await readTripImageMeta(file);
 					const blob = await downscaleImage(file, { maxBytes });
 					let location: PhotoLocation | null = null;
@@ -232,7 +273,7 @@
 					added += 1;
 				} catch (err) {
 					failed += 1;
-					if (failed === 1) firstError = errorMessage(err, "Couldn't add that photo.");
+					if (failed === 1) firstError = errorMessage(err, "Couldn't add that file.");
 				} finally {
 					uploadDone += 1;
 				}
@@ -241,19 +282,30 @@
 			uploading = false;
 		}
 		if (added > 0) await load(false);
+		const addedPhotos = added - addedVideos;
+		const addedLabel =
+			added === 1
+				? addedVideos === 1
+					? 'Video added'
+					: 'Photo added'
+				: addedVideos === 0
+					? `${added} photos added`
+					: addedPhotos === 0
+						? `${added} videos added`
+						: `${added} photos & videos added`;
 		if (added > 0 && failed === 0) {
-			toasts.show(added === 1 ? 'Photo added' : `${added} photos added`, 'success');
+			toasts.show(addedLabel, 'success');
 		} else if (added > 0 && failed > 0) {
-			toasts.show(`Added ${added} photo${added === 1 ? '' : 's'} — ${failed} failed`, 'error');
+			toasts.show(`Added ${added} — ${failed} failed`, 'error');
 		} else if (failed > 0) {
-			toasts.show(firstError || "Couldn't add those photos.", 'error');
+			toasts.show(firstError || "Couldn't add those files.", 'error');
 		}
 	}
 
-	// ---- deleting one photo
+	// ---- deleting one item (photo or video)
 	async function deleteImage(image: TripImage) {
 		if (!trip || deletingImage) return;
-		if (!window.confirm('Delete this photo from the trip for good?')) return;
+		if (!window.confirm(`Delete this ${mediaNoun(image.media.mime)} from the trip for good?`)) return;
 		deletingImage = true;
 		try {
 			await api.del(`/api/v1/trips/${trip.id}/images/${image.id}`);
@@ -330,7 +382,7 @@
 					{trip.kind === 'duo' ? 'Duo' : 'Personal'}
 				</span>
 				<span class="pill pill-soft">
-					<Icon name="image" size={13} /> {trip.imageCount} photo{trip.imageCount === 1 ? '' : 's'}
+					<Icon name="image" size={13} /> {mediaCountLabel(trip.imageCount, trip.videoCount)}
 				</span>
 				<span class="text-xs text-[var(--ink-soft)]">
 					{trip.createdBy === myRole ? 'made by you' : `made by ${otherName}`} · {shortDate(trip.createdAt)}
@@ -350,7 +402,7 @@
 				</div>
 				<p class="mt-2 text-center text-[11px] leading-relaxed text-[var(--ink-soft)]">
 					Map data © OpenStreetMap contributors · Tiles by OpenFreeMap · {locatedImages.length} of {trip.images.length}
-					photo{trip.images.length === 1 ? '' : 's'} on the map
+					item{trip.images.length === 1 ? '' : 's'} on the map
 				</p>
 				<p class="mt-1 text-center text-xs text-[var(--ink-soft)]">
 					Tap a pin to see its photo — pins with a number hold several photos taken at the same spot.
@@ -372,8 +424,8 @@
 					{trip.images.length} image{trip.images.length === 1 ? '' : 's'} with no geo-tag
 				</p>
 				<p class="mt-1 text-xs leading-relaxed text-[var(--ink-soft)]">
-					Pins come only from each photo's own GPS info, never from where you are when uploading — so there's nothing
-					on the map.
+					Pins come only from each photo's own GPS info, never from where you are when uploading — and videos don't
+					carry a usable geo-tag — so there's nothing on the map.
 				</p>
 			</div>
 		{/if}
@@ -407,18 +459,18 @@
 			</div>
 		</section>
 
-		<!-- Photos -->
+		<!-- Photos & videos -->
 		<section class="mt-6" aria-labelledby="trip-photos-heading">
 			<div class="flex flex-wrap items-end justify-between gap-2">
 				<div>
-					<h2 id="trip-photos-heading" class="text-[24px] leading-none">Photos</h2>
+					<h2 id="trip-photos-heading" class="text-[24px] leading-none">Photos &amp; videos</h2>
 					<p class="mt-1.5 text-sm text-[var(--ink-soft)]">
 						{#if trip.kind === 'duo'}
-							Both of you can add photos to this duo trip.
+							Both of you can add photos and videos to this duo trip.
 						{:else if trip.canEdit}
-							Only you can add photos to this personal trip.
+							Only you can add photos and videos to this personal trip.
 						{:else}
-							Personal trip — only {otherName} can add photos.
+							Personal trip — only {otherName} can add photos and videos.
 						{/if}
 					</p>
 				</div>
@@ -428,7 +480,7 @@
 				<input
 					bind:this={filesInput}
 					type="file"
-					accept="image/*"
+					accept="image/*,video/*"
 					multiple
 					class="sr-only"
 					tabindex="-1"
@@ -438,7 +490,7 @@
 				<input
 					bind:this={cameraInput}
 					type="file"
-					accept="image/*"
+					accept="image/*,video/*"
 					capture="environment"
 					class="sr-only"
 					tabindex="-1"
@@ -459,7 +511,7 @@
 							></span>
 							Adding {uploadDone}/{uploadTotal}…
 						{:else}
-							<Icon name="image" size={16} /> Add photos
+							<Icon name="image" size={16} /> Add photos &amp; videos
 						{/if}
 					</button>
 					<button
@@ -477,8 +529,8 @@
 					<div class="min-w-0">
 						<p class="font-display text-[15px] leading-tight">Save location with these photos</p>
 						<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
-							From each photo's own GPS tags when the file has them — never your current location. Off = no location
-							saved.
+							From each photo's own GPS tags when the file has them — never your current location. Videos stay off
+							the map. Off = no location saved.
 						</p>
 					</div>
 					<Switch
@@ -491,7 +543,7 @@
 				</div>
 				{#if uploading}
 					<p class="mt-2 text-center text-xs text-[var(--ink-soft)]" role="status" aria-live="polite">
-						Adding photo {Math.min(uploadDone + 1, uploadTotal)} of {uploadTotal}… keep this screen open.
+						Adding {Math.min(uploadDone + 1, uploadTotal)} of {uploadTotal}… keep this screen open.
 					</p>
 				{/if}
 			{/if}
@@ -499,10 +551,10 @@
 			{#if trip.images.length === 0}
 				<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
 					<Pip size={104} pose="wink" soft />
-					<h3 class="mt-2 text-[21px] leading-tight">No photos in this trip yet</h3>
+					<h3 class="mt-2 text-[21px] leading-tight">No photos or videos in this trip yet</h3>
 					<p class="mt-1 max-w-[270px] text-sm leading-relaxed text-[var(--ink-soft)]">
 						{trip.canEdit
-							? 'Add the first one — photos with GPS info in the file show up as pins on the map.'
+							? 'Add the first one — photos with GPS info in the file show up as pins on the map; videos and the rest join the wall by the day they were taken.'
 							: 'Nothing here yet. Check back later.'}
 					</p>
 				</div>
@@ -516,9 +568,18 @@
 									type="button"
 									onclick={() => (viewer = image)}
 									class="relative aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
-									aria-label={`Open photo taken ${takenLabel(image)} — added by ${lowerNameOf(image.addedBy)}`}
+									aria-label={`Open ${mediaNoun(image.media.mime)} taken ${takenLabel(image)} — added by ${lowerNameOf(image.addedBy)}`}
 								>
 									<img src={image.media.thumbUrl} alt="" class="h-full w-full object-cover" loading="lazy" />
+									{#if isVideo(image)}
+										<span class="pointer-events-none absolute inset-0 flex items-center justify-center" aria-hidden="true">
+											<span
+												class="flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)]/90 text-[var(--ink)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+											>
+												<Icon name="play" size={16} />
+											</span>
+										</span>
+									{/if}
 									{#if trip.kind === 'duo'}
 										<span
 											class="absolute right-1.5 top-1.5 h-3 w-3 rounded-full border-2 border-[var(--pop-border)] {image.addedBy === myRole
@@ -636,25 +697,34 @@
 						clusterImages = null;
 						viewer = image;
 					}}
-					class="aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
-					aria-label={`Open photo added by ${lowerNameOf(image.addedBy)}`}
+					class="relative aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
+					aria-label={`Open ${mediaNoun(image.media.mime)} taken ${takenLabel(image)} — added by ${lowerNameOf(image.addedBy)}`}
 				>
 					<img src={image.media.thumbUrl} alt="" class="h-full w-full object-cover" loading="lazy" />
+					{#if isVideo(image)}
+						<span class="pointer-events-none absolute inset-0 flex items-center justify-center" aria-hidden="true">
+							<span
+								class="flex h-8 w-8 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)]/90 text-[var(--ink)]"
+							>
+								<Icon name="play" size={14} />
+							</span>
+						</span>
+					{/if}
 				</button>
 			{/each}
 		</div>
 	{/if}
 </Sheet>
 
-<!-- One photo -->
-<Sheet open={viewer !== null} title="Photo" onclose={() => (viewer = null)}>
+<!-- One photo or video -->
+<Sheet open={viewer !== null} title={viewer && isVideo(viewer) ? 'Video' : 'Photo'} onclose={() => (viewer = null)}>
 	{#if viewer && trip}
 		<div class="space-y-4">
 			<div class="flex items-center gap-3">
 				<span
 					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
 				>
-					<Icon name="image" size={18} />
+					<Icon name={isVideo(viewer) ? 'play' : 'image'} size={18} />
 				</span>
 				<div class="min-w-0">
 					<p class="truncate font-display text-lg leading-tight">{trip.title}</p>
@@ -669,15 +739,31 @@
 				</div>
 			</div>
 
-			<figure
-				class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
-			>
-				<img
-					src={viewer.media.fullUrl}
-					alt={`Photo from ${trip.title}`}
-					class="block max-h-[58dvh] w-full object-contain"
-				/>
-			</figure>
+			{#if isVideo(viewer)}
+				<figure
+					class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-black shadow-[3px_3px_0_0_var(--pop-shadow)]"
+				>
+					<!-- svelte-ignore a11y_media_has_caption -->
+					<video
+						src={viewer.media.fullUrl}
+						poster={viewer.media.thumbUrl}
+						controls
+						playsinline
+						preload="metadata"
+						class="block max-h-[58dvh] w-full bg-black object-contain"
+					></video>
+				</figure>
+			{:else}
+				<figure
+					class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
+				>
+					<img
+						src={viewer.media.fullUrl}
+						alt={`Photo from ${trip.title}`}
+						class="block max-h-[58dvh] w-full object-contain"
+					/>
+				</figure>
+			{/if}
 
 			{#if viewer.location}
 				<div class="flex items-center gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-3">
@@ -704,16 +790,18 @@
 					</a>
 				</div>
 			{:else}
-				<p class="text-xs text-[var(--ink-soft)]">This photo has no geo-tag — it stays off the map.</p>
+				<p class="text-xs text-[var(--ink-soft)]">
+					This {mediaNoun(viewer.media.mime)} has no geo-tag — it stays off the map.
+				</p>
 			{/if}
 
 			<a
 				class="btn btn-sm"
 				href={viewer.media.fullUrl}
-				download={`trip-${trip.id}-${viewer.id}.webp`}
+				download={`trip-${trip.id}-${viewer.id}.${isVideo(viewer) ? videoExtension(viewer.media.mime) : 'webp'}`}
 				rel="noopener"
 			>
-				<Icon name="download" size={16} /> Save image
+				<Icon name="download" size={16} /> Save {mediaNoun(viewer.media.mime)}
 			</a>
 
 			{#if trip.canEdit}

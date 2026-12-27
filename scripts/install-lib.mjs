@@ -14,7 +14,7 @@ Usage:
 What it does:
   1. checks Node.js >= ${MIN_NODE_MAJOR}
   2. installs dependencies (npm ci; skipped when node_modules is already up to date)
-  3. creates .env from .env.example (VAPID keys, ORIGIN, PORT, HOST, BODY_SIZE_LIMIT=13M);
+  3. creates .env from .env.example (VAPID keys, ORIGIN, PORT, HOST, BODY_SIZE_LIMIT=100M);
      an existing .env is kept and only the keys you pass are updated
   4. creates the SQLite database + the two empty accounts (existing data is never touched)
   5. builds the app (npm run build)

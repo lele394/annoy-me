@@ -33,6 +33,8 @@ export default defineConfig(({ mode }) => {
 								'script-src': ['self'],
 								'style-src': ['self', 'unsafe-inline'],
 								'img-src': ['self', 'data:', 'blob:'],
+								// Trip videos stream from /api/v1/media (same origin); blob: for the poster frame capture.
+								'media-src': ['self', 'blob:'],
 								// MapLibre fetches OpenFreeMap vector tiles + glyphs (and the TileJSON) over fetch/XHR.
 								'connect-src': ['self', 'https://tiles.openfreemap.org'],
 								// Vite inlines small font subsets as data: URIs (Fredoka ships many unicode ranges).

@@ -49,7 +49,8 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | Media upload request | ≤ 12 MB; ≤ 25 MP source; output long edge ≤ 2560 px WebP (thumb 480 px) |
 | Trip name | 1–80 chars after trim |
 | Trip notes ("What happened") | **No length limit** — any string is stored and returned as-is (line breaks preserved); only the server's HTTP body limit (13 MB) applies |
-| Trip photos | any number per trip (media rate limit applies); location optional and **EXIF GPS only** (`lat`/`lon`/`accuracyM?`/`source: "exif"` — `source: "device"` is rejected with `400 validation_error`; the uploader's current location is never accepted), `takenAt` optional ISO date-time from the image's own date (EXIF/file date; `null` = unknown, never the upload time), only the uploader's own fresh upload, and a media row can be used by at most one message or one trip photo |
+| Media uploads (`POST /media`) | images: ≤ 12 MB, JPEG/PNG/WebP; trip videos: ≤ 90 MB, MP4/MOV/WebM (sniffed by magic bytes) + a `poster` image field ≤ 4 MB (JPEG/PNG/WebP). Adapter-node needs `BODY_SIZE_LIMIT=100M` (installer/updater set it) — also under Cloudflare's 100 MB request cap |
+| Trip photos & videos | any number per trip (media rate limit applies); location optional and **EXIF GPS only** (`lat`/`lon`/`accuracyM?`/`source: "exif"` — `source: "device"` is rejected with `400 validation_error`; the uploader's current location is never accepted), `takenAt` optional ISO date-time from the image's own date (EXIF/file date; `null` = unknown, never the upload time), only the uploader's own fresh upload, and a media row can be used by at most one message or one trip photo |
 | Telemetry batch | 1–500 samples; request ≤ 256 KB |
 | `GET /messages` limit | default 50, max 100 |
 | `GET /history/photos` limit | default 100, max 200 (returns `photos` + `hasMore`) |
@@ -60,6 +61,7 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | Install reset (`POST /admin/reset` / `npm run reset`) | moves the whole `DATA_DIR` into `${BACKUP_DIR}/reset-<stamp>/data` (never deleted), then a fresh install (2 unclaimed accounts, 0 rows); `.env` untouched |
 | Invite links | single-use; TTL 1–168 h (default 24 h). `person`: only while the target account is unclaimed, one live link per account; `device`: own account only (CLI: either account) |
 | Picture `location` | `lat ∈ [-90, 90]`, `lon ∈ [-180, 180]`, `accuracyM ∈ [0, 1 000 000]` or `null`, `source ∈ exif｜device`; only allowed on `kind: "picture"` |
+| Message media | `picture` and `drawing` messages require **image** media (JPEG/PNG/WebP uploaded through `POST /media`); a trip video cannot be attached to a message (`400 validation_error`) — videos live in Trips only |
 | `GET /telemetry/locations` | ≤ 5000 samples returned (then `truncated: true`) |
 | Heartbeat interval | client sends every 60 s while visible; presence window 90 s |
 | Location sampling interval | 5 min default (server tells client via `/me` `config.locationIntervalMinutes`) |
@@ -83,7 +85,7 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | `GET /auth/invite` (public link preview) | 60 / hour / IP |
 | `POST /invites` | 10 / hour / user (both roles) |
 | `POST /messages` | 60 / min / user |
-| `POST /media` | 120 / hour / user (same bucket for message pictures and trip photos — enough for adding a batch of trip photos) |
+| `POST /media` | 120 / hour / user (same bucket for message pictures, trip photos and trip videos — enough for adding a batch at once) |
 | `POST /trips` | 30 / hour / user |
 | `PATCH /trips/{id}`, `DELETE /trips/{id}` | 300 / hour / user each |
 | `POST /trips/{id}/images` | 300 / hour / user |
@@ -182,10 +184,11 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 ---
 
 ### `TripSummary`, `TripDetail`, `TripImage`
+`imageCount` counts photos **and** videos; `videoCount` says how many of them are videos (`media.mime` starts with `video/`). `TripImage.media.thumbUrl` is the webp thumbnail or video poster; for a video `media.fullUrl` streams the original video.
 ```json
 // TripSummary (GET /trips, list items)
 { "id": "trip_…", "title": "Lisbon weekend", "kind": "duo", "createdBy": "owner",
-  "imageCount": 7, "locatedCount": 6,
+  "imageCount": 7, "videoCount": 1, "locatedCount": 6,
   "coverThumbUrl": "/api/v1/media/med_…?variant=thumb", "coverFullUrl": "/api/v1/media/med_…",
   "notesPreview": "Sun, tiles and too many pastéis. Day 1: Belém …",
   "createdAt": "2026-12-26T23:58:00.000Z", "updatedAt": "2026-12-27T00:02:11.000Z",
@@ -237,8 +240,8 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | POST | `/messages/read` | ✓ | any | Mark the other person's messages up to `upTo` as read (high-water mark) |
 | DELETE | `/messages/{seq}` | ✓ | owner or sender | Delete message (+ media if unreferenced) |
 | GET | `/history/photos` | ✓ | any | Picture **and drawing** history for the timeline + located pictures for the map (`before`, `limit`) |
-| POST | `/media` | ✓ | any | Upload image → processed WebP media |
-| GET | `/media/{id}` | ✓ | any signed-in member | Fetch `full` (default) or `thumb` variant |
+| POST | `/media` | ✓ | any | Upload an image (`file`) → processed WebP media, or a trip video (`file` + `poster`) → original video bytes + WebP poster media |
+| GET | `/media/{id}` | ✓ | any signed-in member | Fetch `full` (default) or `thumb` variant; videos stream with HTTP Range (`206`/`416`), `thumb` is the WebP poster |
 | GET | `/status` | ✓ | any | `{ self, other }` status cards + caller's unread count (`self` raw, `other` filtered by their sharing) |
 | PATCH | `/settings/sharing` | ✓ | any (own) | Update the caller's own sharing switches (both people share with each other) |
 | DELETE | `/telemetry/locations` | ✓ | any (own) | Delete the caller's own location history |
@@ -401,13 +404,19 @@ This is a **high-water mark**: opening message 42 also marks any older unread me
 Any signed-in member — the thread is shared by the pair and both people have the same delete control (either of you can delete any message). Deletes the message (cascades queued jobs) and, for media messages, deletes media files + row if unreferenced; also removes it from History. `204`; `404` if not found.
 
 ### 4.18 `POST /media`
-`multipart/form-data` with one field `file` (≤ 12 MB). Any signed-in role. The PWA downsizes before upload, but the server never trusts that.
-Pipeline: size check → sniff magic bytes (JPEG `FF D8 FF`, PNG `89 50 4E 47`, WebP `RIFF….WEBP`; **no SVG, no GIF, no HEIC**) → `sharp` decode with `limitInputPixels` (25 MP) → auto-rotate from EXIF → strip all metadata (including GPS) → resize long edge ≤ 2560 (`fit: inside`, `withoutEnlargement`) → encode WebP full (quality 82) and thumb 480 px (quality 75) → write files atomically → insert `media` row. The photo's GPS is read on the client from the original file before downscaling (see 05 §7) and, when the location toggle is on, stored on the message row — never as image metadata.
-`201 { "media": { "id": "med_…", "width": 2048, "height": 1536, "mime": "image/webp", "sizeBytes": 412345, "thumbUrl": "…", "fullUrl": "…" } }`.
-Errors: `413 payload_too_large`, `415 unsupported_media_type`, `422 image_unprocessable`, `429 rate_limited`.
+`multipart/form-data`. Any signed-in role. The kind is sniffed from the `file` bytes, never trusted from the client's content type.
+
+**Images** — one field `file` (≤ 12 MB). Pipeline: size check → sniff magic bytes (JPEG `FF D8 FF`, PNG `89 50 4E 47`, WebP `RIFF….WEBP`; **no SVG, no GIF, no HEIC**) → `sharp` decode with `limitInputPixels` (25 MP) → auto-rotate from EXIF → strip all metadata (including GPS) → resize long edge ≤ 2560 (`fit: inside`, `withoutEnlargement`) → encode WebP full (quality 82) and thumb 480 px (quality 75) → write files atomically → insert `media` row. The photo's GPS is read on the client from the original file before downscaling (see 05 §7) and, when the location toggle is on, stored on the message row — never as image metadata.
+
+**Trip videos** — field `file` (≤ 90 MB) + required field `poster` (a JPEG/PNG/WebP frame ≤ 4 MB generated from the video in the browser). `file` must be MP4 (`ftyp` with a non-audio brand), QuickTime MOV (`ftyp` major brand `qt  `) or WebM (EBML header + `webm` DocType) by magic bytes — M4A audio, Matroska `.mkv`, SVG/HTML and everything else → `415`. The server does **not** transcode or re-mux (no ffmpeg): the original video bytes are stored untouched (`<key>-full.mp4|mov|webm`, `size_bytes` = video length, `sha256` = hash of the video); the poster is re-encoded with `sharp` to WebP ≤ 1280 px (`<key>-thumb.webp`) and is the tile/pin/poster image. `mime` is `video/mp4` | `video/quicktime` | `video/webm`; `width`/`height` are the poster's. H.264/VP8/VP9/AV1 in those containers plays in all modern browsers; HEVC (iPhone `.mov`) only plays where the browser decodes it (Safari yes, many Chrome/Firefox builds no — the browser rejects undecodable videos with a clear message when generating the poster).
+
+`201 { "media": { "id": "med_…", "width": 2048, "height": 1536, "mime": "image/webp", "sizeBytes": 412345, "thumbUrl": "…", "fullUrl": "…" } }` (for a video: `mime: "video/mp4"`, `sizeBytes` = video bytes, `thumbUrl` = `?variant=thumb` poster, `fullUrl` = the video stream).
+Errors: `400 validation_error` (video without poster / no file), `413 payload_too_large` (image > 12 MB, video > 90 MB, poster > 4 MB), `415 unsupported_media_type`, `422 image_unprocessable` (corrupt image or poster), `429 rate_limited`.
 
 ### 4.19 `GET /media/{id}?variant=full|thumb`
-Auth: any signed-in member of the pair (owner's pictures appear in the partner's History, so media access is pair-wide); anonymous → `401`, unknown id → `404`. Returns bytes with `Content-Type: image/webp`, `Content-Disposition: inline`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, max-age=86400, immutable`, `ETag: "<sha256-prefix>"` (304 supported). Default `variant=full`.
+Auth: any signed-in member of the pair (owner's pictures appear in the partner's History, so media access is pair-wide); anonymous → `401`, unknown id → `404`. `Content-Disposition: inline`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, max-age=86400, immutable`, `ETag: "<sha256-prefix>"`, `304` on `If-None-Match` (full non-range requests). Default `variant=full`.
+- **Images / any `variant=thumb`:** bytes with `Content-Type: image/webp` (thumbs are always WebP, including the poster frame of a video).
+- **Videos (`variant=full` and `mime` is `video/*`):** `Content-Type` = the video mime; supports a single `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix` header → `206 Partial Content` with `Content-Range: bytes start-end/size`, `Content-Length`, `Accept-Ranges: bytes`; no range → `200` with the whole file streamed; an unsatisfiable or malformed/multi-range header → `416` with `Content-Range: bytes */size`. Byte-range streaming is required for Safari to play and seek videos. Bytes are streamed from disk (not buffered whole).
 
 ### 4.20 `GET /status` (any role)
 For either person: `{ "self": PersonStatus (own, unfiltered), "other": PersonStatus (other person, filtered by their sharing settings, see §2), "unreadCount": 2, "serverTime": "…" }`.
@@ -478,7 +487,7 @@ Request (any subset, at least one): `{ "title"?: string, "notes"?: string }` —
 Deletes the trip (cascades `trip_images`) and then deletes each photo's media files when nothing else references them. `204`. `403 forbidden` for the non-creator on a personal trip, `404 not_found` if unknown. Rate limit 300 / hour / user.
 
 ### 4.35 `POST /trips/{id}/images` (owner(s) only)
-Request: `{ "mediaId": "med_…", "location"?: { lat, lon, accuracyM?, source: "exif" } | null, "takenAt"?: ISO-8601 date-time | null }`. **Metadata comes from the image itself:** `location` must have `source: "exif"` (a `"device"` location — the uploader's current position — is rejected with `400 validation_error`), and `takenAt` is when the photo was taken (the client reads the file's EXIF date, falling back to the file date; `null`/omitted = unknown). The media must be the caller's own upload from `POST /media` and not already attached to a message (`409 conflict` "already sent in a message") or to any trip (`409 conflict` "already in a trip"); another user's upload → `400 validation_error`; an unparseable `takenAt` → `400 validation_error`. Personal trip → only the creator (`403 forbidden`); duo trip → both people. `201 { "image": TripImage }`; bumps the trip's `updated_at`. Rate limit 300 / hour / user.
+Request: `{ "mediaId": "med_…", "location"?: { lat, lon, accuracyM?, source: "exif" } | null, "takenAt"?: ISO-8601 date-time | null }`. **Metadata comes from the image itself:** `location` must have `source: "exif"` (a `"device"` location — the uploader's current position — is rejected with `400 validation_error`), and `takenAt` is when the photo was taken (the client reads the file's EXIF date, falling back to the file date; `null`/omitted = unknown). The media must be the caller's own upload from `POST /media` and not already attached to a message (`409 conflict` "already sent in a message") or to any trip (`409 conflict` "already in a trip"); another user's upload → `400 validation_error`; an unparseable `takenAt` → `400 validation_error`. The media may be a processed image or a trip video (videos never carry a location: `location` is omitted/null and they always count in "N images with no geo-tag"; `takenAt` for a video is the browser-read recording date or `null`). Personal trip → only the creator (`403 forbidden`); duo trip → both people. `201 { "image": TripImage }`; bumps the trip's `updated_at`. Rate limit 300 / hour / user.
 
 ### 4.36 `DELETE /trips/{id}/images/{imageId}` (owner(s) only)
 Removes the photo from the trip (owner(s): creator on a personal trip, either person on a duo trip), bumps `updated_at`, deletes the media row + files when no message or trip photo references them anymore. `204`. `403 forbidden` / `404 not_found`. Rate limit 300 / hour / user.

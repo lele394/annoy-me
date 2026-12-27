@@ -1,0 +1,63 @@
+// Shared helpers for media kinds (photos vs videos) — safe on the client and the server.
+
+/** True for video media (MP4 / MOV / WebM); trip videos are stored with their video mime type. */
+export function isVideoMime(mime: string | null | undefined): boolean {
+	return typeof mime === 'string' && mime.toLowerCase().startsWith('video/');
+}
+
+/** "photo" or "video" for a media mime type. */
+export function mediaNoun(mime: string | null | undefined): 'photo' | 'video' {
+	return isVideoMime(mime) ? 'video' : 'photo';
+}
+
+/** File extension for a video mime type ("mp4" | "mov" | "webm"). */
+export function videoExtension(mime: string | null | undefined): 'mp4' | 'mov' | 'webm' {
+	const value = (mime ?? '').toLowerCase();
+	if (value === 'video/quicktime') return 'mov';
+	if (value === 'video/webm') return 'webm';
+	return 'mp4';
+}
+
+/**
+ * Parse a single `Range: bytes=…` header against a file size.
+ * Returns null (no usable range header), `{ start, end }` (inclusive), or `'invalid'` (416).
+ */
+export function parseByteRange(
+	header: string | null,
+	size: number
+): { start: number; end: number } | 'invalid' | null {
+	if (!header) return null;
+	const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+	if (!match) return 'invalid';
+	const [, rawStart, rawEnd] = match;
+	if (rawStart === '' && rawEnd === '') return 'invalid';
+	let start: number;
+	let end: number;
+	if (rawStart === '') {
+		const suffix = Number(rawEnd);
+		if (!Number.isFinite(suffix) || suffix <= 0) return 'invalid';
+		start = Math.max(0, size - suffix);
+		end = size - 1;
+	} else {
+		start = Number(rawStart);
+		end = rawEnd === '' ? size - 1 : Number(rawEnd);
+	}
+	if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) return 'invalid';
+	return { start, end: Math.min(end, size - 1) };
+}
+
+/**
+ * Natural count label for a trip's photos + videos:
+ *   3 photos · 0 videos → "3 photos"
+ *   0 photos · 2 videos → "2 videos"
+ *   4 photos · 1 video  → "4 photos · 1 video"
+ */
+export function mediaCountLabel(total: number, videos: number): string {
+	const count = Math.max(0, Math.round(total));
+	const videoCount = Math.min(count, Math.max(0, Math.round(videos)));
+	if (count === 0) return '0 photos';
+	if (videoCount === 0) return `${count} photo${count === 1 ? '' : 's'}`;
+	const photos = count - videoCount;
+	if (photos === 0) return `${videoCount} video${videoCount === 1 ? '' : 's'}`;
+	return `${photos} photo${photos === 1 ? '' : 's'} · ${videoCount} video${videoCount === 1 ? '' : 's'}`;
+}

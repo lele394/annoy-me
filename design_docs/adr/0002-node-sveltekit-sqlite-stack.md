@@ -29,7 +29,7 @@ The original chat proposed Python + FastAPI, SQLite, Kotlin, SvelteKit-or-React.
 
 **Negative / accepted costs**
 - Tied to the SvelteKit ecosystem; framework majors move fast. Mitigation: few dependencies, M0 verifies APIs against installed versions, no PWA plugin layer.
-- `adapter-node`'s `BODY_SIZE_LIMIT` defaults to 512 KB — must be raised (`13M`) for uploads.
+- `adapter-node`'s `BODY_SIZE_LIMIT` defaults to 512 KB — must be raised (`100M`: 12 MB images + trip videos up to 90 MB, under Cloudflare's 100 MB request cap).
 - Sync `DatabaseSync` blocks the event loop during queries; acceptable at this scale (all queries indexed, tiny data). Long-running jobs (push sends, image processing) are async I/O.
 - No ORM means hand-written SQL and mapping; kept manageable with a few repo modules.
 - `sharp` ships native binaries; verify the prebuilt binary for Node 26 on the dev and deploy OS at M0 (fallback: `@napi-rs/image`).
