@@ -3,7 +3,9 @@ import { newId } from '../ids';
 import { ApiError } from '../http';
 import { deleteMediaIfUnreferenced, getMediaRow, mediaApiFromRow } from './media';
 import type { AuthContext } from './auth';
+import type { LikeFilter } from '#lib/shared/likes.ts';
 import type {
+	Likes,
 	PhotoLocation,
 	Role,
 	TripDetail,
@@ -49,6 +51,20 @@ interface TripImageRow {
 	taken_at: number | null;
 	created_at: number;
 	favorited_at: number | null;
+	owner_favorited_at: number | null;
+	partner_favorited_at: number | null;
+}
+
+/** Like timestamp column for a role. */
+export function tripImageLikeColumn(role: Role): 'owner_favorited_at' | 'partner_favorited_at' {
+	return role === 'owner' ? 'owner_favorited_at' : 'partner_favorited_at';
+}
+
+function tripImageLikes(row: TripImageRow): Likes {
+	return {
+		owner: row.owner_favorited_at !== null,
+		partner: row.partner_favorited_at !== null
+	};
 }
 
 const SELECT_TRIP = `SELECT t.id, t.title, t.kind, t.created_by, u.role AS created_by_role, t.notes, t.created_at, t.updated_at
@@ -88,7 +104,7 @@ function previewOf(notes: string): string {
 	return flat.length > NOTES_PREVIEW_MAX ? `${flat.slice(0, NOTES_PREVIEW_MAX - 1).trimEnd()}…` : flat;
 }
 
-function rowToImage(row: TripImageRow): TripImage {
+function rowToImage(row: TripImageRow, viewerRole: Role = 'owner'): TripImage {
 	const mediaRow = getMediaRow(row.media_id);
 	if (!mediaRow) throw new ApiError(404, 'not_found', 'That photo could not be found.');
 	// Trip photos only ever carry the location from the image's own GPS tags (EXIF).
@@ -96,6 +112,7 @@ function rowToImage(row: TripImageRow): TripImage {
 	if (row.lat !== null && row.lon !== null && row.location_source === 'exif') {
 		location = { lat: row.lat, lon: row.lon, accuracyM: row.accuracy_m, source: 'exif' };
 	}
+	const likes = tripImageLikes(row);
 	return {
 		id: row.id,
 		tripId: row.trip_id,
@@ -104,16 +121,18 @@ function rowToImage(row: TripImageRow): TripImage {
 		location,
 		takenAt: row.taken_at !== null ? iso(row.taken_at) : null,
 		createdAt: iso(row.created_at),
-		favorite: row.favorited_at !== null
+		favorite: viewerRole === 'owner' ? likes.owner : likes.partner,
+		likes
 	};
 }
 
 const SELECT_TRIP_IMAGE = `SELECT ti.id, ti.trip_id, ti.media_id, ti.added_by, u.role AS added_by_role,
-	        ti.lat, ti.lon, ti.accuracy_m, ti.location_source, ti.taken_at, ti.created_at, ti.favorited_at
+	        ti.lat, ti.lon, ti.accuracy_m, ti.location_source, ti.taken_at, ti.created_at, ti.favorited_at,
+	        ti.owner_favorited_at, ti.partner_favorited_at
 	 FROM trip_images ti JOIN users u ON u.id = ti.added_by`;
 
 /** Photos in taken order, oldest first; photos with an unknown taken date come last. */
-function listTripImages(tripId: string): TripImage[] {
+function listTripImages(tripId: string, viewerRole: Role): TripImage[] {
 	const rows = db()
 		.prepare(
 			`${SELECT_TRIP_IMAGE}
@@ -121,7 +140,7 @@ function listTripImages(tripId: string): TripImage[] {
 			 ORDER BY (ti.taken_at IS NULL) ASC, ti.taken_at ASC, ti.created_at ASC, ti.rowid ASC`
 		)
 		.all(tripId) as unknown as TripImageRow[];
-	return rows.map(rowToImage);
+	return rows.map((row) => rowToImage(row, viewerRole));
 }
 
 function summaryBase(row: TripRow, auth: AuthContext) {
@@ -184,7 +203,7 @@ export function listTrips(auth: AuthContext): TripSummary[] {
 /** One trip with its photos (oldest taken first, unknown dates last). Any signed-in member may view it. */
 export function getTrip(auth: AuthContext, id: string): TripDetail {
 	const row = requireTrip(id);
-	const images = listTripImages(id);
+	const images = listTripImages(id, auth.user.role);
 	// Cover = the photo taken latest (images without a taken date never outrank dated ones;
 	// if none has a date, fall back to the one added last).
 	let newest: TripImage | null = null;
@@ -363,13 +382,15 @@ export function addTripImage(auth: AuthContext, tripId: string, input: AddTripIm
 		database.prepare('UPDATE trips SET updated_at = ? WHERE id = ?').run(now, tripId);
 	});
 	const row = db().prepare(`${SELECT_TRIP_IMAGE} WHERE ti.id = ?`).get(id) as unknown as TripImageRow;
-	return rowToImage(row);
+	return rowToImage(row, auth.user.role);
 }
 
 /**
- * Heart / unheart one trip photo or video. Favorites are shared pair state: either signed-in
- * member can heart or unheart any item of any trip they can see (personal trips included — it
- * does not edit the trip's content or ownership). Keeps the first heart time when already set.
+ * Like / unlike one trip photo or video for the signed-in caller. Each person has their own like
+ * timestamp (`owner_favorited_at` / `partner_favorited_at`): any signed-in member can like or
+ * unlike any item of any trip they can see (personal trips included — it does not edit the trip's
+ * content or ownership, and never changes the other person's like). Re-liking keeps the first like
+ * time for that person.
  */
 export function setTripImageFavorite(
 	auth: AuthContext,
@@ -377,16 +398,16 @@ export function setTripImageFavorite(
 	imageId: string,
 	favorite: boolean
 ): TripImage {
-	void auth;
 	requireTrip(tripId);
+	const column = tripImageLikeColumn(auth.user.role);
 	const row = db()
-		.prepare('SELECT id, favorited_at FROM trip_images WHERE id = ? AND trip_id = ?')
-		.get(imageId, tripId) as { id: string; favorited_at: number | null } | undefined;
+		.prepare(`SELECT id, ${column} AS liked_at FROM trip_images WHERE id = ? AND trip_id = ?`)
+		.get(imageId, tripId) as { id: string; liked_at: number | null } | undefined;
 	if (!row) throw new ApiError(404, 'not_found', 'That photo could not be found.');
-	const next = favorite ? (row.favorited_at ?? Date.now()) : null;
-	db().prepare('UPDATE trip_images SET favorited_at = ? WHERE id = ?').run(next, imageId);
+	const next = favorite ? (row.liked_at ?? Date.now()) : null;
+	db().prepare(`UPDATE trip_images SET ${column} = ? WHERE id = ?`).run(next, imageId);
 	const updated = db().prepare(`${SELECT_TRIP_IMAGE} WHERE ti.id = ?`).get(imageId) as unknown as TripImageRow;
-	return rowToImage(updated);
+	return rowToImage(updated, auth.user.role);
 }
 
 interface TripHistoryRow extends TripImageRow {
@@ -399,7 +420,11 @@ export interface TripHistoryQuery {
 	limit?: number;
 	/** Cursor from the previous page's `nextCursor` (older items only). */
 	before?: string | null;
-	/** Only hearted trip media (the timeline's Favorites filter). */
+	/** Caller's role (decides `favorite` and the me/other like filter columns). Defaults to owner. */
+	viewerRole?: Role;
+	/** Filter to items liked by the caller (`me`), the other person (`other`) or both. */
+	likedBy?: LikeFilter | null;
+	/** Legacy alias for `likedBy: 'me'` (the old Favorites filter, now "Liked by you"). */
 	favoritesOnly?: boolean;
 }
 
@@ -437,8 +462,15 @@ export function parseTripHistoryCursor(
  */
 export function listTripMediaForHistoryPage(query: TripHistoryQuery = {}): TripHistoryPage {
 	const limit = Math.min(200, Math.max(1, Math.round(query.limit ?? 50)));
-	const favoritesOnly = query.favoritesOnly === true;
-	const favClause = favoritesOnly ? ' AND ti.favorited_at IS NOT NULL' : '';
+	const viewerRole: Role = query.viewerRole ?? 'owner';
+	const otherRole: Role = viewerRole === 'owner' ? 'partner' : 'owner';
+	const filter: LikeFilter | null = query.likedBy ?? (query.favoritesOnly ? 'me' : null);
+	let favClause = '';
+	if (filter === 'me') favClause = ` AND ti.${tripImageLikeColumn(viewerRole)} IS NOT NULL`;
+	else if (filter === 'other') favClause = ` AND ti.${tripImageLikeColumn(otherRole)} IS NOT NULL`;
+	else if (filter === 'both') {
+		favClause = ' AND ti.owner_favorited_at IS NOT NULL AND ti.partner_favorited_at IS NOT NULL';
+	}
 	let cursorClause = '';
 	let cursorParams: Array<number | string> = [];
 	if (query.before) {
@@ -454,6 +486,7 @@ export function listTripMediaForHistoryPage(query: TripHistoryQuery = {}): TripH
 		.prepare(
 			`SELECT ti.id, ti.trip_id, ti.media_id, ti.added_by, u.role AS added_by_role,
 			        ti.lat, ti.lon, ti.accuracy_m, ti.location_source, ti.taken_at, ti.created_at, ti.favorited_at,
+			        ti.owner_favorited_at, ti.partner_favorited_at,
 			        t.title AS trip_title, t.kind AS trip_kind
 			 FROM trip_images ti
 			 JOIN trips t ON t.id = ti.trip_id
@@ -465,7 +498,7 @@ export function listTripMediaForHistoryPage(query: TripHistoryQuery = {}): TripH
 		.all(...cursorParams, limit + 1) as unknown as TripHistoryRow[];
 	const hasMore = rows.length > limit;
 	const items = rows.slice(0, limit).map((row) => ({
-		...rowToImage(row),
+		...rowToImage(row, viewerRole),
 		tripTitle: row.trip_title,
 		tripKind: row.trip_kind
 	}));
@@ -480,8 +513,11 @@ export function listTripMediaForHistoryPage(query: TripHistoryQuery = {}): TripH
  * Every photo and video added to any trip, newest taken first (capped at `limit`, default 500).
  * Convenience wrapper around `listTripMediaForHistoryPage` for callers that want a plain list.
  */
-export function listTripMediaForHistory(limit = 500): TripHistoryItem[] {
-	return listTripMediaForHistoryPage({ limit: Math.min(200, Math.max(1, Math.round(limit))) }).items;
+export function listTripMediaForHistory(limit = 500, viewerRole: Role = 'owner'): TripHistoryItem[] {
+	return listTripMediaForHistoryPage({
+		limit: Math.min(200, Math.max(1, Math.round(limit))),
+		viewerRole
+	}).items;
 }
 
 /** Remove one photo from a trip (owner(s) only) and delete the file when nothing else uses it. */

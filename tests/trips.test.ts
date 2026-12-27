@@ -435,7 +435,7 @@ describe('trips', () => {
 		);
 	});
 
-	it('hearts trip photos/videos (shared favorite) and lists trip media for the timeline', async () => {
+	it('tracks per-person likes on trip media and lists who liked each item', async () => {
 		const trip = trips.createTrip(owner, { title: 'Fav trip', kind: 'personal' });
 		const otherTrip = trips.createTrip(owner, { title: 'Other fav trip', kind: 'duo' });
 		const m1 = await upload(OWNER);
@@ -447,44 +447,123 @@ describe('trips', () => {
 		const m2 = await upload(OWNER);
 		const img2 = trips.addTripImage(owner, otherTrip.id, { mediaId: m2, takenAt: '2026-04-05T10:00:00.000Z' });
 		expect(img1.favorite).toBe(false);
+		expect(img1.likes).toEqual({ owner: false, partner: false });
 		expect(img2.favorite).toBe(false);
+		expect(img2.likes).toEqual({ owner: false, partner: false });
 
-		// Even the non-owner of a personal trip can heart its photo — favorites are shared pair state.
-		const fav = trips.setTripImageFavorite(partner, trip.id, img1.id, true);
-		expect(fav.favorite).toBe(true);
-		expect(trips.getTrip(owner, trip.id).images.find((i) => i.id === img1.id)?.favorite).toBe(true);
-		expect(trips.getTrip(partner, trip.id).images.find((i) => i.id === img1.id)?.favorite).toBe(true);
+		// Even the non-owner of a personal trip can like its photo — for themselves only.
+		const partnerLikes = trips.setTripImageFavorite(partner, trip.id, img1.id, true);
+		expect(partnerLikes.favorite).toBe(true);
+		expect(partnerLikes.likes).toEqual({ owner: false, partner: true });
+		const asOwner = trips.getTrip(owner, trip.id).images.find((i) => i.id === img1.id)!;
+		expect(asOwner.favorite).toBe(false); // owner has not liked it
+		expect(asOwner.likes).toEqual({ owner: false, partner: true }); // but sees partner's like
+		const asPartner = trips.getTrip(partner, trip.id).images.find((i) => i.id === img1.id)!;
+		expect(asPartner.favorite).toBe(true);
+		expect(asPartner.likes).toEqual({ owner: false, partner: true });
 
-		// Timeline media list: every trip's items, newest taken first, with trip title/kind + favorite.
-		const items = trips.listTripMediaForHistory();
-		const a = items.find((i) => i.id === img1.id)!;
-		const b = items.find((i) => i.id === img2.id)!;
+		// Owner likes the second photo → owner-only like.
+		const ownerLikes = trips.setTripImageFavorite(owner, otherTrip.id, img2.id, true);
+		expect(ownerLikes.favorite).toBe(true);
+		expect(ownerLikes.likes).toEqual({ owner: true, partner: false });
+		expect(trips.getTrip(partner, otherTrip.id).images.find((i) => i.id === img2.id)).toMatchObject({
+			favorite: false,
+			likes: { owner: true, partner: false }
+		});
+
+		// Timeline media list: every trip's items, newest taken first, trip title/kind + both likes
+		// and the caller's own favorite flag.
+		const itemsOwner = trips.listTripMediaForHistory(500, 'owner');
+		const a = itemsOwner.find((i) => i.id === img1.id)!;
+		const b = itemsOwner.find((i) => i.id === img2.id)!;
 		expect(a).toMatchObject({
 			tripTitle: 'Fav trip',
 			tripKind: 'personal',
-			favorite: true,
+			favorite: false,
+			likes: { owner: false, partner: true },
 			media: { mime: 'image/jpeg' },
 			location: { lat: 48.85, lon: 2.35, accuracyM: null, source: 'exif' }
 		});
 		expect(b).toMatchObject({
 			tripTitle: 'Other fav trip',
 			tripKind: 'duo',
-			favorite: false,
+			favorite: true,
+			likes: { owner: true, partner: false },
 			location: null,
 			takenAt: '2026-04-05T10:00:00.000Z'
 		});
-		expect(items.indexOf(b)).toBeLessThan(items.indexOf(a));
+		expect(itemsOwner.indexOf(b)).toBeLessThan(itemsOwner.indexOf(a));
+		const itemsPartner = trips.listTripMediaForHistory(500, 'partner');
+		expect(itemsPartner.find((i) => i.id === img1.id)).toMatchObject({
+			favorite: true,
+			likes: { owner: false, partner: true }
+		});
+		expect(itemsPartner.find((i) => i.id === img2.id)).toMatchObject({
+			favorite: false,
+			likes: { owner: true, partner: false }
+		});
 
-		// Unheart; the list reflects it.
-		expect(trips.setTripImageFavorite(owner, trip.id, img1.id, false).favorite).toBe(false);
-		expect(trips.listTripMediaForHistory().find((i) => i.id === img1.id)?.favorite).toBe(false);
+		// Filters (viewer = owner): me → img2, other (partner) → img1, both → none yet.
+		const idsFor = (viewerRole: 'owner' | 'partner', likedBy: 'me' | 'other' | 'both'): string[] => {
+			const ids: string[] = [];
+			let cursor: string | null = null;
+			for (let i = 0; i < 20; i += 1) {
+				const page = trips.listTripMediaForHistoryPage({
+					limit: 50,
+					before: cursor,
+					viewerRole,
+					likedBy
+				});
+				ids.push(...page.items.map((item) => item.id));
+				if (!page.nextCursor) break;
+				cursor = page.nextCursor;
+			}
+			return ids;
+		};
+		expect(idsFor('owner', 'me')).toContain(img2.id);
+		expect(idsFor('owner', 'me')).not.toContain(img1.id);
+		expect(idsFor('owner', 'other')).toContain(img1.id);
+		expect(idsFor('owner', 'other')).not.toContain(img2.id);
+		expect(idsFor('owner', 'both')).not.toContain(img1.id);
+		expect(idsFor('owner', 'both')).not.toContain(img2.id);
+		expect(idsFor('partner', 'me')).toContain(img1.id);
+		expect(idsFor('partner', 'me')).not.toContain(img2.id);
+		expect(idsFor('partner', 'other')).toContain(img2.id);
+		expect(idsFor('partner', 'other')).not.toContain(img1.id);
+
+		// Owner also likes img1 → now liked by both.
+		const both = trips.setTripImageFavorite(owner, trip.id, img1.id, true);
+		expect(both.favorite).toBe(true);
+		expect(both.likes).toEqual({ owner: true, partner: true });
+		expect(idsFor('owner', 'both')).toContain(img1.id);
+		expect(idsFor('owner', 'both')).not.toContain(img2.id);
+		expect(idsFor('partner', 'both')).toContain(img1.id);
+		expect(idsFor('owner', 'me')).toContain(img1.id);
+		expect(idsFor('owner', 'me')).toContain(img2.id);
+		expect(idsFor('owner', 'other')).toContain(img1.id);
+		expect(idsFor('partner', 'other')).toContain(img1.id);
+		expect(idsFor('partner', 'other')).toContain(img2.id);
+		// Legacy favoritesOnly alias = likedBy "me".
+		const legacy = trips.listTripMediaForHistoryPage({ limit: 100, viewerRole: 'owner', favoritesOnly: true });
+		expect(legacy.items.map((item) => item.id)).toEqual(expect.arrayContaining([img1.id, img2.id]));
+
+		// Owner unlikes img1: partner's like stays, owner's is gone; no longer liked by both.
+		const unliked = trips.setTripImageFavorite(owner, trip.id, img1.id, false);
+		expect(unliked.favorite).toBe(false);
+		expect(unliked.likes).toEqual({ owner: false, partner: true });
+		expect(trips.getTrip(partner, trip.id).images.find((i) => i.id === img1.id)).toMatchObject({
+			favorite: true,
+			likes: { owner: false, partner: true }
+		});
+		expect(idsFor('owner', 'both')).not.toContain(img1.id);
+		expect(idsFor('partner', 'both')).not.toContain(img1.id);
 
 		// Unknown trip / image in another trip → 404.
 		expectApiError(() => trips.setTripImageFavorite(owner, 'trip_missing', img1.id, true), 404, 'not_found');
 		expectApiError(() => trips.setTripImageFavorite(owner, otherTrip.id, img1.id, true), 404, 'not_found');
 	});
 
-	it('pages trip media for the timeline with a keyset cursor and filters favorites', async () => {
+	it('pages trip media for the timeline with a keyset cursor and per-person like filters', async () => {
 		const trip = trips.createTrip(owner, { title: 'Paged trip', kind: 'duo' });
 		const added: Array<{ id: string; takenAt: string }> = [];
 		// Six dated items with distinct taken dates, added in a shuffled order.
@@ -500,19 +579,19 @@ describe('trips', () => {
 			const image = trips.addTripImage(owner, trip.id, { mediaId: await upload(OWNER), takenAt });
 			added.push({ id: image.id, takenAt });
 		}
-		// Heart two of them: March 2 and March 5.
+		// Partner likes March 2; owner likes March 5 (each like is per person).
 		const fav1 = added.find((item) => item.takenAt.startsWith('2026-03-02'))!;
 		const fav2 = added.find((item) => item.takenAt.startsWith('2026-03-05'))!;
 		trips.setTripImageFavorite(partner, trip.id, fav1.id, true);
 		trips.setTripImageFavorite(owner, trip.id, fav2.id, true);
 
 		// Walk every page (4 per page) using the keyset cursor: no overlaps, no gaps, newest first.
-		const walked: Array<{ id: string; takenAt: string | null; createdAt: string; fav: boolean }> = [];
+		const walked: Array<{ id: string; takenAt: string | null; createdAt: string; fav: boolean; likes: { owner: boolean; partner: boolean } }> = [];
 		let cursor: string | null = null;
 		let pages = 0;
 		let sawHasMore = false;
 		do {
-			const page = trips.listTripMediaForHistoryPage({ limit: 4, before: cursor });
+			const page = trips.listTripMediaForHistoryPage({ limit: 4, before: cursor, viewerRole: 'owner' });
 			pages += 1;
 			expect(page.items.length).toBeLessThanOrEqual(4);
 			if (page.nextCursor !== null) {
@@ -527,7 +606,8 @@ describe('trips', () => {
 					id: item.id,
 					takenAt: item.takenAt,
 					createdAt: item.createdAt,
-					fav: item.favorite
+					fav: item.favorite,
+					likes: item.likes
 				}))
 			);
 			cursor = page.nextCursor;
@@ -550,7 +630,7 @@ describe('trips', () => {
 			expect(ordered, `${i}: ${walked[i - 1].id} before ${walked[i].id}`).toBe(true);
 		}
 		expect(new Set(walked.map((item) => item.id)).size).toBe(walked.length);
-		// Our six items all appear, in descending taken order.
+		// Our six items all appear, in descending taken order, with the right per-person likes.
 		const ours = walked.filter((item) => added.some((entry) => entry.id === item.id));
 		expect(ours.map((item) => item.takenAt)).toEqual([
 			'2026-03-06T10:00:00.000Z',
@@ -560,28 +640,70 @@ describe('trips', () => {
 			'2026-03-02T10:00:00.000Z',
 			'2026-03-01T10:00:00.000Z'
 		]);
-		expect(ours.filter((item) => item.fav).map((item) => item.id).sort()).toEqual(
-			[fav1.id, fav2.id].sort()
-		);
-
-		// Favorites filter: only the two hearted items, newest first, paged the same way.
-		const favPage1 = trips.listTripMediaForHistoryPage({ limit: 1, favoritesOnly: true });
-		expect(favPage1.items).toHaveLength(1);
-		expect(favPage1.items[0].id).toBe(fav2.id);
-		expect(favPage1.hasMore).toBe(true);
-		expect(favPage1.nextCursor).toBe(trips.tripHistoryCursor(favPage1.items[0]));
-		const favPage2 = trips.listTripMediaForHistoryPage({
-			limit: 1,
-			before: favPage1.nextCursor,
-			favoritesOnly: true
+		expect(ours.find((item) => item.id === fav1.id)).toMatchObject({
+			fav: false, // owner's own like
+			likes: { owner: false, partner: true }
 		});
-		expect(favPage2.items.map((item) => item.id)).toEqual([fav1.id]);
-		expect(favPage2.hasMore).toBe(false);
-		expect(favPage2.nextCursor).toBeNull();
-		expect(favPage2.items[0].favorite).toBe(true);
+		expect(ours.find((item) => item.id === fav2.id)).toMatchObject({
+			fav: true,
+			likes: { owner: true, partner: false }
+		});
+		expect(ours.filter((item) => item.fav).map((item) => item.id)).toEqual([fav2.id]);
 
-		// Wrapper still returns a plain newest-first list (default 50, cap 200).
-		expect(trips.listTripMediaForHistory(3)).toHaveLength(3);
+		// Helper: collect every id for one like filter/viewer.
+		const walkFilter = (viewerRole: 'owner' | 'partner', likedBy: 'me' | 'other' | 'both'): string[] => {
+			const ids: string[] = [];
+			let c: string | null = null;
+			for (let i = 0; i < 50; i += 1) {
+				const page = trips.listTripMediaForHistoryPage({ limit: 3, before: c, viewerRole, likedBy });
+				for (const item of page.items) {
+					// every returned item really matches the filter for that viewer
+					const own = viewerRole === 'owner' ? item.likes.owner : item.likes.partner;
+					const other = viewerRole === 'owner' ? item.likes.partner : item.likes.owner;
+					if (likedBy === 'me') expect(own).toBe(true);
+					else if (likedBy === 'other') expect(other).toBe(true);
+					else expect(own && other).toBe(true);
+					expect(item.favorite).toBe(own);
+					ids.push(item.id);
+				}
+				if (!page.nextCursor) break;
+				c = page.nextCursor;
+			}
+			expect(new Set(ids).size).toBe(ids.length);
+			return ids;
+		};
+		const ownerMe = walkFilter('owner', 'me');
+		expect(ownerMe).toContain(fav2.id);
+		expect(ownerMe).not.toContain(fav1.id);
+		const ownerOther = walkFilter('owner', 'other');
+		expect(ownerOther).toContain(fav1.id);
+		expect(ownerOther).not.toContain(fav2.id);
+		const ownerBoth = walkFilter('owner', 'both');
+		expect(ownerBoth).not.toContain(fav1.id);
+		expect(ownerBoth).not.toContain(fav2.id);
+		const partnerMe = walkFilter('partner', 'me');
+		expect(partnerMe).toContain(fav1.id);
+		expect(partnerMe).not.toContain(fav2.id);
+		const partnerOther = walkFilter('partner', 'other');
+		expect(partnerOther).toContain(fav2.id);
+		expect(partnerOther).not.toContain(fav1.id);
+
+		// Partner also likes March 5 → fav2 is liked by both; only items liked by both show in the
+		// intersection filter, paged the same way.
+		trips.setTripImageFavorite(partner, trip.id, fav2.id, true);
+		const ownerBoth2 = walkFilter('owner', 'both');
+		expect(ownerBoth2).toContain(fav2.id);
+		expect(ownerBoth2).not.toContain(fav1.id);
+		const partnerBoth2 = walkFilter('partner', 'both');
+		expect(partnerBoth2).toContain(fav2.id);
+		expect(partnerBoth2).not.toContain(fav1.id);
+		const favPage = trips.listTripMediaForHistoryPage({ limit: 100, viewerRole: 'owner', likedBy: 'both' });
+		const favItem = favPage.items.find((item) => item.id === fav2.id)!;
+		expect(favItem).toMatchObject({ favorite: true, likes: { owner: true, partner: true } });
+		expect(favPage.items.every((item) => item.likes.owner && item.likes.partner)).toBe(true);
+
+		// Wrapper still returns a plain newest-first list (default 50, cap 200) with the viewer's favorites.
+		expect(trips.listTripMediaForHistory(3, 'owner')).toHaveLength(3);
 		// Invalid cursors are rejected with 400 validation_error.
 		expectApiError(
 			() => trips.listTripMediaForHistoryPage({ before: 'not-a-cursor' }),

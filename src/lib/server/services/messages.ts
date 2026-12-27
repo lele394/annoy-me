@@ -2,7 +2,9 @@ import { config } from '../config';
 import { db, tx, type Db } from '../db';
 import { ApiError } from '../http';
 import { LIMITS } from '#lib/shared/constants.ts';
+import type { LikeFilter } from '#lib/shared/likes.ts';
 import type {
+	Likes,
 	Message,
 	MessageKind,
 	MessagesResponse,
@@ -55,6 +57,8 @@ interface MessageRow {
 	created_at: number;
 	read_at: number | null;
 	favorited_at: number | null;
+	owner_favorited_at: number | null;
+	partner_favorited_at: number | null;
 	photo_lat: number | null;
 	photo_lon: number | null;
 	photo_accuracy_m: number | null;
@@ -64,8 +68,21 @@ interface MessageRow {
 const SELECT_MESSAGE = `
 	SELECT m.seq, m.client_id, m.sender_id, u.role AS sender_role, m.kind, m.body,
 	       m.media_id, m.preview, m.created_at, m.read_at, m.favorited_at,
+	       m.owner_favorited_at, m.partner_favorited_at,
 	       m.photo_lat, m.photo_lon, m.photo_accuracy_m, m.photo_location_source
 	FROM messages m JOIN users u ON u.id = m.sender_id`;
+
+/** Like timestamp column for a role. */
+export function messageLikeColumn(role: Role): 'owner_favorited_at' | 'partner_favorited_at' {
+	return role === 'owner' ? 'owner_favorited_at' : 'partner_favorited_at';
+}
+
+function messageLikes(row: MessageRow): Likes {
+	return {
+		owner: row.owner_favorited_at !== null,
+		partner: row.partner_favorited_at !== null
+	};
+}
 
 function rowToLocation(row: MessageRow): PhotoLocation | null {
 	if (row.photo_lat === null || row.photo_lon === null) return null;
@@ -77,12 +94,13 @@ function rowToLocation(row: MessageRow): PhotoLocation | null {
 	};
 }
 
-function rowToMessage(row: MessageRow): Message {
+function rowToMessage(row: MessageRow, viewerRole: Role): Message {
 	let media = null;
 	if (row.media_id) {
 		const mediaRow = getMediaRow(row.media_id);
 		if (mediaRow) media = mediaApiFromRow(mediaRow);
 	}
+	const likes = messageLikes(row);
 	return {
 		seq: row.seq,
 		clientId: row.client_id,
@@ -94,7 +112,8 @@ function rowToMessage(row: MessageRow): Message {
 		createdAt: new Date(row.created_at).toISOString(),
 		readAt: row.read_at !== null ? new Date(row.read_at).toISOString() : null,
 		location: rowToLocation(row),
-		favorite: row.favorited_at !== null
+		favorite: viewerRole === 'owner' ? likes.owner : likes.partner,
+		likes
 	};
 }
 
@@ -153,7 +172,7 @@ export function listMessages(auth: AuthContext, query: MessageListQuery): Messag
 		rows = rows.slice(0, limit).reverse();
 	}
 	return {
-		messages: rows.map(rowToMessage),
+		messages: rows.map((row) => rowToMessage(row, auth.user.role)),
 		hasMore,
 		latestSeq: latestSeq(),
 		unreadCount: getUnreadCount(auth.user.id),
@@ -162,9 +181,8 @@ export function listMessages(auth: AuthContext, query: MessageListQuery): Messag
 }
 
 export function getMessageFor(auth: AuthContext, seq: number): Message | null {
-	void auth;
 	const row = getMessageRow(seq);
-	return row ? rowToMessage(row) : null;
+	return row ? rowToMessage(row, auth.user.role) : null;
 }
 
 export interface CreateMessageInput {
@@ -277,7 +295,7 @@ export function createMessage(auth: AuthContext, input: CreateMessageInput): Cre
 		if (existing.sender_id !== auth.user.id) {
 			throw new ApiError(409, 'conflict', 'That request id was already used.');
 		}
-		return { message: rowToMessage(existing), replayed: true };
+		return { message: rowToMessage(existing, auth.user.role), replayed: true };
 	}
 
 	const validated = validateMessageInput(auth, input);
@@ -323,7 +341,7 @@ export function createMessage(auth: AuthContext, input: CreateMessageInput): Cre
 		});
 		const row = getMessageRow(seq);
 		if (!row) throw new ApiError(500, 'internal_error', 'Message was not stored');
-		return { message: rowToMessage(row), replayed: false };
+		return { message: rowToMessage(row, auth.user.role), replayed: false };
 	} catch (err) {
 		// Concurrent replay of the same clientId: return the stored message.
 		const message = (err as Error).message ?? '';
@@ -332,7 +350,7 @@ export function createMessage(auth: AuthContext, input: CreateMessageInput): Cre
 				.prepare(`${SELECT_MESSAGE} WHERE m.client_id = ?`)
 				.get(input.clientId) as MessageRow | undefined;
 			if (raced && raced.sender_id === auth.user.id) {
-				return { message: rowToMessage(raced), replayed: true };
+				return { message: rowToMessage(raced, auth.user.role), replayed: true };
 			}
 			throw new ApiError(409, 'conflict', 'That request id was already used.');
 		}
@@ -367,53 +385,67 @@ export async function deleteMessage(auth: AuthContext, seq: number): Promise<voi
 }
 
 /**
- * Heart / unheart a picture or drawing message. Favorites are shared pair state: either signed-in
- * member can heart or unheart any picture/drawing (the other kinds — quiet notes, notifications —
- * have no media and cannot be favorited). Keeping the first heart time when it is already set
- * makes repeated hearts idempotent.
+ * Like / unlike a picture or drawing message for the signed-in caller. Each person has their own
+ * like timestamp (`owner_favorited_at` / `partner_favorited_at`): either signed-in member can like
+ * or unlike any picture/drawing for themselves (the other person's like is never changed; quiet
+ * notes/notifications cannot be liked). Re-liking keeps the first like time for that person.
  */
 export function setMessageFavorite(auth: AuthContext, seq: number, favorite: boolean): Message {
-	void auth;
 	const row = getMessageRow(seq);
 	if (!row) throw new ApiError(404, 'not_found', 'Message not found.');
 	if (row.kind !== 'picture' && row.kind !== 'drawing') {
-		throw new ApiError(400, 'validation_error', 'Only pictures and doodles can be favorited.');
+		throw new ApiError(400, 'validation_error', 'Only pictures and doodles can be liked.');
 	}
-	const next = favorite ? (row.favorited_at ?? Date.now()) : null;
-	db().prepare('UPDATE messages SET favorited_at = ? WHERE seq = ?').run(next, seq);
-	return rowToMessage(getMessageRow(seq)!);
+	const column = messageLikeColumn(auth.user.role);
+	const current = column === 'owner_favorited_at' ? row.owner_favorited_at : row.partner_favorited_at;
+	const next = favorite ? (current ?? Date.now()) : null;
+	db().prepare(`UPDATE messages SET ${column} = ? WHERE seq = ?`).run(next, seq);
+	return rowToMessage(getMessageRow(seq)!, auth.user.role);
 }
 
 export interface PhotoHistoryQuery {
 	before?: number;
 	limit: number;
-	/** Only hearted pictures/drawings (the timeline's Favorites filter). */
+	/** Caller's role (decides `favorite` and the me/other like filter columns). Defaults to owner. */
+	viewerRole?: Role;
+	/** Filter to items liked by the caller (`me`), the other person (`other`) or both. */
+	likedBy?: LikeFilter | null;
+	/** Legacy alias for `likedBy: 'me'` (the old Favorites filter, now "Liked by you"). */
 	favoritesOnly?: boolean;
 }
 
 /**
- * Every picture **and drawing** sent by either person (newest first), with media info, the
- * favorite flag and the saved location of pictures. Feeds the History page: the timeline shows
- * both kinds as tiles; only pictures can carry a location, so the map naturally only picks up
- * located pictures. With `favoritesOnly` only hearted items are returned (paging works the same).
+ * Every picture **and drawing** sent by either person (newest first), with media info, both
+ * people's likes (`likes`), the caller's own like (`favorite`) and the saved location of pictures.
+ * Feeds the History page: the timeline shows both kinds as tiles and can be filtered to items
+ * liked by you, by the other person, or by both (`likedBy`); only pictures can carry a location,
+ * so the map naturally only picks up located pictures.
  */
 export function listPhotoHistory(query: PhotoHistoryQuery): { photos: Message[]; hasMore: boolean } {
-	const { before, limit, favoritesOnly = false } = query;
-	const favClause = favoritesOnly ? ' AND m.favorited_at IS NOT NULL' : '';
+	const { before, limit } = query;
+	const viewerRole: Role = query.viewerRole ?? 'owner';
+	const otherRole: Role = viewerRole === 'owner' ? 'partner' : 'owner';
+	const filter: LikeFilter | null = query.likedBy ?? (query.favoritesOnly ? 'me' : null);
+	let likeClause = '';
+	if (filter === 'me') likeClause = ` AND m.${messageLikeColumn(viewerRole)} IS NOT NULL`;
+	else if (filter === 'other') likeClause = ` AND m.${messageLikeColumn(otherRole)} IS NOT NULL`;
+	else if (filter === 'both') {
+		likeClause = ' AND m.owner_favorited_at IS NOT NULL AND m.partner_favorited_at IS NOT NULL';
+	}
 	let rows: MessageRow[];
 	if (before !== undefined) {
 		rows = db()
 			.prepare(
-				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing')${favClause} AND m.seq < ? ORDER BY m.seq DESC LIMIT ?`
+				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing')${likeClause} AND m.seq < ? ORDER BY m.seq DESC LIMIT ?`
 			)
 			.all(before, limit + 1) as unknown as MessageRow[];
 	} else {
 		rows = db()
 			.prepare(
-				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing')${favClause} ORDER BY m.seq DESC LIMIT ?`
+				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing')${likeClause} ORDER BY m.seq DESC LIMIT ?`
 			)
 			.all(limit + 1) as unknown as MessageRow[];
 	}
 	const hasMore = rows.length > limit;
-	return { photos: rows.slice(0, limit).map(rowToMessage), hasMore };
+	return { photos: rows.slice(0, limit).map((row) => rowToMessage(row, viewerRole)), hasMore };
 }

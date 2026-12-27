@@ -11,10 +11,11 @@ import {
  * info, taken date, location and favorite flag. Any signed-in member (all trips are pair-visible).
  *
  * Query: `limit` (1–200, default 50), `before` (keyset cursor from the previous page's
- * `nextCursor`) and `favorite=1` to keep only hearted items (the timeline's Favorites filter).
+ * `nextCursor`), `likedBy=me|other|both` to keep only items liked by the caller, the other person
+ * or both people (the timeline's two like filters; legacy `favorite=1` = `likedBy=me`).
  */
 export const GET = api(async (event) => {
-	requireAuth(event);
+	const auth = requireAuth(event);
 	const params = event.url.searchParams;
 	const limitRaw = params.get('limit');
 	let limit = 50;
@@ -32,7 +33,17 @@ export const GET = api(async (event) => {
 		}
 		before = beforeRaw;
 	}
+	const likedByRaw = params.get('likedBy');
+	let likedBy: 'me' | 'other' | 'both' | null = null;
+	if (likedByRaw !== null && likedByRaw !== '') {
+		if (likedByRaw !== 'me' && likedByRaw !== 'other' && likedByRaw !== 'both') {
+			throw new ApiError(400, 'validation_error', 'likedBy must be "me", "other" or "both".');
+		}
+		likedBy = likedByRaw;
+	}
 	const favoriteRaw = params.get('favorite');
-	const favoritesOnly = favoriteRaw === '1' || favoriteRaw === 'true';
-	return json(listTripMediaForHistoryPage({ limit, before, favoritesOnly }));
+	if (likedBy === null && (favoriteRaw === '1' || favoriteRaw === 'true')) likedBy = 'me';
+	return json(
+		listTripMediaForHistoryPage({ limit, before, likedBy, viewerRole: auth.user.role })
+	);
 });

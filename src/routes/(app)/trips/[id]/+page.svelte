@@ -27,10 +27,13 @@
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import Icon from '#lib/components/Icon.svelte';
+	import LikeBadges from '#lib/components/LikeBadges.svelte';
+	import LikeSummary from '#lib/components/LikeSummary.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
 	import Switch from '#lib/components/Switch.svelte';
 	import TripMap from '#lib/components/TripMap.svelte';
+	import { likesAriaSuffix } from '#lib/shared/likes.ts';
 	import { groupTripImagesByDay, tripDayLabel, tripTimeWindow } from '#lib/shared/trip-order.ts';
 	import type { PhotoLocation, Role, TripDetail, TripImage, TripPhotoOrder } from '#lib/shared/types.ts';
 
@@ -775,15 +778,18 @@
 									data-trip-key={image.id}
 									onclick={() => (viewer = image)}
 									class="relative aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
-									aria-label={`Open ${mediaNoun(image.media.mime)} taken ${takenLabel(image)} — added by ${lowerNameOf(image.addedBy)}`}
+									aria-label={`Open ${mediaNoun(image.media.mime)} taken ${takenLabel(image)} — added by ${lowerNameOf(image.addedBy)}${likesAriaSuffix(image.likes, myRole, otherName)}`}
 								>
 									<img src={image.media.thumbUrl} alt="" class="h-full w-full object-cover" loading="lazy" />
-									{#if image.favorite}
-										<span
-											class="absolute left-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--coral)] text-[var(--on-accent)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
-											aria-hidden="true"
-										>
-											<Icon name="heart" size={13} />
+									{#if (image.likes?.owner || image.likes?.partner)}
+										<span class="absolute left-1.5 top-1.5">
+											<LikeBadges
+												likes={image.likes}
+												viewerRole={myRole}
+												{otherName}
+												{myColor}
+												{otherColor}
+											/>
 										</span>
 									{/if}
 									{#if isVideo(image)}
@@ -1017,12 +1023,14 @@
 				</p>
 			{/if}
 
+			<LikeSummary likes={viewer.likes} viewerRole={myRole} {otherName} {myColor} {otherColor} />
+
 			<div class="flex flex-wrap items-center gap-2">
 				<button
 					type="button"
 					class="btn btn-sm {viewer.favorite ? 'btn-coral' : ''}"
 					aria-pressed={viewer.favorite}
-					aria-label={viewer.favorite ? 'Remove from favorites' : 'Add to favorites'}
+					aria-label={viewer.favorite ? 'Remove your like' : 'Like this'}
 					disabled={favoriting}
 					onclick={() => {
 						if (viewer) void toggleFavorite(viewer);

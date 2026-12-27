@@ -10,17 +10,29 @@
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import Icon from '#lib/components/Icon.svelte';
+	import LikeBadges from '#lib/components/LikeBadges.svelte';
+	import LikeSummary from '#lib/components/LikeSummary.svelte';
 	import MessageDetail from '#lib/components/MessageDetail.svelte';
 	import PhotoMap from '#lib/components/PhotoMap.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import { groupByDay } from '#lib/shared/day-group.ts';
+	import {
+		emptyLikes,
+		filterByLikes,
+		likeFilterValue,
+		likesAriaSuffix,
+		matchesLikeFilter,
+		type LikeFilter,
+		type LikeFilterState
+	} from '#lib/shared/likes.ts';
 	import { imageExtension, isVideoMime, mediaCountLabel, mediaNoun, videoExtension } from '#lib/shared/media.ts';
 	import { tripDayLabel, tripTimeWindow } from '#lib/shared/trip-order.ts';
 	import { clampSlideWindow, slideWindowDown, slideWindowUp } from '#lib/shared/window.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
 	import type {
+		Likes,
 		Me,
 		Message,
 		PhotoHistoryResponse,
@@ -61,21 +73,26 @@
 	let deleting = $state(false);
 	let nowMs = $state(Date.now());
 
-	// ---- Favorites filter (timeline only): server-filtered favorites lists, separate from the
-	// unfiltered `photos`/`tripItems` so the Map tab keeps showing every located picture.
-	let favoritePhotos = $state<Message[]>([]);
-	let favoriteHasMore = $state(false);
-	let favoritesOnly = $state(false);
-	let favoritesLoading = $state(false);
+	// ---- Per-person like filters (timeline only): "Liked by you" and "Liked by <name>" can be
+	// combined — both pressed = only items liked by both people. When any filter is active,
+	// server-filtered lists are used, separate from the unfiltered `photos`/`tripItems` so the
+	// Map tab keeps showing every located picture.
+	let likeByYou = $state(false);
+	let likeByOther = $state(false);
+	let likeFilterState = $derived<LikeFilterState>({ you: likeByYou, other: likeByOther });
+	let activeLikeFilter = $derived<LikeFilter | null>(likeFilterValue(likeFilterState));
+	let likeFilterLoading = $state(false);
+	let filteredPhotos = $state<Message[]>([]);
+	let filteredHasMore = $state(false);
+	let filteredTripItems = $state<TripHistoryItem[]>([]);
+	let filteredTripHasMore = $state(false);
+	let filteredTripCursor = $state<string | null>(null);
 
 	// ---- Trip photos & videos in the timeline (per-user setting includeTripMediaInTimeline,
 	// ON by default). Both streams are keyset-paged (50 newest per page, 25 per scroll step).
 	let tripItems = $state<TripHistoryItem[]>([]);
 	let tripHasMore = $state(false);
 	let tripCursor = $state<string | null>(null);
-	let favoriteTripItems = $state<TripHistoryItem[]>([]);
-	let favoriteTripHasMore = $state(false);
-	let favoriteTripCursor = $state<string | null>(null);
 	let tripItemDetail = $state<TripHistoryItem | null>(null);
 	let tripFavoriting = $state(false);
 
@@ -186,16 +203,20 @@
 
 	/** Per-user setting: also list the photos & videos added to trips in the timeline (default ON). */
 	let includeTripItems = $derived(me?.config.includeTripMediaInTimeline !== false);
-	/** Streams shown in the timeline: everything, or only favorites when filtered. */
-	let activePhotos = $derived(favoritesOnly ? favoritePhotos : photos);
+	/** Streams shown in the timeline: everything, or only the items matching the active like filter. */
+	let activePhotos = $derived(activeLikeFilter ? filteredPhotos : photos);
 	let activeTripItems = $derived(
-		includeTripItems ? (favoritesOnly ? favoriteTripItems : tripItems) : []
+		includeTripItems ? (activeLikeFilter ? filteredTripItems : tripItems) : []
 	);
-	let activeMessageHasMore = $derived(favoritesOnly ? favoriteHasMore : hasMore);
+	let activeMessageHasMore = $derived(activeLikeFilter ? filteredHasMore : hasMore);
 	let activeTripHasMore = $derived(
-		includeTripItems && (favoritesOnly ? favoriteTripHasMore : tripHasMore)
+		includeTripItems && (activeLikeFilter ? filteredTripHasMore : tripHasMore)
 	);
 	let activeHasMore = $derived(activeMessageHasMore || activeTripHasMore);
+	/** Query-string suffix for filtered API calls ("&likedBy=me|other|both"), or ''. */
+	function likeQuery(filter: LikeFilter | null = activeLikeFilter): string {
+		return filter ? `&likedBy=${filter}` : '';
+	}
 
 	interface TimelineTile {
 		key: string;
@@ -207,7 +228,7 @@
 		mediaKind: 'picture' | 'drawing' | 'trip-photo' | 'trip-video';
 		isVideo: boolean;
 		unread: boolean;
-		favorite: boolean;
+		likes: Likes;
 		hasLocation: boolean;
 		ariaLabel: string;
 	}
@@ -233,9 +254,9 @@
 				mediaKind: photo.kind === 'drawing' ? 'drawing' : 'picture',
 				isVideo: false,
 				unread: photo.sender !== myRole && !photo.readAt,
-				favorite: photo.favorite === true,
+				likes: photo.likes ?? emptyLikes(),
 				hasLocation: photo.location !== null,
-				ariaLabel: `${kindWord} from ${sender} on ${when} at ${formatClock(photo.createdAt)}${photo.favorite ? ' · favorite' : ''}`
+				ariaLabel: `${kindWord} from ${sender} on ${when} at ${formatClock(photo.createdAt)}${likesAriaSuffix(photo.likes, myRole, otherName)}`
 			});
 		}
 		for (const item of activeTripItems) {
@@ -251,9 +272,9 @@
 				mediaKind: isVideo ? 'trip-video' : 'trip-photo',
 				isVideo,
 				unread: false,
-				favorite: item.favorite,
+				likes: item.likes ?? emptyLikes(),
 				hasLocation: item.location !== null,
-				ariaLabel: `${isVideo ? 'Video' : 'Photo'} from trip ${item.tripTitle}, ${when}${item.favorite ? ' · favorite' : ''}`
+				ariaLabel: `${isVideo ? 'Video' : 'Photo'} from trip ${item.tripTitle}, ${when}${likesAriaSuffix(item.likes, myRole, otherName)}`
 			});
 		}
 		tiles.sort((a, b) => {
@@ -346,24 +367,27 @@
 		hasMore = merged.keptOlder > 0 ? hasMore : res.hasMore;
 	}
 
-	async function refreshFavoritesNewest(limit: number): Promise<void> {
-		if (!favoritesOnly) return;
-		const res = await api.get<PhotoHistoryResponse>(`/api/v1/history/photos?limit=${limit}&favorite=1`);
-		const merged = mergeNewestMessages(favoritePhotos, res.photos);
-		favoritePhotos = merged.list;
-		favoriteHasMore = merged.keptOlder > 0 ? favoriteHasMore : res.hasMore;
+	async function refreshFilteredNewest(limit: number): Promise<void> {
+		const filter = activeLikeFilter;
+		if (!filter) return;
+		const res = await api.get<PhotoHistoryResponse>(
+			`/api/v1/history/photos?limit=${limit}&likedBy=${filter}`
+		);
+		const merged = mergeNewestMessages(filteredPhotos, res.photos);
+		filteredPhotos = merged.list;
+		filteredHasMore = merged.keptOlder > 0 ? filteredHasMore : res.hasMore;
 	}
 
-	async function refreshTripItemsNewest(favorites: boolean, limit: number): Promise<void> {
+	async function refreshTripItemsNewest(filter: LikeFilter | null, limit: number): Promise<void> {
 		const res = await api.get<TripHistoryResponse>(
-			`/api/v1/history/trips?limit=${limit}${favorites ? '&favorite=1' : ''}`
+			`/api/v1/history/trips?limit=${limit}${likeQuery(filter)}`
 		);
-		if (favorites) {
-			const merged = mergeNewestTrips(favoriteTripItems, res.items);
-			favoriteTripItems = merged.list;
-			favoriteTripHasMore = merged.keptOlder > 0 ? favoriteTripHasMore : res.hasMore;
-			favoriteTripCursor =
-				favoriteTripHasMore && merged.list.length > 0
+		if (filter) {
+			const merged = mergeNewestTrips(filteredTripItems, res.items);
+			filteredTripItems = merged.list;
+			filteredTripHasMore = merged.keptOlder > 0 ? filteredTripHasMore : res.hasMore;
+			filteredTripCursor =
+				filteredTripHasMore && merged.list.length > 0
 					? tripCursorFor(merged.list[merged.list.length - 1])
 					: null;
 		} else {
@@ -382,22 +406,23 @@
 		if (offlineMode || !navigator.onLine || session.readOnly) return;
 		const limit = Math.max(1, timelineStep);
 		const jobs: Array<Promise<void>> = [];
+		const filter = activeLikeFilter;
 
 		if (activeMessageHasMore) {
-			if (favoritesOnly) {
-				const oldest = favoritePhotos[favoritePhotos.length - 1]?.seq;
+			if (filter) {
+				const oldest = filteredPhotos[filteredPhotos.length - 1]?.seq;
 				if (oldest !== undefined) {
 					jobs.push(
 						(async () => {
 							const res = await api.get<PhotoHistoryResponse>(
-								`/api/v1/history/photos?before=${oldest}&limit=${limit}&favorite=1`
+								`/api/v1/history/photos?before=${oldest}&limit=${limit}&likedBy=${filter}`
 							);
-							const have = new Set(favoritePhotos.map((photo) => photo.seq));
-							favoritePhotos = [
-								...favoritePhotos,
+							const have = new Set(filteredPhotos.map((photo) => photo.seq));
+							filteredPhotos = [
+								...filteredPhotos,
 								...res.photos.filter((photo) => !have.has(photo.seq))
 							];
-							favoriteHasMore = res.hasMore;
+							filteredHasMore = res.hasMore;
 						})()
 					);
 				}
@@ -419,24 +444,24 @@
 		}
 
 		if (activeTripHasMore) {
-			if (favoritesOnly) {
-				const cursor = favoriteTripCursor;
+			if (filter) {
+				const cursor = filteredTripCursor;
 				if (cursor) {
 					jobs.push(
 						(async () => {
 							const res = await api.get<TripHistoryResponse>(
-								`/api/v1/history/trips?before=${encodeURIComponent(cursor)}&limit=${limit}&favorite=1`
+								`/api/v1/history/trips?before=${encodeURIComponent(cursor)}&limit=${limit}&likedBy=${filter}`
 							);
-							const have = new Set(favoriteTripItems.map((item) => item.id));
-							favoriteTripItems = [
-								...favoriteTripItems,
+							const have = new Set(filteredTripItems.map((item) => item.id));
+							filteredTripItems = [
+								...filteredTripItems,
 								...res.items.filter((item) => !have.has(item.id))
 							];
-							favoriteTripHasMore = res.hasMore;
-							favoriteTripCursor =
+							filteredTripHasMore = res.hasMore;
+							filteredTripCursor =
 								res.nextCursor ??
-								(favoriteTripItems.length > 0
-									? tripCursorFor(favoriteTripItems[favoriteTripItems.length - 1])
+								(filteredTripItems.length > 0
+									? tripCursorFor(filteredTripItems[filteredTripItems.length - 1])
 									: null);
 						})()
 					);
@@ -527,15 +552,16 @@
 		}
 	}
 
-	/** Refresh the newest pages while visible: picks up new pictures, trip items and favorites. */
+	/** Refresh the newest pages while visible: picks up new pictures, trip items and likes. */
 	async function sync() {
 		if (!navigator.onLine || session.readOnly || offlineMode) return;
 		const anchorKey = windowStart > 0 ? (allTiles[win.start]?.key ?? null) : null;
 		const limit = timelineWindow;
+		const filter = activeLikeFilter;
 		const jobs: Array<Promise<unknown>> = [];
-		if (favoritesOnly) jobs.push(refreshFavoritesNewest(limit));
+		if (filter) jobs.push(refreshFilteredNewest(limit));
 		else jobs.push(refreshMessagesNewest(limit));
-		if (includeTripItems) jobs.push(refreshTripItemsNewest(favoritesOnly, limit));
+		if (includeTripItems) jobs.push(refreshTripItemsNewest(filter, limit));
 		await Promise.allSettled(jobs);
 		nowMs = Date.now();
 		// Keep the same first visible tile in view when new items arrived above an older window.
@@ -550,70 +576,103 @@
 		if (detail) {
 			const fresh =
 				photos.find((photo) => photo.seq === detail?.seq) ??
-				favoritePhotos.find((photo) => photo.seq === detail?.seq);
+				filteredPhotos.find((photo) => photo.seq === detail?.seq);
 			if (fresh) detail = fresh;
 		}
 		if (tripItemDetail) {
-			const fresh = [...tripItems, ...favoriteTripItems].find((item) => item.id === tripItemDetail?.id);
+			const fresh = [...tripItems, ...filteredTripItems].find((item) => item.id === tripItemDetail?.id);
 			if (fresh) tripItemDetail = fresh;
 		}
 	}
 
-	/** Toggle the timeline's Favorites filter (loads hearted items from the server, both streams). */
-	async function toggleFavoritesOnly() {
-		if (favoritesLoading) return;
-		if (favoritesOnly) {
-			favoritesOnly = false;
-			windowStart = 0;
-			return;
-		}
-		favoritesOnly = true;
+	/** Toggle one of the timeline's like filters ("Liked by you" / "Liked by <name>"). */
+	function toggleLikeFilter(which: 'you' | 'other') {
+		if (likeFilterLoading) return;
+		const previous: LikeFilterState = { you: likeByYou, other: likeByOther };
+		if (which === 'you') likeByYou = !likeByYou;
+		else likeByOther = !likeByOther;
 		windowStart = 0;
-		if (offlineMode || !navigator.onLine) {
-			favoritePhotos = photos.filter((photo) => photo.favorite === true);
-			favoriteHasMore = false;
-			favoriteTripItems = tripItems.filter((item) => item.favorite);
-			favoriteTripHasMore = false;
-			favoriteTripCursor = null;
+		if (!activeLikeFilter) return; // both off → back to the unfiltered streams
+		void applyLikeFilterChange(previous);
+	}
+
+	/** Clear both filter buttons (back to all memories). */
+	function clearLikeFilters() {
+		if (likeFilterLoading) return;
+		likeByYou = false;
+		likeByOther = false;
+		windowStart = 0;
+	}
+
+	/**
+	 * Load the server-filtered streams for the active filter: liked by you (`me`), by the other
+	 * person (`other`) or by both (`both`). Offline, filters the already loaded lists locally.
+	 */
+	async function applyLikeFilterChange(previous: LikeFilterState) {
+		const filter = activeLikeFilter;
+		if (!filter) return;
+		if (offlineMode || !navigator.onLine || session.readOnly) {
+			filteredPhotos = filterByLikes(photos, myRole, likeFilterState);
+			filteredHasMore = false;
+			filteredTripItems = includeTripItems ? filterByLikes(tripItems, myRole, likeFilterState) : [];
+			filteredTripHasMore = false;
+			filteredTripCursor = null;
 			return;
 		}
-		favoritesLoading = true;
-		favoritePhotos = [];
-		favoriteHasMore = false;
-		favoriteTripItems = [];
-		favoriteTripHasMore = false;
-		favoriteTripCursor = null;
+		likeFilterLoading = true;
+		filteredPhotos = [];
+		filteredHasMore = false;
+		filteredTripItems = [];
+		filteredTripHasMore = false;
+		filteredTripCursor = null;
 		const limit = timelineWindow;
 		try {
 			const [msgRes, tripRes] = await Promise.all([
-				api.get<PhotoHistoryResponse>(`/api/v1/history/photos?limit=${limit}&favorite=1`),
+				api.get<PhotoHistoryResponse>(`/api/v1/history/photos?limit=${limit}&likedBy=${filter}`),
 				includeTripItems
-					? api.get<TripHistoryResponse>(`/api/v1/history/trips?limit=${limit}&favorite=1`)
+					? api.get<TripHistoryResponse>(`/api/v1/history/trips?limit=${limit}&likedBy=${filter}`)
 					: Promise.resolve(null)
 			]);
-			if (!favoritesOnly) return;
-			favoritePhotos = msgRes.photos;
-			favoriteHasMore = msgRes.hasMore;
+			if (activeLikeFilter !== filter) return;
+			filteredPhotos = msgRes.photos;
+			filteredHasMore = msgRes.hasMore;
 			if (tripRes) {
-				favoriteTripItems = tripRes.items;
-				favoriteTripHasMore = tripRes.hasMore;
-				favoriteTripCursor =
-					tripRes.hasMore && favoriteTripItems.length > 0
-						? (tripRes.nextCursor ?? tripCursorFor(favoriteTripItems[favoriteTripItems.length - 1]))
+				filteredTripItems = tripRes.items;
+				filteredTripHasMore = tripRes.hasMore;
+				filteredTripCursor =
+					tripRes.hasMore && filteredTripItems.length > 0
+						? (tripRes.nextCursor ?? tripCursorFor(filteredTripItems[filteredTripItems.length - 1]))
 						: null;
 			}
 		} catch (err) {
-			toasts.show(errorMessage(err, "Couldn't load favorites."), 'error');
-			favoritesOnly = false;
+			toasts.show(errorMessage(err, "Couldn't load liked memories."), 'error');
+			likeByYou = previous.you;
+			likeByOther = previous.other;
 		} finally {
-			favoritesLoading = false;
+			likeFilterLoading = false;
 		}
 	}
 
-	/** Heart / unheart a picture or drawing (shared pair state); keeps lists + open sheet in sync. */
+	/** Update one message inside the filtered stream (add / update / remove based on the active filter). */
+	function updateFilteredPhotos(updated: Message): void {
+		if (!activeLikeFilter) return;
+		const matches = matchesLikeFilter(updated.likes, myRole, likeFilterState);
+		const has = filteredPhotos.some((photo) => photo.seq === updated.seq);
+		if (!matches) {
+			filteredPhotos = filteredPhotos.filter((photo) => photo.seq !== updated.seq);
+		} else if (has) {
+			filteredPhotos = filteredPhotos
+				.map((photo) => (photo.seq === updated.seq ? updated : photo))
+				.sort((a, b) => b.seq - a.seq);
+		} else {
+			filteredPhotos = [updated, ...filteredPhotos].sort((a, b) => b.seq - a.seq);
+		}
+	}
+
+	/** Like / unlike a picture or drawing as the signed-in person; keeps lists + open sheet in sync. */
 	async function favoriteDetail(message: Message, favorite: boolean) {
 		if (!navigator.onLine || session.readOnly) {
-			toasts.show("You're offline — favorites need a connection.", 'error');
+			toasts.show("You're offline — likes need a connection.", 'error');
 			return;
 		}
 		try {
@@ -622,25 +681,24 @@
 			});
 			const updated = res.message;
 			photos = photos.map((photo) =>
-				photo.seq === updated.seq ? { ...photo, favorite: updated.favorite } : photo
+				photo.seq === updated.seq
+					? { ...photo, favorite: updated.favorite, likes: updated.likes }
+					: photo
 			);
-			if (updated.favorite) {
-				const without = favoritePhotos.filter((photo) => photo.seq !== updated.seq);
-				favoritePhotos = [updated, ...without].sort((a, b) => b.seq - a.seq);
-			} else {
-				favoritePhotos = favoritePhotos.filter((photo) => photo.seq !== updated.seq);
+			updateFilteredPhotos(updated);
+			if (detail?.seq === updated.seq) {
+				detail = { ...detail, favorite: updated.favorite, likes: updated.likes };
 			}
-			if (detail?.seq === updated.seq) detail = { ...detail, favorite: updated.favorite };
 		} catch (err) {
-			toasts.show(errorMessage(err, "Couldn't update that favorite."), 'error');
+			toasts.show(errorMessage(err, "Couldn't update that like."), 'error');
 		}
 	}
 
-	/** Heart / unheart a trip photo or video from the timeline's trip sheet. */
+	/** Like / unlike a trip photo or video from the timeline's trip sheet (own like only). */
 	async function favoriteTripItem(item: TripHistoryItem) {
 		if (tripFavoriting) return;
 		if (!navigator.onLine || session.readOnly) {
-			toasts.show("You're offline — favorites need a connection.", 'error');
+			toasts.show("You're offline — likes need a connection.", 'error');
 			return;
 		}
 		tripFavoriting = true;
@@ -651,15 +709,22 @@
 			);
 			const next: TripHistoryItem = { ...item, ...res.image };
 			tripItems = tripItems.map((entry) => (entry.id === next.id ? next : entry));
-			if (next.favorite) {
-				const without = favoriteTripItems.filter((entry) => entry.id !== next.id);
-				favoriteTripItems = [next, ...without].sort(compareTripDesc);
-			} else {
-				favoriteTripItems = favoriteTripItems.filter((entry) => entry.id !== next.id);
+			if (activeLikeFilter) {
+				const matches = matchesLikeFilter(next.likes, myRole, likeFilterState);
+				const has = filteredTripItems.some((entry) => entry.id === next.id);
+				if (!matches) {
+					filteredTripItems = filteredTripItems.filter((entry) => entry.id !== next.id);
+				} else if (has) {
+					filteredTripItems = filteredTripItems
+						.map((entry) => (entry.id === next.id ? next : entry))
+						.sort(compareTripDesc);
+				} else {
+					filteredTripItems = [next, ...filteredTripItems].sort(compareTripDesc);
+				}
 			}
 			if (tripItemDetail?.id === next.id) tripItemDetail = next;
 		} catch (err) {
-			toasts.show(errorMessage(err, "Couldn't update that favorite."), 'error');
+			toasts.show(errorMessage(err, "Couldn't update that like."), 'error');
 		} finally {
 			tripFavoriting = false;
 		}
@@ -763,9 +828,14 @@
 		detail = photo;
 		if (photo.sender !== myRole && !photo.readAt) {
 			const stamp = new Date().toISOString();
-			photos = photos.map((item) =>
-				item.seq <= photo.seq && item.sender !== myRole && !item.readAt ? { ...item, readAt: stamp } : item
-			);
+			const markRead = (list: Message[]) =>
+				list.map((item) =>
+					item.seq <= photo.seq && item.sender !== myRole && !item.readAt
+						? { ...item, readAt: stamp }
+						: item
+				);
+			photos = markRead(photos);
+			filteredPhotos = markRead(filteredPhotos);
 			detail = { ...photo, readAt: stamp };
 			if (!session.readOnly && !offlineMode) {
 				try {
@@ -788,7 +858,7 @@
 		try {
 			await api.del(`/api/v1/messages/${message.seq}`);
 			photos = photos.filter((photo) => photo.seq !== message.seq);
-			favoritePhotos = favoritePhotos.filter((photo) => photo.seq !== message.seq);
+			filteredPhotos = filteredPhotos.filter((photo) => photo.seq !== message.seq);
 			if (selectedSeq === message.seq) selectedSeq = null;
 			toasts.show('Deleted');
 			detail = null;
@@ -1038,32 +1108,73 @@
 			</button>
 		</div>
 	{:else if view === 'timeline'}
-		{#if timelineCount > 0 || favoritesOnly}
+		{#if timelineCount > 0 || activeLikeFilter || likeFilterLoading}
 			<div class="mt-4 flex flex-wrap items-center justify-between gap-2">
-				<button
-					type="button"
-					class="btn btn-sm {favoritesOnly ? 'btn-coral' : ''}"
-					aria-pressed={favoritesOnly}
-					disabled={favoritesLoading}
-					onclick={() => void toggleFavoritesOnly()}
-				>
-					<Icon name="heart" size={16} />
-					{favoritesLoading ? 'Loading…' : favoritesOnly ? 'Showing favorites' : 'Favorites'}
-				</button>
-				{#if favoritesOnly}
-					<span class="text-xs text-[var(--ink-soft)]">Hearted pictures, doodles, trip photos &amp; videos</span>
+				<div class="flex flex-wrap items-center gap-2" role="group" aria-label="Filter by likes">
+					<button
+						type="button"
+						class="btn btn-sm {likeByYou ? 'btn-coral' : ''}"
+						aria-pressed={likeByYou}
+						disabled={likeFilterLoading}
+						onclick={() => toggleLikeFilter('you')}
+					>
+						<Icon name="heart" size={16} />
+						Liked by you
+					</button>
+					<button
+						type="button"
+						class="btn btn-sm {likeByOther ? 'btn-coral' : ''}"
+						aria-pressed={likeByOther}
+						disabled={likeFilterLoading}
+						onclick={() => toggleLikeFilter('other')}
+					>
+						<Icon name="heart" size={16} />
+						Liked by {otherName}
+					</button>
+				</div>
+				{#if likeFilterLoading}
+					<span class="text-xs text-[var(--ink-soft)]" role="status">Loading…</span>
+				{:else if activeLikeFilter === 'both'}
+					<span class="text-xs text-[var(--ink-soft)]">
+						Showing pictures, doodles &amp; trip media liked by both of you
+						<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
+					</span>
+				{:else if activeLikeFilter === 'me'}
+					<span class="text-xs text-[var(--ink-soft)]">
+						Showing pictures, doodles &amp; trip media liked by you
+						<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
+					</span>
+				{:else if activeLikeFilter === 'other'}
+					<span class="text-xs text-[var(--ink-soft)]">
+						Showing pictures, doodles &amp; trip media liked by {otherName}
+						<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
+					</span>
 				{/if}
 			</div>
 		{/if}
 		{#if allTiles.length === 0 && !loadingOlder}
-			{#if favoritesOnly}
+			{#if activeLikeFilter}
 				<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
 					<Pip size={116} pose="happy" soft />
-					<h2 class="mt-2 text-[22px] leading-tight">No favorites yet</h2>
+					<h2 class="mt-2 text-[22px] leading-tight">
+						{#if activeLikeFilter === 'both'}
+							No pictures liked by both yet
+						{:else if activeLikeFilter === 'me'}
+							You haven't liked anything yet
+						{:else}
+							Nothing liked by {otherName} yet
+						{/if}
+					</h2>
 					<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-						Tap Favorite on a picture, video or doodle and it will show up here.
+						{#if activeLikeFilter === 'both'}
+							Tap Favorite on a picture, video or doodle you both like and it will show up here.
+						{:else if activeLikeFilter === 'me'}
+							Tap Favorite on a picture, video or doodle and it will show up here.
+						{:else}
+							When {otherName} taps Favorite on something, it will show up here.
+						{/if}
 					</p>
-					<button type="button" class="btn mt-4" onclick={() => void toggleFavoritesOnly()}>
+					<button type="button" class="btn mt-4" onclick={clearLikeFilters}>
 						<Icon name="chevron-left" size={16} /> Show all memories
 					</button>
 				</div>
@@ -1127,12 +1238,15 @@
 											aria-label="Unread"
 										></span>
 									{/if}
-									{#if tile.favorite}
-										<span
-											class="absolute left-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--coral)] text-[var(--on-accent)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
-											aria-hidden="true"
-										>
-											<Icon name="heart" size={13} />
+									{#if tile.likes.owner || tile.likes.partner}
+										<span class="absolute left-1.5 top-1.5">
+											<LikeBadges
+												likes={tile.likes}
+												viewerRole={myRole}
+												{otherName}
+												{myColor}
+												{otherColor}
+											/>
 										</span>
 									{/if}
 									{#if tile.hasLocation}
@@ -1251,6 +1365,8 @@
 			viewerRole={myRole}
 			{otherName}
 			senderColor={colorFor(detail.sender)}
+			{myColor}
+			{otherColor}
 			canDelete={canDeleteDetail}
 			busy={deleting}
 			ondelete={deleteDetail}
@@ -1348,12 +1464,20 @@
 				</p>
 			{/if}
 
+			<LikeSummary
+				likes={tripItemDetail.likes}
+				viewerRole={myRole}
+				{otherName}
+				{myColor}
+				{otherColor}
+			/>
+
 			<div class="flex flex-wrap items-center gap-2">
 				<button
 					type="button"
 					class="btn btn-sm {tripItemDetail.favorite ? 'btn-coral' : ''}"
 					aria-pressed={tripItemDetail.favorite}
-					aria-label={tripItemDetail.favorite ? 'Remove from favorites' : 'Add to favorites'}
+					aria-label={tripItemDetail.favorite ? 'Remove your like' : 'Like this'}
 					disabled={tripFavoriting}
 					onclick={() => {
 						const item = tripItemDetail;

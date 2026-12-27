@@ -1,9 +1,11 @@
 <script lang="ts">
 	import type { Message, Role } from '#lib/shared/types.ts';
 	import { dayLabel, formatClock, formatCoords, kindLabel } from '#lib/client/format.ts';
+	import { DEFAULT_ACCENTS } from '#lib/shared/accents.ts';
 	import { imageExtension } from '#lib/shared/media.ts';
 	import Icon from './Icon.svelte';
 	import KindTile from './KindTile.svelte';
+	import LikeSummary from './LikeSummary.svelte';
 
 	interface Props {
 		message: Message;
@@ -13,8 +15,11 @@
 		busy?: boolean;
 		/** The sender's chosen accent colour (dot next to their name). */
 		senderColor?: string;
+		/** Accent colours for the likes row (viewer's colour + the other person's colour). */
+		myColor?: string;
+		otherColor?: string;
 		ondelete?: (message: Message) => void;
-		/** Heart / unheart a picture or drawing (favorites are shared pair state). */
+		/** Like / unlike a picture or drawing as the signed-in person (the other person's like is separate). */
 		onfavorite?: (message: Message, favorite: boolean) => void | Promise<void>;
 	}
 
@@ -25,6 +30,8 @@
 		canDelete = false,
 		busy = false,
 		senderColor = 'var(--sky)',
+		myColor = DEFAULT_ACCENTS[viewerRole],
+		otherColor = DEFAULT_ACCENTS[viewerRole === 'owner' ? 'partner' : 'owner'],
 		ondelete,
 		onfavorite
 	}: Props = $props();
@@ -140,13 +147,16 @@
 	</div>
 
 	{#if message.media}
+		{#if canFavorite}
+			<LikeSummary likes={message.likes} {viewerRole} {otherName} {myColor} {otherColor} />
+		{/if}
 		<div class="flex flex-wrap items-center gap-2">
 			{#if canFavorite && onfavorite}
 				<button
 					type="button"
 					class="btn btn-sm {message.favorite ? 'btn-coral' : ''}"
 					aria-pressed={message.favorite}
-					aria-label={message.favorite ? 'Remove from favorites' : 'Add to favorites'}
+					aria-label={message.favorite ? 'Remove your like' : 'Like this'}
 					disabled={favoriting}
 					onclick={toggleFavorite}
 				>

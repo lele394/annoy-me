@@ -3,13 +3,16 @@ import { requireAuth } from '#lib/server/guards.ts';
 import { listPhotoHistory } from '#lib/server/services/messages.ts';
 
 /**
- * Timeline + map data: every picture and drawing from both people, newest first, with the saved
- * location of pictures (drawings never carry one, so they only appear in the timeline).
- * `favorite=1` restricts the list to hearted items (timeline Favorites filter; `before` paging
- * works the same).
+ * Timeline + map data: every picture and drawing from both people, newest first, with both
+ * people's likes, the caller's own `favorite` flag and the saved location of pictures (drawings
+ * never carry one, so they only appear in the timeline).
+ *
+ * `likedBy=me|other|both` restricts the list to items liked by the caller, the other person, or
+ * both people (timeline like filters; `before` paging works the same). The legacy `favorite=1`
+ * parameter is an alias for `likedBy=me`.
  */
 export const GET = api(async (event) => {
-	requireAuth(event);
+	const auth = requireAuth(event);
 	const beforeRaw = event.url.searchParams.get('before');
 	const limitRaw = event.url.searchParams.get('limit');
 	let before: number | undefined;
@@ -26,7 +29,15 @@ export const GET = api(async (event) => {
 			throw new ApiError(400, 'validation_error', 'limit must be between 1 and 200.');
 		}
 	}
+	const likedByRaw = event.url.searchParams.get('likedBy');
+	let likedBy: 'me' | 'other' | 'both' | null = null;
+	if (likedByRaw !== null && likedByRaw !== '') {
+		if (likedByRaw !== 'me' && likedByRaw !== 'other' && likedByRaw !== 'both') {
+			throw new ApiError(400, 'validation_error', 'likedBy must be "me", "other" or "both".');
+		}
+		likedBy = likedByRaw;
+	}
 	const favoriteRaw = event.url.searchParams.get('favorite');
-	const favoritesOnly = favoriteRaw === '1' || favoriteRaw === 'true';
-	return json(listPhotoHistory({ before, limit, favoritesOnly }));
+	if (likedBy === null && (favoriteRaw === '1' || favoriteRaw === 'true')) likedBy = 'me';
+	return json(listPhotoHistory({ before, limit, likedBy, viewerRole: auth.user.role }));
 });

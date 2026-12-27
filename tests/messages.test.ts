@@ -387,8 +387,8 @@ describe('photo locations and history', () => {
 	});
 });
 
-describe('favorites on pictures and drawings', () => {
-	it('hearts/unhearts shared pair-wide, filters the history for favorites, and refuses notes/notifications', async () => {
+describe('per-person likes on pictures and drawings', () => {
+	it('tracks each person’s like separately, exposes both, filters by likedBy me/other/both, and refuses notes/notifications', async () => {
 		const partner = authFor('partner');
 		const owner = authFor('owner');
 		const up1 = await media.createMediaFromUpload(await tinyPng(), partner.user.id);
@@ -396,58 +396,141 @@ describe('favorites on pictures and drawings', () => {
 		const up2 = await media.createMediaFromUpload(await tinyPng(), owner.user.id);
 		const doodle = messages.createMessage(owner, { clientId: makeClientId(), kind: 'drawing', mediaId: up2.id }).message;
 		expect(pic.favorite).toBe(false);
+		expect(pic.likes).toEqual({ owner: false, partner: false });
 		expect(doodle.favorite).toBe(false);
+		expect(doodle.likes).toEqual({ owner: false, partner: false });
 
-		// Either person can heart the other's item (favorites are shared pair state).
-		const favPic = messages.setMessageFavorite(owner, pic.seq, true);
-		expect(favPic.favorite).toBe(true);
-		expect(messages.getMessageFor(partner, pic.seq)?.favorite).toBe(true);
-		const firstStamp = (
-			db().prepare('SELECT favorited_at FROM messages WHERE seq = ?').get(pic.seq) as { favorited_at: number | null }
-		).favorited_at;
-		expect(firstStamp).toBeGreaterThan(0);
-		// Hearting again is idempotent and keeps the first heart time.
+		// Owner likes the partner's picture: only the owner's like is set — the partner sees it but
+		// has not liked it themselves (favorite = caller's own like).
+		const ownerLikesPic = messages.setMessageFavorite(owner, pic.seq, true);
+		expect(ownerLikesPic.favorite).toBe(true);
+		expect(ownerLikesPic.likes).toEqual({ owner: true, partner: false });
+		const asPartnerBefore = messages.getMessageFor(partner, pic.seq)!;
+		expect(asPartnerBefore.favorite).toBe(false);
+		expect(asPartnerBefore.likes).toEqual({ owner: true, partner: false });
+		const stampsAfterOwner = db()
+			.prepare('SELECT owner_favorited_at, partner_favorited_at, favorited_at FROM messages WHERE seq = ?')
+			.get(pic.seq) as { owner_favorited_at: number | null; partner_favorited_at: number | null; favorited_at: number | null };
+		expect(stampsAfterOwner.owner_favorited_at).toBeGreaterThan(0);
+		expect(stampsAfterOwner.partner_favorited_at).toBeNull();
+		expect(stampsAfterOwner.favorited_at).toBeNull(); // legacy shared column no longer written
+
+		// Re-liking is idempotent per person and keeps the first like time.
 		await new Promise((resolve) => setTimeout(resolve, 6));
-		messages.setMessageFavorite(partner, pic.seq, true);
-		const secondStamp = (
-			db().prepare('SELECT favorited_at FROM messages WHERE seq = ?').get(pic.seq) as { favorited_at: number | null }
-		).favorited_at;
-		expect(secondStamp).toBe(firstStamp);
+		messages.setMessageFavorite(owner, pic.seq, true);
+		const ownerStampAgain = (
+			db().prepare('SELECT owner_favorited_at FROM messages WHERE seq = ?').get(pic.seq) as { owner_favorited_at: number | null }
+		).owner_favorited_at;
+		expect(ownerStampAgain).toBe(stampsAfterOwner.owner_favorited_at);
 
-		messages.setMessageFavorite(partner, doodle.seq, true);
+		// Partner likes the same picture → now liked by both; `favorite` is true for each caller.
+		const partnerLikesPic = messages.setMessageFavorite(partner, pic.seq, true);
+		expect(partnerLikesPic.favorite).toBe(true);
+		expect(partnerLikesPic.likes).toEqual({ owner: true, partner: true });
+		expect(messages.getMessageFor(owner, pic.seq)).toMatchObject({
+			favorite: true,
+			likes: { owner: true, partner: true }
+		});
+		const stampsBoth = db()
+			.prepare('SELECT owner_favorited_at, partner_favorited_at FROM messages WHERE seq = ?')
+			.get(pic.seq) as { owner_favorited_at: number | null; partner_favorited_at: number | null };
+		expect(stampsBoth.owner_favorited_at).toBe(stampsAfterOwner.owner_favorited_at);
+		expect(stampsBoth.partner_favorited_at).toBeGreaterThan(0);
 
-		// favoritesOnly returns only hearted items (newest first) and pages within the filter.
-		const favs = messages.listPhotoHistory({ limit: 100, favoritesOnly: true });
-		expect(favs.photos.map((p) => p.seq)).toEqual([doodle.seq, pic.seq].sort((a, b) => b - a));
-		expect(favs.photos.every((p) => p.favorite)).toBe(true);
-		const firstPage = messages.listPhotoHistory({ limit: 1, favoritesOnly: true });
+		// Partner also likes the owner's doodle (liked by partner only).
+		const partnerLikesDoodle = messages.setMessageFavorite(partner, doodle.seq, true);
+		expect(partnerLikesDoodle.favorite).toBe(true);
+		expect(partnerLikesDoodle.likes).toEqual({ owner: false, partner: true });
+		const asOwnerDoodle = messages.getMessageFor(owner, doodle.seq)!;
+		expect(asOwnerDoodle.favorite).toBe(false);
+		expect(asOwnerDoodle.likes).toEqual({ owner: false, partner: true });
+
+		// --- filters relative to the viewer ---
+		// Owner: "Liked by you" → only the pic; "Liked by partner" → pic + doodle; both → pic.
+		const ownerMe = messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'me' });
+		expect(ownerMe.photos.map((p) => p.seq)).toEqual([pic.seq]);
+		expect(ownerMe.photos[0]).toMatchObject({ favorite: true, likes: { owner: true, partner: true } });
+		const ownerOther = messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'other' });
+		expect(ownerOther.photos.map((p) => p.seq)).toEqual([doodle.seq, pic.seq].sort((a, b) => b - a));
+		expect(ownerOther.photos.find((p) => p.seq === doodle.seq)).toMatchObject({
+			favorite: false,
+			likes: { owner: false, partner: true }
+		});
+		const ownerBoth = messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'both' });
+		expect(ownerBoth.photos.map((p) => p.seq)).toEqual([pic.seq]);
+
+		// Partner: "me" → pic + doodle; "other" (owner) → pic; both → pic.
+		const partnerMe = messages.listPhotoHistory({ limit: 100, viewerRole: 'partner', likedBy: 'me' });
+		expect(partnerMe.photos.map((p) => p.seq)).toEqual([doodle.seq, pic.seq].sort((a, b) => b - a));
+		expect(partnerMe.photos.every((p) => p.favorite)).toBe(true);
+		const partnerOther = messages.listPhotoHistory({ limit: 100, viewerRole: 'partner', likedBy: 'other' });
+		expect(partnerOther.photos.map((p) => p.seq)).toEqual([pic.seq]);
+		expect(partnerOther.photos[0]).toMatchObject({
+			favorite: true, // partner's own like (both liked)
+			likes: { owner: true, partner: true }
+		});
+		expect(messages.listPhotoHistory({ limit: 100, viewerRole: 'partner', likedBy: 'both' }).photos.map((p) => p.seq)).toEqual([
+			pic.seq
+		]);
+
+		// Legacy favoritesOnly alias = likedBy "me" (the old Favorites filter is now "Liked by you").
+		const legacy = messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', favoritesOnly: true });
+		expect(legacy.photos.map((p) => p.seq)).toEqual([pic.seq]);
+
+		// Paging works inside a like filter (partner's "Liked by you" has 2 items, newest first).
+		const firstPage = messages.listPhotoHistory({ limit: 1, viewerRole: 'partner', likedBy: 'me' });
 		expect(firstPage.photos).toHaveLength(1);
 		expect(firstPage.hasMore).toBe(true);
 		expect(firstPage.photos[0].seq).toBe(Math.max(doodle.seq, pic.seq));
 		const nextPage = messages.listPhotoHistory({
 			before: firstPage.photos[0].seq,
 			limit: 100,
-			favoritesOnly: true
+			viewerRole: 'partner',
+			likedBy: 'me'
 		});
 		expect(nextPage.photos.map((p) => p.seq)).toEqual([Math.min(doodle.seq, pic.seq)]);
 		expect(nextPage.hasMore).toBe(false);
 
-		// The unfiltered history still lists everything, favorite flags included.
-		const all = messages.listPhotoHistory({ limit: 100 });
-		expect(all.photos.find((p) => p.seq === pic.seq)?.favorite).toBe(true);
-		expect(all.photos.find((p) => p.seq === doodle.seq)?.favorite).toBe(true);
-		// Normal thread listing carries the flag too.
-		const thread = messages.listMessages(partner, { limit: 50 });
-		expect(thread.messages.find((m) => m.seq === pic.seq)?.favorite).toBe(true);
+		// The unfiltered history carries both likes + caller-specific favorite; thread listing too.
+		const allOwner = messages.listPhotoHistory({ limit: 100, viewerRole: 'owner' });
+		expect(allOwner.photos.find((p) => p.seq === pic.seq)).toMatchObject({
+			favorite: true,
+			likes: { owner: true, partner: true }
+		});
+		expect(allOwner.photos.find((p) => p.seq === doodle.seq)).toMatchObject({
+			favorite: false,
+			likes: { owner: false, partner: true }
+		});
+		const threadOwner = messages.listMessages(owner, { limit: 50 });
+		expect(threadOwner.messages.find((m) => m.seq === doodle.seq)).toMatchObject({
+			favorite: false,
+			likes: { owner: false, partner: true }
+		});
+		const threadPartner = messages.listMessages(partner, { limit: 50 });
+		expect(threadPartner.messages.find((m) => m.seq === doodle.seq)).toMatchObject({
+			favorite: true,
+			likes: { owner: false, partner: true }
+		});
 
-		// Unheart removes it from the favorites filter.
-		const unfav = messages.setMessageFavorite(owner, pic.seq, false);
-		expect(unfav.favorite).toBe(false);
-		expect(messages.listPhotoHistory({ limit: 100, favoritesOnly: true }).photos.map((p) => p.seq)).toEqual([
-			doodle.seq
-		]);
+		// Owner unlikes the pic: partner's like stays, owner's own like is gone.
+		const unliked = messages.setMessageFavorite(owner, pic.seq, false);
+		expect(unliked.favorite).toBe(false);
+		expect(unliked.likes).toEqual({ owner: false, partner: true });
+		expect(messages.getMessageFor(partner, pic.seq)).toMatchObject({
+			favorite: true,
+			likes: { owner: false, partner: true }
+		});
+		expect(messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'me' }).photos).toEqual([]);
+		expect(messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'other' }).photos.map((p) => p.seq)).toEqual([
+			doodle.seq,
+			pic.seq
+		].sort((a, b) => b - a));
+		expect(messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'both' }).photos).toEqual([]);
+		expect(messages.listPhotoHistory({ limit: 100, viewerRole: 'partner', likedBy: 'both' }).photos).toEqual([]);
+		// Partner unlikes the pic → no one likes it any more.
+		expect(messages.setMessageFavorite(partner, pic.seq, false).likes).toEqual({ owner: false, partner: false });
 
-		// Quiet notes & notifications cannot be favorited; unknown seq → 404.
+		// Quiet notes & notifications cannot be liked; unknown seq → 404.
 		const note = messages.createMessage(partner, { clientId: makeClientId(), kind: 'silent', body: 'nope' }).message;
 		expectApiError(() => messages.setMessageFavorite(owner, note.seq, true), 400, 'validation_error');
 		expectApiError(() => messages.setMessageFavorite(owner, 999_999, true), 404, 'not_found');

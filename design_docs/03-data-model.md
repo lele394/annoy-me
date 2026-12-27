@@ -38,7 +38,7 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 | Enumerations | `TEXT` with `CHECK (col IN (...))` (SQLite has no enum type). |
 | JSON | API payloads are built in repo/service code (camelCase); DB columns are snake_case. No JSON columns needed in v1. |
 | Deletes | Hard deletes. Dependent rows use `ON DELETE CASCADE`; media rows/files are cleaned when unreferenced (see §6). |
-| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`, `0009_media_timeline_colors.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
+| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`, `0009_media_timeline_colors.sql`, `0010_per_person_likes.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
 
 **Migration `0002_photo_location.sql`** (reciprocal messaging + picture history): adds the nullable `photo_lat`, `photo_lon`, `photo_accuracy_m`, `photo_location_source` columns to `messages` and the composite index `messages_kind_seq` on `messages(kind, seq)` (History queries: `WHERE kind = 'picture' AND seq < ? ORDER BY seq DESC`). No existing column changes — `sender_id`/`read_at` already supported both senders and one recipient per message.
 
@@ -55,6 +55,8 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 **Migration `0008_favorites_timeline_trips.sql`** (favorites + include trip media in the timeline, 2026-12-27): adds `messages.favorited_at INTEGER` and `trip_images.favorited_at INTEGER` (NULL = not a favorite; ms timestamp of the first heart — re-hearting keeps it; favorites are shared pair state, either person can heart/unheart) and `users.include_trip_media INTEGER NOT NULL DEFAULT 0 CHECK (include_trip_media IN (0, 1))` (per-user setting: also list trip photos & videos in the History timeline; `Me.config.includeTripMediaInTimeline`; the table-level default stayed 0 but **migration 0009 backfills every row to 1** and fresh installs insert 1, so the effective default is ON). Additive only — existing data untouched.
 
 **Migration `0009_media_timeline_colors.sql`** (timeline window, media cache, dedup index, accent colours, 2026-12-27): creates `media_cache` (§3.15) and the `media_sha256` index on `media(sha256)`; adds `users.timeline_window` (INTEGER NOT NULL DEFAULT 50 CHECK 10–200), `users.timeline_step` (INTEGER NOT NULL DEFAULT 25 CHECK 5–100) and `users.accent_color` (TEXT NULL); sets `users.include_trip_media = 1` for every existing user. Additive — existing pictures keep their WebP files and still get WebP derivatives; new uploads are stored as JPEG (`-full.jpg`).
+
+**Migration `0010_per_person_likes.sql`** (per-person likes, 2026-12-27): likes used to be one shared flag per item (`favorited_at`: either person toggled it for both). Adds `owner_favorited_at INTEGER` and `partner_favorited_at INTEGER` to both `messages` and `trip_images` (NULL = that person does not like the item; ms timestamp of their first like — re-liking keeps it). Backfills **both** columns from the legacy `favorited_at` wherever it is set, so everything hearted before the change stays in every like filter as **liked by both**. The old `favorited_at` columns are kept untouched for history and are no longer read or written by the app. Additive only.
 
 Connection pragmas (set on open):
 
@@ -168,7 +170,9 @@ Index: `push_subscriptions(user_id, disabled_at)`.
 | `preview` | INTEGER | NOT NULL DEFAULT 1 CHECK IN (0,1) | Only meaningful for non-silent kinds; forced 0 for `silent` |
 | `created_at` | INTEGER | NOT NULL | Server time |
 | `read_at` | INTEGER | NULL | Set when the **recipient** has read it (each message has exactly one recipient: the other user) |
-| `favorited_at` | INTEGER | NULL (added by 0008) | Hearted (favorite) timestamp in ms; NULL = not a favorite. Only `picture`/`drawing` rows can be favorited (`400 validation_error` otherwise); shared pair state — either person can heart/unheart, re-hearting keeps the first timestamp. Exposed as `Message.favorite` |
+| `favorited_at` | INTEGER | NULL (added by 0008) | **Legacy shared heart** timestamp from the old pair-wide favorites feature. Kept untouched for history; no longer read or written (migration 0010 backfilled it into both per-person columns below) |
+| `owner_favorited_at` | INTEGER | NULL (added by 0010) | When the **owner** liked this picture/drawing, in ms — NULL = the owner does not like it. Only `picture`/`drawing` rows can be liked (`400 validation_error` otherwise); each person's like is independent and changing one never changes the other; re-liking keeps the first timestamp. Exposed in `Message.likes.owner` |
+| `partner_favorited_at` | INTEGER | NULL (added by 0010) | When the **partner** liked this picture/drawing, in ms — NULL = the partner does not like it. Exposed in `Message.likes.partner`; `Message.favorite` is the **caller's own** like (`true` for the owner when `owner_favorited_at` is set, for the partner when `partner_favorited_at` is set) |
 | `photo_lat` | REAL | NULL (added by 0002) | Picture location latitude (−90…90, validated in the service); NULL when the picture was sent without a location |
 | `photo_lon` | REAL | NULL (added by 0002) | Picture location longitude (−180…180) |
 | `photo_accuracy_m` | REAL | NULL (added by 0002) | Horizontal accuracy in metres — only for `device` locations; `NULL` for `exif` |
@@ -306,7 +310,9 @@ Enqueue rule: for each non-`silent` message, insert one `pending` job per subscr
 | `location_source` | TEXT | NULL or CHECK IN (`exif`,`device`) | `exif` for every new row (the API rejects `device`); `device` only on legacy rows, cleared by migration 0007 |
 | `taken_at` | INTEGER | NULL (added by 0007) | When the photo was taken, in ms — from its EXIF date or file date; NULL = unknown. Photos are ordered by it (oldest first, unknown last); the newest dated photo is the cover |
 | `created_at` | INTEGER | NOT NULL | Server time when the photo was added to the trip; never used as the photo's date when `taken_at` exists (cover/order fallback only if no photo has a date) |
-| `favorited_at` | INTEGER | NULL (added by 0008) | Hearted (favorite) timestamp in ms; NULL = not a favorite. Shared pair state — either signed-in member can heart/unheart any trip photo/video (personal trips included; it does not edit the trip content). Exposed as `TripImage.favorite` |
+| `favorited_at` | INTEGER | NULL (added by 0008) | **Legacy shared heart** timestamp from pair-wide favorites. Kept untouched; no longer read or written (migration 0010 backfilled it into both per-person columns below) |
+| `owner_favorited_at` | INTEGER | NULL (added by 0010) | When the **owner** liked this trip photo/video, in ms — NULL = not liked by the owner. Any signed-in member can like/unlike any trip item for themselves (personal trips included; it does not edit the trip content); re-liking keeps the first timestamp. Exposed in `TripImage.likes.owner` |
+| `partner_favorited_at` | INTEGER | NULL (added by 0010) | When the **partner** liked this trip photo/video, in ms — NULL = not liked by the partner. Exposed in `TripImage.likes.partner`; `TripImage.favorite` is the **caller's own** like |
 
 Indexes: `trips_created(created_at DESC)`, `trip_images_trip(trip_id, created_at)`, `trip_images_media(media_id)`.
 

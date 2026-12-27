@@ -425,9 +425,13 @@
 				favorite
 			});
 			messages = messages.map((item) =>
-				item.seq === res.message.seq ? { ...item, favorite: res.message.favorite } : item
+				item.seq === res.message.seq
+					? { ...item, favorite: res.message.favorite, likes: res.message.likes }
+					: item
 			);
-			if (detail?.seq === res.message.seq) detail = { ...detail, favorite: res.message.favorite };
+			if (detail?.seq === res.message.seq) {
+				detail = { ...detail, favorite: res.message.favorite, likes: res.message.likes };
+			}
 			void cacheMessages([res.message]);
 		} catch (err) {
 			toasts.show(errorMessage(err, "Couldn't update that favorite."), 'error');
@@ -828,6 +832,8 @@
 			viewerRole={myRole}
 			{otherName}
 			senderColor={colorFor(detail.sender)}
+			{myColor}
+			{otherColor}
 			canDelete={canDeleteDetail}
 			busy={deleting}
 			ondelete={deleteDetail}

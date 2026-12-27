@@ -91,6 +91,12 @@ export interface PhotoLocation {
 	source: PhotoLocationSource;
 }
 
+/** Per-person likes ("hearts") on a picture, drawing or trip photo/video. */
+export interface Likes {
+	owner: boolean;
+	partner: boolean;
+}
+
 export interface Message {
 	seq: number;
 	clientId: string;
@@ -103,8 +109,10 @@ export interface Message {
 	readAt: string | null;
 	/** Only set on picture messages sent with location enabled (null otherwise). */
 	location: PhotoLocation | null;
-	/** Hearted by either person (shared favorite; pictures and drawings can be favorited). */
+	/** True when the signed-in caller likes this picture/drawing (their own like). */
 	favorite: boolean;
+	/** Who likes this picture/drawing — both people's likes (pictures and drawings only). */
+	likes: Likes;
 }
 
 export interface PhotoHistoryResponse {
@@ -139,8 +147,10 @@ export interface TripImage {
 	takenAt: string | null;
 	/** When the photo was added to the trip. */
 	createdAt: string;
-	/** Hearted by either person (shared favorite). */
+	/** True when the signed-in caller likes this item (their own like). */
 	favorite: boolean;
+	/** Who likes this item — both people's likes. */
+	likes: Likes;
 }
 
 /** One trip photo/video as listed in the History timeline (when the setting is on). */
