@@ -1,6 +1,6 @@
 # ADR-0010 — Spicy: an end-to-end encrypted section for photos and shared notes
 
-**Status:** accepted — 2026-12-27 (first shipped in v0.2.0; amended 2026-12-27 for v0.2.1: keypad lock screen, away grace period instead of instant lock, password-manager-proof inputs)
+**Status:** accepted — 2026-12-27 (first shipped in v0.2.0; amended 2026-12-27 for v0.2.1: keypad lock screen, away grace period instead of instant lock, password-manager-proof inputs; amended 2026-12-27 for v0.2.2: per-person flame likes + like filters on Spicy pictures, metadata only)
 **Relates to:** [03 §3.17–3.19](../03-data-model.md), [04 §4.38–4.45](../04-api-specification.md), [05 §2.9](../05-pwa-client.md), [08 §6](../08-security-privacy.md)
 
 ## Context
@@ -41,12 +41,12 @@ CEK ──AES-GCM, fresh 12-byte IV per message──▶ full image, thumbnail, 
 
 ### 3. Server storage & API (ciphertext only)
 
-- **Migration `0012_spicy.sql`:** `spicy_key` (single row: `keyId`, `kdf`, `iterations`, `salt`, `wrapped_cek`, `set_by`, timestamps), `spicy_items` (`id`, `added_by`, timestamps, `full_bytes`, `thumb_bytes`, `meta_bytes`), `spicy_notes` (`id`, `added_by`, `body` base64 ciphertext, timestamps).
+- **Migration `0012_spicy.sql` (+ `0014_spicy_likes.sql`, v0.2.2):** `spicy_key` (single row: `keyId`, `kdf`, `iterations`, `salt`, `wrapped_cek`, `set_by`, timestamps), `spicy_items` (`id`, `added_by`, timestamps, `full_bytes`, `thumb_bytes`, `meta_bytes`, plus `owner_favorited_at` / `partner_favorited_at` per-person like timestamps from 0014), `spicy_notes` (`id`, `added_by`, `body` base64 ciphertext, timestamps).
 - **Files:** `DATA_DIR/spicy/<id>-{full,thumb,meta}.bin` — written atomically, byte-for-byte as uploaded, **never** sniffed, decoded, resized or logged. Deleting an item removes all three files; reset removes the directory.
 - **Endpoints** (any signed-in member; both people share the vault):
   - `GET /spicy/key` → `{ key: SpicyKeyInfo | null }`; `PUT /spicy/key` `{ kdf?, iterations, salt, wrappedCek }` → `{ key }`;
-  - `GET /spicy/items?limit&before` → `{ items, hasMore, nextCursor }` (keyset paged, newest first; metadata only);
-  - `POST /spicy/items` multipart `full`, `thumb`, `meta` → `{ item }`; `DELETE /spicy/items/{id}`;
+  - `GET /spicy/items?limit&before[&likedBy=me|other|both]` → `{ items, hasMore, nextCursor }` (keyset paged, newest first; metadata only, each item with both people's `likes` + the caller's `favorite`; `likedBy` filters by flames, legacy `favorite=1` = `me`);
+  - `POST /spicy/items` multipart `full`, `thumb`, `meta` → `{ item }`; `PATCH /spicy/items/{id}/favorite { favorite }` → `{ item }` (per-person flame like, same rules as History/trip likes); `DELETE /spicy/items/{id}`;
   - `GET /spicy/items/{id}/{part}` → `application/octet-stream`, `Content-Disposition: attachment`, `Cache-Control: private, no-store`, `nosniff`;
   - `GET/POST /spicy/notes`, `PATCH/DELETE /spicy/notes/{id}`; `DELETE /spicy` erases everything (items, notes, key, files).
 - **Validation is size/shape only:** base64 sanity and byte bounds (full ≤ 8 MiB, thumb ≤ 1 MiB, meta ≤ 16 KiB, note ciphertext ≤ 128 KiB); KDF iterations 100 000–2 000 000; wrapped key 44–256 bytes. The server cannot (and does not try to) verify passwords or read content.
@@ -54,7 +54,7 @@ CEK ──AES-GCM, fresh 12-byte IV per message──▶ full image, thumbnail, 
 
 ### 4. Lock model & UX
 
-- **Bottom navigation** becomes Home · History · **Spicy** · Settings. `/spicy` has two sub-tabs: **Timeline** (day-grouped grid of decrypted thumbnails, uploader dot, detail sheet with full picture, caption, Save image, Delete, "Load older") and **Notes** (decrypted shared note cards with add/edit/delete).
+- **Bottom navigation** becomes Home · History · **Spicy** · Settings. `/spicy` has two sub-tabs: **Timeline** (day-grouped grid of decrypted thumbnails, uploader dot, **flame like badges + "Liked by you" / "Liked by <name>" filters** (v0.2.2 — per-person likes like History, flame icons instead of hearts; both pressed = liked by both; server-filtered `likedBy=me|other|both` with paged Load older; detail sheet with full picture, caption, both-people likes row + Like button, Save image, Delete, "Load older") and **Notes** (decrypted shared note cards with add/edit/delete).
 - **Settings → Spicy card:** set the master password (new + confirm, no length limit), change it (current + new + confirm; verifies the old one locally), see who set it and when; choose a 6-digit code for this device right after setup (optional — otherwise the Spicy tab asks for it) or "Forget this device"; "Reset Spicy…" erases everything after a confirm dialog.
 - **Gate (`SpicyGate.svelte`):** if no vault exists → "Spicy isn't set up yet" + link to Settings; if no local code cache → "Set up Spicy on this device" (master password) → choose code → unlock; if a local code exists → the **minimal lock screen**: no page header, intro, card, footer or title — just six dots and a **4×3 round-button keypad** (`1 2 3 / 4 5 6 / 7 8 9 / C 0 Del`, `SpicyKeypad.svelte`) plus a tiny "Forgot code?" text link. There is **no input and no Enter**: the 6th digit immediately calls `unlockWithCode` (5 wrong tries → 30 s cool-down; "Forgot code?" → master password → choose a new code). The choose-code flow is a two-step keypad (new → confirm, auto-submit, mismatch restarts); desktop keyboards work too (digits/Backspace/Escape). Unlocking needs no network when the device cache exists.
 - **No password fields (v0.2.1):** 6-digit codes are only entered on the keypad (no `<input>` → no system keyboard, nothing for password managers to detect). The master password uses `SecretInput`: a `type="text"` input masked with CSS `-webkit-text-security: disc` (Chromium/Safari) plus `autocomplete="off"` and `data-1p-ignore` / `data-lpignore` / `data-bwignore` / `data-form-type="other"`, falling back to `type="password"` only where CSS masking is unsupported. Google Password Manager / iCloud Keychain / 1Password / LastPass / Bitwarden therefore see no password form to offer to save or fill.
@@ -64,7 +64,7 @@ CEK ──AES-GCM, fresh 12-byte IV per message──▶ full image, thumbnail, 
 ### 5. What the server (and a database/backup thief) can still see
 
 - That a Spicy vault exists, the KDF parameters and wrapped CEK (cracking the master password is an offline PBKDF2 attack against the passphrase).
-- Item ids, uploader role, upload/update timestamps, ciphertext byte sizes, the number of items and notes; note ids/timestamps; access times/IPs in logs (no content, no query strings).
+- Item ids, uploader role, upload/update timestamps, ciphertext byte sizes, **per-person likes (which role flamed which item and when — stored in plaintext columns so the server can filter `likedBy=me|other|both`, like History/trip likes; the like is metadata only and never touches ciphertext)**, the number of items and notes; note ids/timestamps; access times/IPs in logs (no content, no query strings).
 - Traffic timing/sizes to/from Cloudflare and the network.
 - It cannot see: master password, 6-digit codes, KEK, plaintext CEK, image pixels, thumbnails, captions, original dimensions, note text, filenames or location.
 

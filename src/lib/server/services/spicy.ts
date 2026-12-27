@@ -12,7 +12,9 @@ import {
 	base64ToBytes,
 	isValidBase64Within
 } from '#lib/shared/spicy-crypto.ts';
+import type { LikeFilter } from '#lib/shared/likes.ts';
 import type {
+	Likes,
 	Role,
 	SpicyItem,
 	SpicyItemPart,
@@ -47,6 +49,8 @@ interface SpicyItemRow {
 	full_bytes: number;
 	thumb_bytes: number;
 	meta_bytes: number;
+	owner_favorited_at: number | null;
+	partner_favorited_at: number | null;
 }
 
 interface SpicyNoteRow {
@@ -171,7 +175,20 @@ export function setSpicyKey(
 // Encrypted pictures
 // ---------------------------------------------------------------------------------------------
 
-function itemRowToApi(row: SpicyItemRow): SpicyItem {
+/** Like timestamp column for a role (same per-person naming as messages / trip images). */
+export function spicyItemLikeColumn(role: Role): 'owner_favorited_at' | 'partner_favorited_at' {
+	return role === 'owner' ? 'owner_favorited_at' : 'partner_favorited_at';
+}
+
+function itemLikes(row: SpicyItemRow): Likes {
+	return {
+		owner: row.owner_favorited_at !== null,
+		partner: row.partner_favorited_at !== null
+	};
+}
+
+function itemRowToApi(row: SpicyItemRow, viewerRole: Role = 'owner'): SpicyItem {
+	const likes = itemLikes(row);
 	return {
 		id: row.id,
 		addedBy: row.added_by_role,
@@ -179,12 +196,14 @@ function itemRowToApi(row: SpicyItemRow): SpicyItem {
 		updatedAt: iso(row.updated_at),
 		fullBytes: row.full_bytes,
 		thumbBytes: row.thumb_bytes,
-		metaBytes: row.meta_bytes
+		metaBytes: row.meta_bytes,
+		favorite: viewerRole === 'owner' ? likes.owner : likes.partner,
+		likes
 	};
 }
 
 const SELECT_ITEM = `SELECT i.id, i.added_by, u.role AS added_by_role, i.created_at, i.updated_at,
-	i.full_bytes, i.thumb_bytes, i.meta_bytes
+	i.full_bytes, i.thumb_bytes, i.meta_bytes, i.owner_favorited_at, i.partner_favorited_at
 	FROM spicy_items i JOIN users u ON u.id = i.added_by`;
 
 function itemFilePath(id: string, part: SpicyItemPart): string {
@@ -238,7 +257,7 @@ export async function createSpicyItem(
 	}
 	const row = db().prepare(`${SELECT_ITEM} WHERE i.id = ?`).get(id) as SpicyItemRow | undefined;
 	if (!row) throw new ApiError(500, 'internal_error', 'Could not save the Spicy picture.');
-	return itemRowToApi(row);
+	return itemRowToApi(row, auth.user.role);
 }
 
 /** Keyset cursor for the newest-first list: (created_at DESC, id DESC). */
@@ -255,29 +274,53 @@ export function parseSpicyItemCursor(raw: string): { createdMs: number; id: stri
 	return { createdMs, id: match[2] };
 }
 
-/** One page of encrypted pictures, newest first. */
-export function listSpicyItems(
-	query: { limit?: number; before?: string | null } = {}
-): SpicyItemsResponse {
+export interface SpicyItemListQuery {
+	limit?: number;
+	before?: string | null;
+	/** Caller's role (decides `favorite` and the me/other like filter columns). Defaults to owner. */
+	viewerRole?: Role;
+	/** Filter to pictures liked by the caller (`me`), the other person (`other`) or both. */
+	likedBy?: LikeFilter | null;
+	/** Legacy alias for `likedBy: 'me'`. */
+	favoritesOnly?: boolean;
+}
+
+/**
+ * One page of encrypted pictures, newest first, each with both people's likes (`likes`) and the
+ * caller's own like (`favorite`). `likedBy` restricts the page to pictures liked by the caller
+ * (`me`), the other person (`other`) or both (`both`); cursor paging works the same either way.
+ */
+export function listSpicyItems(query: SpicyItemListQuery = {}): SpicyItemsResponse {
 	const limit = Math.min(
 		LIMITS.spicyPageMax,
 		Math.max(1, Math.round(query.limit ?? LIMITS.spicyPageDefault))
 	);
-	let cursorClause = '';
-	let cursorParams: Array<number | string> = [];
+	const viewerRole: Role = query.viewerRole ?? 'owner';
+	const otherRole: Role = viewerRole === 'owner' ? 'partner' : 'owner';
+	const filter: LikeFilter | null = query.likedBy ?? (query.favoritesOnly ? 'me' : null);
+	const conditions: string[] = [];
+	const params: Array<number | string> = [];
 	if (query.before) {
 		const cursor = parseSpicyItemCursor(query.before);
 		if (!cursor) {
 			throw new ApiError(400, 'validation_error', 'before must be a cursor returned by this endpoint.');
 		}
-		cursorClause = ' WHERE (i.created_at < ? OR (i.created_at = ? AND i.id < ?))';
-		cursorParams = [cursor.createdMs, cursor.createdMs, cursor.id];
+		conditions.push('(i.created_at < ? OR (i.created_at = ? AND i.id < ?))');
+		params.push(cursor.createdMs, cursor.createdMs, cursor.id);
 	}
+	if (filter === 'me') {
+		conditions.push(`i.${spicyItemLikeColumn(viewerRole)} IS NOT NULL`);
+	} else if (filter === 'other') {
+		conditions.push(`i.${spicyItemLikeColumn(otherRole)} IS NOT NULL`);
+	} else if (filter === 'both') {
+		conditions.push('i.owner_favorited_at IS NOT NULL AND i.partner_favorited_at IS NOT NULL');
+	}
+	const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
 	const rows = db()
-		.prepare(`${SELECT_ITEM}${cursorClause} ORDER BY i.created_at DESC, i.id DESC LIMIT ?`)
-		.all(...cursorParams, limit + 1) as unknown as SpicyItemRow[];
+		.prepare(`${SELECT_ITEM}${whereClause} ORDER BY i.created_at DESC, i.id DESC LIMIT ?`)
+		.all(...params, limit + 1) as unknown as SpicyItemRow[];
 	const hasMore = rows.length > limit;
-	const items = rows.slice(0, limit).map(itemRowToApi);
+	const items = rows.slice(0, limit).map((row) => itemRowToApi(row, viewerRole));
 	return {
 		items,
 		hasMore,
@@ -285,10 +328,31 @@ export function listSpicyItems(
 	};
 }
 
-export function getSpicyItem(id: string): SpicyItem | null {
+/**
+ * Like / unlike one Spicy picture (the "flame") for the signed-in caller. Each person has their
+ * own like timestamp (`owner_favorited_at` / `partner_favorited_at`), so either of you can flame
+ * or unflame any picture for yourself without changing the other person's like. Re-liking keeps
+ * the first like time. Likes are metadata only — the ciphertext files are never touched.
+ */
+export function setSpicyItemFavorite(auth: AuthContext, id: string, favorite: boolean): SpicyItem {
+	if (!ITEM_ID_RE.test(id)) throw new ApiError(404, 'not_found', 'Spicy item not found.');
+	const row = db().prepare(`${SELECT_ITEM} WHERE i.id = ?`).get(id) as SpicyItemRow | undefined;
+	if (!row) throw new ApiError(404, 'not_found', 'Spicy item not found.');
+	const column = spicyItemLikeColumn(auth.user.role);
+	const current = column === 'owner_favorited_at' ? row.owner_favorited_at : row.partner_favorited_at;
+	const next = favorite ? (current ?? Date.now()) : null;
+	db().prepare(`UPDATE spicy_items SET ${column} = ? WHERE id = ?`).run(next, id);
+	const updated = db().prepare(`${SELECT_ITEM} WHERE i.id = ?`).get(id) as
+		| SpicyItemRow
+		| undefined;
+	if (!updated) throw new ApiError(404, 'not_found', 'Spicy item not found.');
+	return itemRowToApi(updated, auth.user.role);
+}
+
+export function getSpicyItem(id: string, viewerRole: Role = 'owner'): SpicyItem | null {
 	if (!ITEM_ID_RE.test(id)) return null;
 	const row = db().prepare(`${SELECT_ITEM} WHERE i.id = ?`).get(id) as SpicyItemRow | undefined;
-	return row ? itemRowToApi(row) : null;
+	return row ? itemRowToApi(row, viewerRole) : null;
 }
 
 /** Read one ciphertext part (`full`, `thumb` or `meta`) of an item. Throws 404 when missing. */

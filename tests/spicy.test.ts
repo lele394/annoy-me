@@ -264,6 +264,86 @@ describe('spicy encrypted pictures', () => {
 		await expectApiErrorAsync(() => spicy.deleteSpicyItem(third.id), 404, 'not_found');
 		await expectApiErrorAsync(() => spicy.deleteSpicyItem('../x'), 404, 'not_found');
 	});
+
+	it('likes (flames): per-person toggles, like filters and paging, without touching ciphertext', async () => {
+		const first = await spicy.createSpicyItem(owner, parts(100, 40, 30, 1));
+		const second = await spicy.createSpicyItem(partner, parts(110, 41, 31, 2));
+		const third = await spicy.createSpicyItem(owner, parts(120, 42, 32, 3));
+		setItemCreatedAt(first.id, 1_000);
+		setItemCreatedAt(second.id, 2_000);
+		setItemCreatedAt(third.id, 3_000);
+
+		// Fresh items carry no likes and the caller's own `favorite` is false.
+		expect(first.likes).toEqual({ owner: false, partner: false });
+		expect(first.favorite).toBe(false);
+		expect(spicy.listSpicyItems({ viewerRole: 'partner' }).items.every((item) => !item.favorite)).toBe(true);
+
+		// Each person likes for themselves: owner likes the oldest; partner likes the oldest two.
+		const own1 = spicy.setSpicyItemFavorite(owner, first.id, true);
+		expect(own1.favorite).toBe(true);
+		expect(own1.likes).toEqual({ owner: true, partner: false });
+		expect(own1.updatedAt).toBe(new Date(1_000).toISOString()); // liking never bumps updated_at
+		expect(spicy.getSpicyItem(second.id)!.likes).toEqual({ owner: false, partner: false });
+
+		const p1 = spicy.setSpicyItemFavorite(partner, first.id, true);
+		expect(p1.favorite).toBe(true);
+		expect(p1.likes).toEqual({ owner: true, partner: true });
+		const p2 = spicy.setSpicyItemFavorite(partner, second.id, true);
+		expect(p2.likes).toEqual({ owner: false, partner: true });
+
+		// The same item looks different to each viewer: `favorite` is the caller's own like.
+		const asOwner = new Map(spicy.listSpicyItems({ viewerRole: 'owner' }).items.map((item) => [item.id, item]));
+		const asPartner = new Map(spicy.listSpicyItems({ viewerRole: 'partner' }).items.map((item) => [item.id, item]));
+		expect(asOwner.get(first.id)).toMatchObject({ favorite: true, likes: { owner: true, partner: true } });
+		expect(asPartner.get(first.id)).toMatchObject({ favorite: true, likes: { owner: true, partner: true } });
+		expect(asOwner.get(second.id)).toMatchObject({ favorite: false, likes: { owner: false, partner: true } });
+		expect(asPartner.get(second.id)).toMatchObject({ favorite: true, likes: { owner: false, partner: true } });
+		expect(asOwner.get(third.id)).toMatchObject({ favorite: false, likes: { owner: false, partner: false } });
+
+		// Filters: liked by the caller (`me`), by the other person (`other`), or by both (`both`).
+		expect(spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'me' }).items.map((item) => item.id)).toEqual([first.id]);
+		expect(spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'other' }).items.map((item) => item.id)).toEqual([second.id, first.id]);
+		expect(spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'both' }).items.map((item) => item.id)).toEqual([first.id]);
+		expect(spicy.listSpicyItems({ viewerRole: 'partner', likedBy: 'me' }).items.map((item) => item.id)).toEqual([second.id, first.id]);
+		expect(spicy.listSpicyItems({ viewerRole: 'partner', likedBy: 'other' }).items.map((item) => item.id)).toEqual([first.id]);
+		expect(spicy.listSpicyItems({ viewerRole: 'partner', likedBy: 'both' }).items.map((item) => item.id)).toEqual([first.id]);
+		// Legacy `favoritesOnly` is an alias for likedBy=me.
+		expect(spicy.listSpicyItems({ viewerRole: 'partner', favoritesOnly: true }).items.map((item) => item.id)).toEqual([second.id, first.id]);
+		// Cursor paging works with an active filter (no overlap, no skipped liked items).
+		const f1 = spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'other', limit: 1 });
+		expect(f1.items.map((item) => item.id)).toEqual([second.id]);
+		expect(f1.hasMore).toBe(true);
+		const f2 = spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'other', limit: 1, before: f1.nextCursor });
+		expect(f2.items.map((item) => item.id)).toEqual([first.id]);
+		expect(f2.hasMore).toBe(false);
+		expect(f2.nextCursor).toBeNull();
+
+		// Re-liking keeps that person's first like timestamp; unliking only clears that person's like.
+		const likeTime = (id: string, column: 'owner_favorited_at' | 'partner_favorited_at') =>
+			(db().prepare(`SELECT ${column} AS t FROM spicy_items WHERE id = ?`).get(id) as { t: number | null }).t;
+		const ownerUntil = likeTime(first.id, 'owner_favorited_at');
+		expect(ownerUntil).toBeTypeOf('number');
+		spicy.setSpicyItemFavorite(owner, first.id, true);
+		expect(likeTime(first.id, 'owner_favorited_at')).toBe(ownerUntil);
+		const off = spicy.setSpicyItemFavorite(owner, first.id, false);
+		expect(off.favorite).toBe(false);
+		expect(off.likes).toEqual({ owner: false, partner: true });
+		expect(likeTime(first.id, 'owner_favorited_at')).toBeNull();
+		expect(likeTime(first.id, 'partner_favorited_at')).toBeTypeOf('number');
+		expect(spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'both' }).items).toEqual([]);
+		expect(spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'me' }).items).toEqual([]);
+		expect(spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'other' }).items.map((item) => item.id)).toEqual([second.id, first.id]);
+
+		// Unknown / malformed ids → 404; liking never touches the ciphertext files.
+		expectApiError(() => spicy.setSpicyItemFavorite(owner, 'spi_doesnotexist', true), 404, 'not_found');
+		expectApiError(() => spicy.setSpicyItemFavorite(owner, '../x', true), 404, 'not_found');
+		expect(fileCount(config.spicyDir)).toBe(9);
+		expect(fs.readFileSync(path.join(config.spicyDir, `${first.id}-full.bin`)).equals(parts(100, 40, 30, 1).full)).toBe(true);
+
+		// Deleting a liked picture removes it (and its likes) with the row + files.
+		await spicy.deleteSpicyItem(first.id);
+		expect(spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'other' }).items.map((item) => item.id)).toEqual([second.id]);
+	});
 });
 
 describe('spicy shared notes (ciphertext only)', () => {

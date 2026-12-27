@@ -164,7 +164,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 ```
 `countdown` is `null` when none is set. `GET` returns the pair's shared countdown (either signed-in member); `PUT` sets/edits it and returns the same shape; `DELETE` removes it for both (`204`, idempotent).
 
-### Spicy (end-to-end encrypted) — `GET/PUT /spicy/key`, `/spicy/items`, `/spicy/notes`
+### Spicy (end-to-end encrypted) — `GET/PUT /spicy/key`, `/spicy/items`, `/spicy/notes` (plus `PATCH /spicy/items/{id}/favorite`)
 ```json
 // GET /spicy/key → { "key": null } | { "key": SpicyKeyInfo }
 {
@@ -179,16 +179,18 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
   }
 }
 
-// GET /spicy/items?limit=50[&before=<nextCursor>] → SpicyItemsResponse
+// GET /spicy/items?limit=50[&before=<nextCursor>][&likedBy=me|other|both] → SpicyItemsResponse
 {
   "items": [
     { "id": "spi_…", "addedBy": "owner", "createdAt": "…", "updatedAt": "…",
-      "fullBytes": 11716, "thumbBytes": 3473, "metaBytes": 108 }   // no captions, no content, no keys
+      "fullBytes": 11716, "thumbBytes": 3473, "metaBytes": 108,
+      "favorite": false, "likes": { "owner": false, "partner": true } }   // likes = metadata only; no captions/content/keys
   ],
   "hasMore": false,
   "nextCursor": null
 }
 // POST /spicy/items (multipart full, thumb, meta) → 201 { "item": SpicyItem }
+// PATCH /spicy/items/{id}/favorite { "favorite": boolean } → 200 { "item": SpicyItem }   (caller's own flame; likes + favorite updated)
 // DELETE /spicy/items/{id} → 204
 // GET /spicy/items/{id}/{full|thumb|meta} → 200 opaque ciphertext bytes
 //   content-type: application/octet-stream · content-disposition: attachment · cache-control: private, no-store · nosniff
@@ -336,8 +338,9 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | DELETE | `/countdown` | ✓ | any | Clear the countdown for both people (`204`, idempotent) |
 | GET | `/spicy/key` | ✓ | any | Public Spicy key material: `{ key: SpicyKeyInfo \| null }` (KDF params + wrapped CEK only — never a password or decryption key) |
 | PUT | `/spicy/key` | ✓ | any | Set / change the master key material `{ kdf?, iterations, salt, wrappedCek }` → `{ key }` (keeps `keyId`/`createdAt` on a password change) |
-| GET | `/spicy/items` | ✓ | any | Encrypted Spicy pictures, newest first, keyset paged (`limit`, `before`) — metadata only |
+| GET | `/spicy/items` | ✓ | any | Encrypted Spicy pictures, newest first, keyset paged (`limit`, `before`), with both people's `likes` + caller's `favorite`; `likedBy=me\|other\|both` filters (legacy `favorite=1` = `me`) — metadata only |
 | POST | `/spicy/items` | ✓ | any | Upload one encrypted picture (multipart `full`, `thumb`, `meta` ciphertext) → `201 { item }` |
+| PATCH | `/spicy/items/{id}/favorite` | ✓ | any | Flame / unflame a Spicy picture **for the caller** `{ favorite: boolean }` → `{ item }` (per-person like, like History) |
 | DELETE | `/spicy/items/{id}` | ✓ | any | Delete one Spicy picture + its 3 ciphertext files |
 | GET | `/spicy/items/{id}/{part}` | ✓ | any | Fetch ciphertext part `full` / `thumb` / `meta` (octet-stream, attachment, no-store, nosniff) |
 | GET | `/spicy/notes` | ✓ | any | All shared Spicy notes, newest first (still ciphertext `body`) |
@@ -623,7 +626,7 @@ Public key material for the end-to-end encrypted Spicy section (migration `0012_
 - **`PUT /spicy/key`** (rate limit 60 / hour / user) — request `{ "kdf"?: "PBKDF2-SHA-256", "iterations": 600000, "salt": "<base64 16–64 bytes>", "wrappedCek": "<base64 44–256 bytes>" }`. The device computed these from the master password (+ the current password when changing it): `iterations` must be an integer 100 000–2 000 000, `kdf` only `PBKDF2-SHA-256`, the base64 fields must be valid and within the byte bounds (`400 validation_error` otherwise). First call inserts the row with a fresh `keyId = sk_…` and `createdAt`; later calls update `kdf/iterations/salt/wrappedCek/setBy/updatedAt` and **keep `keyId` + `createdAt`** (the content key is unchanged — only the wrap changes). Either person can set/change it; server-side there is no way to verify the old password (the client verifies it locally before calling). → `200 { key: SpicyKeyInfo }`.
 
 ### 4.39 `GET /spicy/items` (any signed-in member)
-List encrypted Spicy pictures newest first. Query: `limit` (integer 1–100, default 50; other values → `400 validation_error`), `before` (the `nextCursor` from the previous page; invalid → `400`). Keyset order `(created_at DESC, id DESC)`, cursor format `<createdAtMs>:<spi_id>`. Response `{ items: SpicyItem[], hasMore, nextCursor }`; each item has `id`, `addedBy` role, `createdAt`, `updatedAt`, `fullBytes`, `thumbBytes`, `metaBytes` — **no captions, content, filenames or dimensions** (they live inside the encrypted `meta` blob). `nextCursor` is `null` when `hasMore` is false.
+List encrypted Spicy pictures newest first. Query: `limit` (integer 1–100, default 50; other values → `400 validation_error`), `before` (the `nextCursor` from the previous page; invalid → `400`), `likedBy=me|other|both` (timeline like filters: liked by the caller, by the other person, or by both people; anything else → `400 validation_error` `likedBy must be "me", "other" or "both".`; the legacy `favorite=1`/`true` is an alias for `me` when `likedBy` is absent). Keyset order `(created_at DESC, id DESC)`, cursor format `<createdAtMs>:<spi_id>`; filtering + cursor paging combine (a filtered page only contains matching pictures and `nextCursor` continues from the last returned one). Response `{ items: SpicyItem[], hasMore, nextCursor }`; each item has `id`, `addedBy` role, `createdAt`, `updatedAt`, `fullBytes`, `thumbBytes`, `metaBytes`, `favorite` (true when the signed-in caller flames it) and `likes: { owner, partner }` (both people's likes — metadata only) — **no captions, content, filenames or dimensions** (they live inside the encrypted `meta` blob). `nextCursor` is `null` when `hasMore` is false.
 
 ### 4.40 `POST /spicy/items` (any signed-in member; 240 / hour / user)
 Upload one encrypted picture as `multipart/form-data` with three file fields produced on the device: `full` (encrypted full-size JPEG, 28 B–8 MiB), `thumb` (encrypted thumbnail, 28 B–1 MiB), `meta` (encrypted metadata JSON, 28 B–16 KiB). Missing fields → `400 validation_error` ("Send the encrypted fields \"full\", \"thumb\" and \"meta\"."); oversized → `413 payload_too_large`. The server generates `id = spi_…`, writes the three buffers **byte-for-byte** to `DATA_DIR/spicy/<id>-{full,thumb,meta}.bin` (atomic tmp+rename; files removed if the DB insert fails) and inserts the metadata row. It never sniffs magic bytes, decodes, resizes, hashes or logs the bytes. → `201 { item: SpicyItem }`.
@@ -642,6 +645,9 @@ Upload one encrypted picture as `multipart/form-data` with three file fields pro
 
 ### 4.44 `DELETE /spicy` (any signed-in member; 10 / hour / user)
 Erases the whole Spicy section for both people after the app's explicit confirm dialog: deletes every `spicy_items` row + `DATA_DIR/spicy/` files, every `spicy_notes` row and the `spicy_key` row. → `200 { "removed": { "items": 2, "notes": 1, "key": true } }` (idempotent — zeros/false when nothing was there). A later setup generates a new `keyId`, which invalidates any device caches from before the reset.
+
+### 4.45 `PATCH /spicy/items/{id}/favorite` (any signed-in member; 600 / hour / user)
+Flame / unflame one Spicy picture for the signed-in caller: request `{ "favorite": true | false }` (`FavoritePatchSchema`; anything else → `400 validation_error`). Each person has their own like timestamp (`spicy_items.owner_favorited_at` / `partner_favorited_at`, migration `0014_spicy_likes.sql`), so either of you can like or unlike any Spicy picture without touching the other person's like; re-liking keeps that person's first like time, and `updated_at` + the ciphertext files are never touched. Unknown or malformed id → `404 not_found`. → `200 { item: SpicyItem }` with the updated `favorite` + `likes`. Likes are plaintext metadata (which role liked which opaque item id) — no picture content, caption or note is involved. Either person can like any Spicy picture; likes are deleted with the item or by `DELETE /spicy`.
 
 **Spicy is not part of the sync loop:** the PWA never polls `/spicy/*`; it fetches key info on entering the locked gate / Settings card, fetches items + notes only after unlocking on `/spicy`, and keeps **no** Spicy content in IndexedDB, Cache Storage or the service worker (the service worker skips all `/api/*`). Ciphertext is re-fetched and decrypted on the fly each time the section is unlocked.
 

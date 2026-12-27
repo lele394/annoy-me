@@ -10,6 +10,13 @@
 	import { LIMITS } from '#lib/shared/constants.ts';
 	import { groupByDay } from '#lib/shared/day-group.ts';
 	import {
+		likeFilterValue,
+		likesAriaSuffix,
+		matchesLikeFilter,
+		type LikeFilter,
+		type LikeFilterState
+	} from '#lib/shared/likes.ts';
+	import {
 		bytesToBlob,
 		decryptRaw,
 		decryptString,
@@ -23,6 +30,8 @@
 		SpicyItemsResponse
 	} from '#lib/shared/types.ts';
 	import Icon from './Icon.svelte';
+	import LikeBadges from './LikeBadges.svelte';
+	import LikeSummary from './LikeSummary.svelte';
 	import Pip from './Pip.svelte';
 	import Sheet from './Sheet.svelte';
 
@@ -57,6 +66,17 @@
 	let hasMore = $state(false);
 	let nextCursor = $state<string | null>(null);
 
+	// ---- per-person likes (flames, like the History timeline): "Liked by you" / "Liked by <name>"
+	// can be combined — both pressed = only pictures liked by both people. The server filters the
+	// list (`likedBy=me|other|both`), so paging + decryption only ever cover matching pictures.
+	let likeByYou = $state(false);
+	let likeByOther = $state(false);
+	let likeFilterState = $derived<LikeFilterState>({ you: likeByYou, other: likeByOther });
+	let activeLikeFilter = $derived<LikeFilter | null>(likeFilterValue(likeFilterState));
+	let likingId = $state<string | null>(null);
+	/** Bumped on every fresh list load (filter change / retry) so stale responses + decodes are ignored. */
+	let loadToken = 0;
+
 	/** Every decrypted blob: URL created here so lock/unmount can revoke them all. */
 	const objectUrls = new Set<string>();
 	let disposed = false;
@@ -90,16 +110,17 @@
 	}
 
 	async function loadItems(initial: boolean): Promise<void> {
-		if (itemsLoading) return;
-		if (!initial && (!hasMore || !nextCursor)) return;
+		if (!initial && (itemsLoading || !hasMore || !nextCursor)) return;
+		const token = initial ? ++loadToken : loadToken;
+		const filter = activeLikeFilter;
 		itemsLoading = true;
 		if (initial) itemsError = null;
 		try {
 			const query = `limit=${LIMITS.spicyPageDefault}${
 				!initial && nextCursor ? `&before=${encodeURIComponent(nextCursor)}` : ''
-			}`;
+			}${filter ? `&likedBy=${filter}` : ''}`;
 			const res = await api.get<SpicyItemsResponse>(`/api/v1/spicy/items?${query}`);
-			if (disposed) return;
+			if (disposed || token !== loadToken) return;
 			if (initial) {
 				for (const url of Object.values(thumbs)) revokeUrl(url);
 				items = res.items;
@@ -111,31 +132,56 @@
 				const known = new Set(items.map((item) => item.id));
 				const fresh = res.items.filter((item) => !known.has(item.id));
 				items = [...items, ...fresh];
-				void decodeItems(fresh);
+				void decodeItems(fresh, token);
 			}
 			hasMore = res.hasMore;
 			nextCursor = res.nextCursor;
 			itemsLoaded = true;
-			if (initial) void decodeItems(res.items);
+			if (initial) void decodeItems(res.items, token);
 		} catch (err) {
+			if (disposed || token !== loadToken) return;
 			if (initial) {
+				for (const url of Object.values(thumbs)) revokeUrl(url);
+				items = [];
+				thumbs = {};
+				metas = {};
+				metaFailed = {};
+				decodeErrors = {};
+				hasMore = false;
+				nextCursor = null;
 				itemsError = errorMessage(err, "Couldn't load Spicy pictures.");
 				itemsLoaded = true;
 			} else {
 				toasts.show(errorMessage(err, "Couldn't load older pictures."), 'error');
 			}
 		} finally {
-			itemsLoading = false;
+			if (token === loadToken) itemsLoading = false;
 		}
 	}
 
+	/** Toggle one of the timeline's like filters ("Liked by you" / "Liked by <name>"). */
+	function toggleLikeFilter(which: 'you' | 'other'): void {
+		if (itemsLoading) return;
+		if (which === 'you') likeByYou = !likeByYou;
+		else likeByOther = !likeByOther;
+		void loadItems(true);
+	}
+
+	/** Clear both like filter buttons (back to all Spicy photos). */
+	function clearLikeFilters(): void {
+		if (itemsLoading) return;
+		likeByYou = false;
+		likeByOther = false;
+		void loadItems(true);
+	}
+
 	/** Decrypt thumbnails + metadata for a page of items (3 at a time), then show them. */
-	async function decodeItems(list: SpicyItem[]): Promise<void> {
+	async function decodeItems(list: SpicyItem[], token: number): Promise<void> {
 		if (list.length === 0) return;
 		const sessionAtStart = spicy.sessionId;
 		const queue = [...list];
 		const stale = () =>
-			disposed || !spicy.unlocked || spicy.sessionId !== sessionAtStart;
+			disposed || !spicy.unlocked || spicy.sessionId !== sessionAtStart || token !== loadToken;
 		const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
 			while (queue.length > 0) {
 				const item = queue.shift();
@@ -184,7 +230,49 @@
 
 	function tileAria(item: SpicyItem): string {
 		const who = item.addedBy === myRole ? 'you' : otherName;
-		return `Spicy photo from ${who}, ${itemWhen(item.createdAt)}${decodeErrors[item.id] ? ", couldn't decrypt" : ''}`;
+		return `Spicy photo from ${who}, ${itemWhen(item.createdAt)}${decodeErrors[item.id] ? ", couldn't decrypt" : ''}${likesAriaSuffix(item.likes, myRole, otherName)}`;
+	}
+
+	/** Flame / unflame a Spicy photo as the signed-in person; keeps the list + open sheet in sync. */
+	async function favoriteDetail(item: SpicyItem, favorite: boolean): Promise<void> {
+		if (likingId) return;
+		if (!navigator.onLine || session.readOnly) {
+			toasts.show("You're offline — likes need a connection.", 'error');
+			return;
+		}
+		likingId = item.id;
+		try {
+			const res = await api.patch<{ item: SpicyItem }>(`/api/v1/spicy/items/${item.id}/favorite`, {
+				favorite
+			});
+			if (disposed) return;
+			const updated = res.item;
+			const matches = activeLikeFilter
+				? matchesLikeFilter(updated.likes, myRole, likeFilterState)
+				: true;
+			const has = items.some((entry) => entry.id === updated.id);
+			if (!matches) {
+				items = items.filter((entry) => entry.id !== updated.id);
+			} else if (has) {
+				items = items.map((entry) =>
+					entry.id === updated.id
+						? { ...entry, favorite: updated.favorite, likes: updated.likes }
+						: entry
+				);
+			} else {
+				// Re-liked while its filter is active: put it back in newest-first order.
+				const byNewest = (a: SpicyItem, b: SpicyItem) =>
+					Date.parse(b.createdAt) - Date.parse(a.createdAt) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+				items = [...items, updated].sort(byNewest);
+			}
+			if (detail?.id === updated.id) {
+				detail = { ...detail, favorite: updated.favorite, likes: updated.likes };
+			}
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't update that like."), 'error');
+		} finally {
+			likingId = null;
+		}
 	}
 
 	// ---- detail sheet (decrypts the full picture on demand)
@@ -469,6 +557,50 @@
 		</button>
 	</div>
 
+	<!-- Like filters (flames): "Liked by you" and "Liked by <name>" can be combined -> liked by both -->
+	{#if itemsLoaded && (items.length > 0 || hasMore || activeLikeFilter)}
+		<div class="mt-4 flex flex-wrap items-center justify-between gap-2">
+			<div class="flex flex-wrap items-center gap-2" role="group" aria-label="Filter by likes">
+				<button
+					type="button"
+					class="btn btn-sm {likeByYou ? 'btn-coral' : ''}"
+					aria-pressed={likeByYou}
+					disabled={itemsLoading}
+					onclick={() => toggleLikeFilter('you')}
+				>
+					<Icon name="flame" size={16} />
+					Liked by you
+				</button>
+				<button
+					type="button"
+					class="btn btn-sm {likeByOther ? 'btn-coral' : ''}"
+					aria-pressed={likeByOther}
+					disabled={itemsLoading}
+					onclick={() => toggleLikeFilter('other')}
+				>
+					<Icon name="flame" size={16} />
+					Liked by {otherName}
+				</button>
+			</div>
+			{#if activeLikeFilter === 'both'}
+				<span class="text-xs text-[var(--ink-soft)]">
+					Showing Spicy photos liked by both of you
+					<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
+				</span>
+			{:else if activeLikeFilter === 'me'}
+				<span class="text-xs text-[var(--ink-soft)]">
+					Showing Spicy photos liked by you
+					<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
+				</span>
+			{:else if activeLikeFilter === 'other'}
+				<span class="text-xs text-[var(--ink-soft)]">
+					Showing Spicy photos liked by {otherName}
+					<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
+				</span>
+			{/if}
+		</div>
+	{/if}
+
 	{#if !itemsLoaded && itemsLoading}
 		<div class="mt-4 grid grid-cols-3 gap-2 min-[520px]:grid-cols-4" aria-hidden="true">
 			{#each [0, 1, 2, 3] as index (index)}
@@ -489,17 +621,44 @@
 			</button>
 		</div>
 	{:else if items.length === 0}
-		<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
-			<Pip size={104} pose="wink" soft />
-			<h2 class="mt-2 text-[22px] leading-tight">No Spicy photos yet</h2>
-			<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-				Add photos for a private wall of your own. They're re-encoded and encrypted on this device before
-				upload — the server only ever holds ciphertext, and nothing here sends a notification.
-			</p>
-			<button type="button" class="btn btn-primary mt-4" onclick={openAdd}>
-				<Icon name="plus" size={18} /> Add photos
-			</button>
-		</div>
+		{#if activeLikeFilter}
+			<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
+				<Pip size={104} pose="happy" soft />
+				<h2 class="mt-2 text-[22px] leading-tight">
+					{#if activeLikeFilter === 'both'}
+						No Spicy photos liked by both yet
+					{:else if activeLikeFilter === 'me'}
+						You haven't liked any Spicy photos yet
+					{:else}
+						Nothing liked by {otherName} yet
+					{/if}
+				</h2>
+				<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
+					{#if activeLikeFilter === 'both'}
+						Flame a Spicy photo you both like and it will show up here.
+					{:else if activeLikeFilter === 'me'}
+						Tap Like on a Spicy photo and it will show up here.
+					{:else}
+						When {otherName} taps Like on a Spicy photo, it will show up here.
+					{/if}
+				</p>
+				<button type="button" class="btn mt-4" onclick={clearLikeFilters}>
+					<Icon name="chevron-left" size={16} /> Show all photos
+				</button>
+			</div>
+		{:else}
+			<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
+				<Pip size={104} pose="wink" soft />
+				<h2 class="mt-2 text-[22px] leading-tight">No Spicy photos yet</h2>
+				<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
+					Add photos for a private wall of your own. They're re-encoded and encrypted on this device before
+					upload — the server only ever holds ciphertext, and nothing here sends a notification.
+				</p>
+				<button type="button" class="btn btn-primary mt-4" onclick={openAdd}>
+					<Icon name="plus" size={18} /> Add photos
+				</button>
+			</div>
+		{/if}
 	{:else}
 		{#each grouped as day (day.key)}
 			<section class="mt-5" aria-label={day.label}>
@@ -523,6 +682,18 @@
 								<span class="skeleton absolute inset-0 !rounded-none" aria-hidden="true"></span>
 								<span class="absolute inset-0 flex items-center justify-center text-[var(--ink-soft)]" aria-hidden="true">
 									<Icon name="lock" size={20} />
+								</span>
+							{/if}
+							{#if item.likes.owner || item.likes.partner}
+								<span class="absolute left-1.5 top-1.5">
+									<LikeBadges
+										likes={item.likes}
+										viewerRole={myRole}
+										{otherName}
+										{myColor}
+										{otherColor}
+										icon="flame"
+									/>
 								</span>
 							{/if}
 							<!-- Upload owner dot, like the History timeline / trip wall -->
@@ -596,7 +767,21 @@
 				<p class="text-xs text-[var(--ink-soft)]">This photo's caption couldn't be decrypted.</p>
 			{/if}
 
+			<LikeSummary likes={detail.likes} viewerRole={myRole} {otherName} {myColor} {otherColor} icon="flame" />
 			<div class="flex flex-wrap items-center gap-2">
+				<button
+					type="button"
+					class="btn btn-sm {detail.favorite ? 'btn-coral' : ''}"
+					aria-pressed={detail.favorite}
+					aria-label={detail.favorite ? 'Remove your like' : 'Like this'}
+					disabled={likingId === detail.id}
+					onclick={() => {
+						if (detail) void favoriteDetail(detail, !detail.favorite);
+					}}
+				>
+					<Icon name="flame" size={16} />
+					{likingId === detail.id ? 'Saving…' : detail.favorite ? 'Liked' : 'Like'}
+				</button>
 				{#if detailUrl}
 					<a class="btn btn-sm" href={detailUrl} download={`spicy-${detail.id}.jpg`} rel="noopener">
 						<Icon name="download" size={16} /> Save image

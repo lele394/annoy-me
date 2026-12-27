@@ -1,7 +1,8 @@
 <script lang="ts">
-	// Small heart badges for thumbnails: one per person who likes the item, in that person's
+	// Small like badges for thumbnails: one per person who likes the item, in that person's
 	// accent colour (owner colour + other person's colour). Both badges appear when both like it.
-	// Decorative here — the tile's aria-label (likesAriaSuffix) already names who liked it.
+	// Heart on the regular timeline; Spicy passes `icon="flame"` (both use the same per-person
+	// likes). Decorative here — the tile's aria-label (likesAriaSuffix) already names who liked it.
 	import type { Likes, Role } from '#lib/shared/types.ts';
 	import { likerName } from '#lib/shared/likes.ts';
 	import Icon from './Icon.svelte';
@@ -13,9 +14,19 @@
 		myColor: string;
 		otherColor: string;
 		iconSize?: number;
+		/** Icon shown in each badge: `heart` (default, timeline) or `flame` (Spicy). */
+		icon?: string;
 	}
 
-	let { likes, viewerRole, otherName, myColor, otherColor, iconSize = 13 }: Props = $props();
+	let {
+		likes,
+		viewerRole,
+		otherName,
+		myColor,
+		otherColor,
+		iconSize = 13,
+		icon = 'heart'
+	}: Props = $props();
 
 	interface Entry {
 		role: Role;
@@ -47,7 +58,7 @@
 				style="background: {entry.color};"
 				title={entry.label}
 			>
-				<Icon name="heart" size={iconSize} />
+				<Icon name={icon} size={iconSize} />
 			</span>
 		{/each}
 	</span>

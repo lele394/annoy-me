@@ -98,7 +98,7 @@ export interface PhotoLocation {
 	source: PhotoLocationSource;
 }
 
-/** Per-person likes ("hearts") on a picture, drawing or trip photo/video. */
+/** Per-person likes (hearts on the timeline, flames in Spicy) on a picture, drawing, trip photo/video or Spicy photo. */
 export interface Likes {
 	owner: boolean;
 	partner: boolean;
@@ -326,6 +326,10 @@ export interface SpicyItem {
 	fullBytes: number;
 	thumbBytes: number;
 	metaBytes: number;
+	/** True when the signed-in caller likes (flamed) this picture — their own like. */
+	favorite: boolean;
+	/** Who likes this picture — both people's likes (metadata only; never picture content). */
+	likes: Likes;
 }
 
 export type SpicyItemPart = 'full' | 'thumb' | 'meta';

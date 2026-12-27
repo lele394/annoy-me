@@ -10,11 +10,14 @@ import { LIMITS } from '#lib/shared/constants.ts';
 
 /**
  * List encrypted Spicy pictures, newest first. Query: `limit` (1–100, default 50), `before` (the
- * `nextCursor` of the previous page). The response contains only ids, uploader role, timestamps and
- * ciphertext sizes — captions and image data live inside encrypted blobs fetched separately.
+ * `nextCursor` of the previous page) and `likedBy=me|other|both` (timeline like filters: liked by
+ * the caller, the other person, or both people; the legacy `favorite=1` is an alias for `me`).
+ * The response contains only ids, uploader role, timestamps, ciphertext sizes, both people's
+ * likes (`likes`) and the caller's own like (`favorite`) — captions and image data live inside
+ * encrypted blobs fetched separately.
  */
 export const GET = api(async (event) => {
-	requireAuth(event);
+	const auth = requireAuth(event);
 	const params = event.url.searchParams;
 	const limitRaw = params.get('limit');
 	let limit: number = LIMITS.spicyPageDefault;
@@ -36,7 +39,25 @@ export const GET = api(async (event) => {
 		}
 		before = beforeRaw;
 	}
-	return json(listSpicyItems({ limit, before }));
+	const likedByRaw = params.get('likedBy');
+	let likedBy: 'me' | 'other' | 'both' | null = null;
+	if (likedByRaw !== null && likedByRaw !== '') {
+		if (likedByRaw !== 'me' && likedByRaw !== 'other' && likedByRaw !== 'both') {
+			throw new ApiError(400, 'validation_error', 'likedBy must be "me", "other" or "both".');
+		}
+		likedBy = likedByRaw;
+	}
+	const favoriteRaw = params.get('favorite');
+	const favoritesOnly = likedBy === null && (favoriteRaw === '1' || favoriteRaw === 'true');
+	return json(
+		listSpicyItems({
+			limit,
+			before,
+			viewerRole: auth.user.role,
+			likedBy,
+			favoritesOnly
+		})
+	);
 });
 
 /**

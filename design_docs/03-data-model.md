@@ -38,7 +38,7 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 | Enumerations | `TEXT` with `CHECK (col IN (...))` (SQLite has no enum type). |
 | JSON | API payloads are built in repo/service code (camelCase); DB columns are snake_case. No JSON columns needed in v1. |
 | Deletes | Hard deletes. Dependent rows use `ON DELETE CASCADE`; media rows/files are cleaned when unreferenced (see §6). |
-| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`, `0009_media_timeline_colors.sql`, `0010_per_person_likes.sql`, `0011_countdown.sql`, `0012_spicy.sql`, `0013_spicy_lock_timeout.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
+| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`, `0009_media_timeline_colors.sql`, `0010_per_person_likes.sql`, `0011_countdown.sql`, `0012_spicy.sql`, `0013_spicy_lock_timeout.sql`, `0014_spicy_likes.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
 
 **Migration `0002_photo_location.sql`** (reciprocal messaging + picture history): adds the nullable `photo_lat`, `photo_lon`, `photo_accuracy_m`, `photo_location_source` columns to `messages` and the composite index `messages_kind_seq` on `messages(kind, seq)` (History queries: `WHERE kind = 'picture' AND seq < ? ORDER BY seq DESC`). No existing column changes — `sender_id`/`read_at` already supported both senders and one recipient per message.
 
@@ -63,6 +63,8 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 **Migration `0012_spicy.sql`** (Spicy, end-to-end encrypted section, 2026-12-27): adds `spicy_key` (§3.17, one row per pair with the public KDF parameters + the wrapped content key), `spicy_items` (§3.18, one encrypted picture per row; ciphertext files in `DATA_DIR/spicy`), and `spicy_notes` (§3.19, shared notes stored as base64 ciphertext). No plaintext, master password, 6-digit code or unwrapped key ever reaches these tables; the server treats every value as opaque ciphertext. Additive only — existing data untouched.
 
 **Migration `0013_spicy_lock_timeout.sql`** (Spicy auto-lock grace period, 2026-12-27, v0.2.1): adds `users.spicy_lock_minutes INTEGER NOT NULL DEFAULT 3 CHECK (spicy_lock_minutes BETWEEN 0 AND 60)` — per-user number of minutes the unlocked Spicy key survives after leaving `/spicy` or hiding the app before the 6-digit code is required again (`Me.config.spicyLockMinutes`, edited in Settings → Spicy via `PATCH /me { spicyLockMinutes }`; `0` = lock immediately; closing/reloading the app or tapping Lock always locks at once). Additive only.
+
+**Migration `0014_spicy_likes.sql`** (Spicy likes / "flames", 2026-12-27, v0.2.2): adds `owner_favorited_at INTEGER` and `partner_favorited_at INTEGER` to `spicy_items` (NULL = not liked, ms of that person's first like) — the same per-person like columns as `messages` and `trip_images` (0010), so either person can flame/unflame a Spicy picture for themselves and the timeline can filter by "Liked by you", "Liked by <name>" or both (`likedBy=me|other|both`). Likes are metadata only (who liked which opaque item id); content, captions and notes stay ciphertext. Additive only; existing items default to no likes.
 
 Connection pragmas (set on open):
 
@@ -383,8 +385,10 @@ Encrypted Spicy pictures (migration `0012_spicy.sql`). The actual ciphertext liv
 | `created_at` | INTEGER | NOT NULL | Server time when added — used for display order, day grouping and keyset paging (`(created_at DESC, id DESC)`) |
 | `updated_at` | INTEGER | NOT NULL | Same as `created_at` (items are immutable; captions live inside the encrypted `meta` blob) |
 | `full_bytes` / `thumb_bytes` / `meta_bytes` | INTEGER | NOT NULL | Ciphertext byte sizes (all the server knows about the content) |
+| `owner_favorited_at` | INTEGER | NULL (added by 0014) | When the owner liked ("flamed") this picture; NULL = not liked. Exposed as `likes.owner` / caller's `favorite` |
+| `partner_favorited_at` | INTEGER | NULL (added by 0014) | When the partner liked this picture; NULL = not liked. Exposed as `likes.partner` / caller's `favorite` |
 
-Index: `spicy_items_created(created_at DESC, id DESC)`. No caption, MIME type, dimensions, filename or location columns exist — those are inside the encrypted `meta` blob (client-side: `{ v: 1, caption, width, height }`). Deleting the row also removes the three files; either person can delete any item.
+Index: `spicy_items_created(created_at DESC, id DESC)`. No caption, MIME type, dimensions, filename or location columns exist — those are inside the encrypted `meta` blob (client-side: `{ v: 1, caption, width, height }`). Likes (`owner_favorited_at` / `partner_favorited_at`, `PATCH /spicy/items/{id}/favorite`, filtered list via `likedBy`) are per-person metadata only — they never touch the ciphertext files and reveal only which role liked which opaque item id. Deleting the row also removes the three files; either person can delete any item.
 
 ### 3.19 `spicy_notes`
 
