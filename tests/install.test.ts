@@ -41,6 +41,8 @@ describe('install reset (backup + fresh state)', () => {
 		messages.createMessage(ownerAuth, { clientId: makeClientId(), kind: 'notify', body: 'hello' });
 		messages.createMessage(partnerAuth, { clientId: makeClientId(), kind: 'silent', body: 'hi back' });
 		fs.writeFileSync(path.join(config.uploadsDir, 'keep-me.webp'), 'fake-image-bytes');
+		fs.mkdirSync(config.spicyDir, { recursive: true });
+		fs.writeFileSync(path.join(config.spicyDir, 'keep-me-cipher.bin'), 'fake-ciphertext-bytes');
 
 		const before = {
 			users: count('users'),
@@ -67,6 +69,10 @@ describe('install reset (backup + fresh state)', () => {
 		expect(fs.existsSync(path.join(backupData, 'app.db'))).toBe(true);
 		expect(fs.readFileSync(path.join(backupData, 'uploads', 'keep-me.webp'), 'utf8')).toBe(
 			'fake-image-bytes'
+		);
+		// Spicy ciphertext files are moved into the backup too (still ciphertext — never plaintext).
+		expect(fs.readFileSync(path.join(backupData, 'spicy', 'keep-me-cipher.bin'), 'utf8')).toBe(
+			'fake-ciphertext-bytes'
 		);
 		const manifest = JSON.parse(fs.readFileSync(path.join(result.backupDir, 'manifest.json'), 'utf8'));
 		expect(manifest).toMatchObject({ reason: 'install-reset', mediaFiles: 1 });
@@ -96,8 +102,11 @@ describe('install reset (backup + fresh state)', () => {
 			{ id: 'usr_partner', role: 'partner', display_name: 'Partner', claimed_at: null }
 		]);
 		expect(count('sharing_settings')).toBe(2);
-		expect(count('schema_migrations')).toBe(11);
+		expect(count('schema_migrations')).toBe(12);
 		expect(count('countdown')).toBe(0);
+		expect(count('spicy_items')).toBe(0);
+		expect(count('spicy_notes')).toBe(0);
+		expect(count('spicy_key')).toBe(0);
 		// Fresh installs include trip media in the timeline and start with the 50 / 25 window.
 		const defaults = db()
 			.prepare('SELECT include_trip_media, timeline_window, timeline_step, accent_color FROM users')

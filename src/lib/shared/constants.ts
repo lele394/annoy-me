@@ -52,6 +52,18 @@ export const LIMITS = {
 	/** Shared "until we see each other again" countdown: label length and how far ahead it can be set. */
 	countdownLabelMax: 60,
 	countdownHorizonDays: 3650,
+	/** Spicy (E2E encrypted): sizes are for the ciphertext blobs the server accepts. */
+	spicyMaxFullBytes: 8 * 1024 * 1024,
+	spicyMaxThumbBytes: 1024 * 1024,
+	spicyMaxMetaBytes: 16 * 1024,
+	spicyMaxNoteBytes: 128 * 1024,
+	/** Max plaintext note length in the UI (UTF-8 worst case fits comfortably in spicyMaxNoteBytes). */
+	spicyNotePlainMax: 20_000,
+	spicyCaptionMax: 300,
+	spicyPageDefault: 50,
+	spicyPageMax: 100,
+	spicyIterationsMin: 100_000,
+	spicyIterationsMax: 2_000_000,
 	presenceWindowMs: 90_000,
 	heartbeatIntervalMs: 60_000,
 	locationIntervalMinutes: 5,

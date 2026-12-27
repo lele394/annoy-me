@@ -12,6 +12,8 @@ loadEnv();
 const dataDir = dataDirFromEnv();
 const dbPath = path.join(dataDir, 'app.db');
 const uploadsDir = path.join(dataDir, 'uploads');
+// Spicy ciphertext files: encrypted on the devices, so a backup only ever contains ciphertext.
+const spicyDir = path.join(dataDir, 'spicy');
 if (!fs.existsSync(dbPath)) {
 	console.error(`No database at ${dbPath}. Run "npm run setup" first.`);
 	process.exit(1);
@@ -27,7 +29,18 @@ const target = path.join(setDir, 'app.db');
 const source = new DatabaseSync(dbPath, { readOnly: true });
 const pages = await backup(source, target);
 const counts = {};
-for (const table of ['users', 'devices', 'messages', 'media', 'location_samples', 'heart_rate_samples']) {
+for (const table of [
+	'users',
+	'devices',
+	'messages',
+	'media',
+	'location_samples',
+	'heart_rate_samples',
+	'countdown',
+	'spicy_key',
+	'spicy_items',
+	'spicy_notes'
+]) {
 	try {
 		counts[table] = source.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
 	} catch {
@@ -49,6 +62,19 @@ if (fs.existsSync(uploadsDir)) {
 	};
 	walk(destUploads);
 }
+let spicyFiles = 0;
+if (fs.existsSync(spicyDir)) {
+	const destSpicy = path.join(setDir, 'spicy');
+	fs.cpSync(spicyDir, destSpicy, { recursive: true });
+	const walk = (dir) => {
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory()) walk(full);
+			else spicyFiles += 1;
+		}
+	};
+	walk(destSpicy);
+}
 fs.writeFileSync(
 	path.join(setDir, 'manifest.json'),
 	JSON.stringify(
@@ -57,6 +83,7 @@ fs.writeFileSync(
 			pages,
 			counts,
 			mediaFiles,
+			spicyFiles,
 			appVersion: getBuildInfo().version,
 			appCommit: getBuildInfo().commit
 		},
@@ -77,4 +104,4 @@ for (const old of sets.slice(14)) {
 }
 
 console.log(`Backup written to ${setDir}`);
-console.log(`  ${JSON.stringify(counts)} · ${mediaFiles} media file(s) · ${pages} page(s)`);
+console.log(`  ${JSON.stringify(counts)} · ${mediaFiles} media file(s) · ${spicyFiles} Spicy file(s) (ciphertext) · ${pages} page(s)`);

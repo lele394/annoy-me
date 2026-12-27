@@ -64,6 +64,7 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | Accent colour (`users.accent_color`) | `#rrggbb` (stored lowercase) or `null`; defaults owner `#6b9bff` (sky), partner `#ff6b5c` (coral) — `User.accentColor`, `Me.partner.accentColor`, `PATCH /me { accentColor }` |
 | Trip photo order (`users.trip_photo_order`) | `oldest` (default) or `newest` — per-user setting (`Me.config.tripPhotoOrder`) |
 | Countdown (`PUT /countdown`) | `targetAt` ISO-8601 date-time, must be in the future and within **10 years** (past → `400 validation_error` "Pick a time in the future."; beyond 10 years → `400`); `label` optional, trimmed, ≤ 60 chars. One shared countdown per pair; either person can set, edit or clear (120 mutations / hour / user) |
+| **Spicy ciphertext** (E2E encrypted, v0.2.0) | `spicy_key`: `kdf` `PBKDF2-SHA-256`, `iterations` 100 000–2 000 000, `salt` base64 16–64 bytes, `wrappedCek` base64 44–256 bytes. `spicy_items` upload: `full` ciphertext 28 B–8 MiB, `thumb` 28 B–1 MiB, `meta` 28 B–16 KiB (multipart fields, opaque bytes). `spicy_notes`: `body` base64 ciphertext 28 B–128 KiB (UI text limit 20 000 chars). Item list `limit` 1–100 (default 50), `before` = `nextCursor`. The server only validates base64/shape/sizes and never reads or transforms the content |
 | Interaction retention (`MESSAGE_RETENTION_COUNT`, server) | 0–100 000, default **200** — only the newest N `silent`/`notify` messages are kept; `picture`/`drawing` messages are kept forever and never count; `0` = keep all |
 | First-account onboarding (`POST /auth/first-account`) | allowed only while **both** `users.claimed_at` are `NULL`; creates `owner` + a 24 h `person` invite for `partner` in one transaction; afterwards `409 already_claimed` |
 | Install reset (`POST /admin/reset` / `npm run reset`) | moves the whole `DATA_DIR` into `${BACKUP_DIR}/reset-<stamp>/data` (never deleted), then a fresh install (2 unclaimed accounts, 0 rows); `.env` untouched |
@@ -99,6 +100,11 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | `POST /trips/{id}/images` | 300 / hour / user |
 | `PATCH /messages/{seq}/favorite`, `PATCH /trips/{id}/images/{imageId}/favorite` | 600 / hour / user (shared `favorite:` bucket) |
 | `PUT /countdown`, `DELETE /countdown` | 120 / hour / user each (separate buckets) |
+| `PUT /spicy/key` | 60 / hour / user |
+| `POST /spicy/items` | 240 / hour / user |
+| `DELETE /spicy/items/{id}` | 600 / hour / user |
+| `POST /spicy/notes`, `PATCH/DELETE /spicy/notes/{id}` | 300 / hour / user (separate buckets) |
+| `DELETE /spicy` (erase all) | 10 / hour / user |
 | `DELETE /trips/{id}/images/{imageId}` | 300 / hour / user |
 | `POST /telemetry/locations` | 120 / hour / user |
 | `POST /push/test` | 10 / hour / user |
@@ -155,6 +161,47 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 }
 ```
 `countdown` is `null` when none is set. `GET` returns the pair's shared countdown (either signed-in member); `PUT` sets/edits it and returns the same shape; `DELETE` removes it for both (`204`, idempotent).
+
+### Spicy (end-to-end encrypted) — `GET/PUT /spicy/key`, `/spicy/items`, `/spicy/notes`
+```json
+// GET /spicy/key → { "key": null } | { "key": SpicyKeyInfo }
+{
+  "key": {
+    "keyId": "sk_RRmEedUgTouWyixU",       // same across master-password changes; new after a reset
+    "kdf": "PBKDF2-SHA-256",
+    "iterations": 600000,
+    "salt": "base64(16-byte random salt)",
+    "wrappedCek": "base64(IV ‖ AES-GCM(KEK, CEK) ‖ tag)", // ciphertext only — no password/KEK/plaintext CEK
+    "setBy": "owner",                      // 'owner' | 'partner' | null
+    "createdAt": "…", "updatedAt": "…"
+  }
+}
+
+// GET /spicy/items?limit=50[&before=<nextCursor>] → SpicyItemsResponse
+{
+  "items": [
+    { "id": "spi_…", "addedBy": "owner", "createdAt": "…", "updatedAt": "…",
+      "fullBytes": 11716, "thumbBytes": 3473, "metaBytes": 108 }   // no captions, no content, no keys
+  ],
+  "hasMore": false,
+  "nextCursor": null
+}
+// POST /spicy/items (multipart full, thumb, meta) → 201 { "item": SpicyItem }
+// DELETE /spicy/items/{id} → 204
+// GET /spicy/items/{id}/{full|thumb|meta} → 200 opaque ciphertext bytes
+//   content-type: application/octet-stream · content-disposition: attachment · cache-control: private, no-store · nosniff
+
+// GET /spicy/notes → { "notes": SpicyNote[] }   (newest first)
+{
+  "notes": [
+    { "id": "spn_…", "addedBy": "owner",
+      "body": "base64(IV ‖ AES-GCM(CEK, UTF-8 text) ‖ tag)",  // ciphertext; only devices can read it
+      "createdAt": "…", "updatedAt": "…" }
+  ]
+}
+// POST /spicy/notes { body } → 201 { "note": SpicyNote } · PATCH /spicy/notes/{id} { body } → { "note" } · DELETE → 204
+// DELETE /spicy → 200 { "removed": { "items": 2, "notes": 1, "key": true } }
+```
 
 ### `InstallState`, `FirstAccountResponse`, `InstallResetResponse`
 ```json
@@ -285,6 +332,17 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | GET | `/countdown` | ✓ | any | The pair's shared countdown `{ countdown: Countdown \| null, serverTime }` |
 | PUT | `/countdown` | ✓ | any | Set or edit the countdown `{ targetAt: ISO, label?: string }` → `{ countdown, serverTime }` (future, ≤ 10 years; either person; keeps `createdAt`, updates `setBy`) |
 | DELETE | `/countdown` | ✓ | any | Clear the countdown for both people (`204`, idempotent) |
+| GET | `/spicy/key` | ✓ | any | Public Spicy key material: `{ key: SpicyKeyInfo \| null }` (KDF params + wrapped CEK only — never a password or decryption key) |
+| PUT | `/spicy/key` | ✓ | any | Set / change the master key material `{ kdf?, iterations, salt, wrappedCek }` → `{ key }` (keeps `keyId`/`createdAt` on a password change) |
+| GET | `/spicy/items` | ✓ | any | Encrypted Spicy pictures, newest first, keyset paged (`limit`, `before`) — metadata only |
+| POST | `/spicy/items` | ✓ | any | Upload one encrypted picture (multipart `full`, `thumb`, `meta` ciphertext) → `201 { item }` |
+| DELETE | `/spicy/items/{id}` | ✓ | any | Delete one Spicy picture + its 3 ciphertext files |
+| GET | `/spicy/items/{id}/{part}` | ✓ | any | Fetch ciphertext part `full` / `thumb` / `meta` (octet-stream, attachment, no-store, nosniff) |
+| GET | `/spicy/notes` | ✓ | any | All shared Spicy notes, newest first (still ciphertext `body`) |
+| POST | `/spicy/notes` | ✓ | any | Create a note from its encrypted `body` → `201 { note }` |
+| PATCH | `/spicy/notes/{id}` | ✓ | any | Replace a note's encrypted `body` (either person) → `{ note }` |
+| DELETE | `/spicy/notes/{id}` | ✓ | any | Delete a shared Spicy note |
+| DELETE | `/spicy` | ✓ | any | Erase everything in Spicy for both people: items + files, notes, key material → `{ removed: { items, notes, key } }` |
 | PATCH | `/settings/sharing` | ✓ | any (own) | Update the caller's own sharing switches (both people share with each other) |
 | DELETE | `/telemetry/locations` | ✓ | any (own) | Delete the caller's own location history |
 | POST | `/telemetry/locations` | ✓ | any (own) | Batch upload the caller's own location samples (only the latest spot is shown) |
@@ -555,6 +613,35 @@ One shared "until we see each other again" countdown for the pair (migration `00
 - **`DELETE /countdown`** (rate limit 120 / hour / user) → `204`, idempotent; removes the row for both people.
 
 The absolute instant is stored (`target_at` ms); the client does the calendar-aware breakdown (`countdownBetween` / `countdownDisplayUnits` in `src/lib/shared/countdown.ts`) and ticks against `serverTime` so both phones agree. The PWA polls `GET /countdown` with its `/status` + `/me` refresh (30 s while visible, on `online`) and caches the last value in IndexedDB (`kv 'countdown'`) for offline ticking.
+
+### 4.38 `GET / PUT /spicy/key` (any signed-in member)
+Public key material for the end-to-end encrypted Spicy section (migration `0012_spicy.sql`, single-row `spicy_key`). **No decryption key, master password or 6-digit code ever reaches this endpoint.**
+
+- **`GET /spicy/key`** → `200 { key: SpicyKeyInfo | null }`. `null` when no master password has been set. Fields: `keyId`, `kdf` (`"PBKDF2-SHA-256"`), `iterations`, `salt`, `wrappedCek`, `setBy` role (or `null`), `createdAt`, `updatedAt`. The PWA caches this public object in IndexedDB so an offline device with a saved code still reaches its lock screen.
+- **`PUT /spicy/key`** (rate limit 60 / hour / user) — request `{ "kdf"?: "PBKDF2-SHA-256", "iterations": 600000, "salt": "<base64 16–64 bytes>", "wrappedCek": "<base64 44–256 bytes>" }`. The device computed these from the master password (+ the current password when changing it): `iterations` must be an integer 100 000–2 000 000, `kdf` only `PBKDF2-SHA-256`, the base64 fields must be valid and within the byte bounds (`400 validation_error` otherwise). First call inserts the row with a fresh `keyId = sk_…` and `createdAt`; later calls update `kdf/iterations/salt/wrappedCek/setBy/updatedAt` and **keep `keyId` + `createdAt`** (the content key is unchanged — only the wrap changes). Either person can set/change it; server-side there is no way to verify the old password (the client verifies it locally before calling). → `200 { key: SpicyKeyInfo }`.
+
+### 4.39 `GET /spicy/items` (any signed-in member)
+List encrypted Spicy pictures newest first. Query: `limit` (integer 1–100, default 50; other values → `400 validation_error`), `before` (the `nextCursor` from the previous page; invalid → `400`). Keyset order `(created_at DESC, id DESC)`, cursor format `<createdAtMs>:<spi_id>`. Response `{ items: SpicyItem[], hasMore, nextCursor }`; each item has `id`, `addedBy` role, `createdAt`, `updatedAt`, `fullBytes`, `thumbBytes`, `metaBytes` — **no captions, content, filenames or dimensions** (they live inside the encrypted `meta` blob). `nextCursor` is `null` when `hasMore` is false.
+
+### 4.40 `POST /spicy/items` (any signed-in member; 240 / hour / user)
+Upload one encrypted picture as `multipart/form-data` with three file fields produced on the device: `full` (encrypted full-size JPEG, 28 B–8 MiB), `thumb` (encrypted thumbnail, 28 B–1 MiB), `meta` (encrypted metadata JSON, 28 B–16 KiB). Missing fields → `400 validation_error` ("Send the encrypted fields \"full\", \"thumb\" and \"meta\"."); oversized → `413 payload_too_large`. The server generates `id = spi_…`, writes the three buffers **byte-for-byte** to `DATA_DIR/spicy/<id>-{full,thumb,meta}.bin` (atomic tmp+rename; files removed if the DB insert fails) and inserts the metadata row. It never sniffs magic bytes, decodes, resizes, hashes or logs the bytes. → `201 { item: SpicyItem }`.
+
+### 4.41 `GET /spicy/items/{id}/{part}` and `DELETE /spicy/items/{id}` (any signed-in member)
+- **GET** — `part` must be `full`, `thumb` or `meta` (anything else or an unknown/malformed id → `404 not_found`). Returns the stored ciphertext with `Content-Type: application/octet-stream`, `Content-Disposition: attachment`, `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff` and `Content-Length` (no Range, no ETag, no validator caching). The client fetches it with `fetch(..., { cache: 'no-store' })`, decrypts with the CEK and shows it via a `blob:` URL. Both people can read all Spicy items.
+- **DELETE** (600 / hour / user) — deletes the row (404 when unknown) and all three files; either person can delete any item. → `204`.
+
+### 4.42 `GET / POST /spicy/notes` (any signed-in member)
+- **GET** → `200 { notes: SpicyNote[] }`, newest first (`created_at DESC, id DESC`), every note's `body` still ciphertext (base64). Fields: `id`, `addedBy` role, `body`, `createdAt`, `updatedAt`.
+- **POST** (300 / hour / user) — request `{ "body": "<base64(IV ‖ ciphertext)>" }`, valid base64 decoding to 28 B–128 KiB (else `400 validation_error`). Stores it untouched and returns `201 { note }` with a fresh `id = spn_…` and timestamps. No push jobs or messages are created.
+
+### 4.43 `PATCH / DELETE /spicy/notes/{id}` (any signed-in member; 300 / hour / user each)
+- **PATCH** — request `{ "body": "…" }` (same validation as POST). Replaces the ciphertext + `updatedAt`; the original `addedBy` is kept. Either person can edit any note. Unknown/malformed id → `404 not_found`. → `200 { note }`.
+- **DELETE** — removes the note (either person; unknown → `404`). → `204`.
+
+### 4.44 `DELETE /spicy` (any signed-in member; 10 / hour / user)
+Erases the whole Spicy section for both people after the app's explicit confirm dialog: deletes every `spicy_items` row + `DATA_DIR/spicy/` files, every `spicy_notes` row and the `spicy_key` row. → `200 { "removed": { "items": 2, "notes": 1, "key": true } }` (idempotent — zeros/false when nothing was there). A later setup generates a new `keyId`, which invalidates any device caches from before the reset.
+
+**Spicy is not part of the sync loop:** the PWA never polls `/spicy/*`; it fetches key info on entering the locked gate / Settings card, fetches items + notes only after unlocking on `/spicy`, and keeps **no** Spicy content in IndexedDB, Cache Storage or the service worker (the service worker skips all `/api/*`). Ciphertext is re-fetched and decrypted on the fly each time the section is unlocked.
 
 ---
 

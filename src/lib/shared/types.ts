@@ -284,6 +284,85 @@ export interface CountdownResponse {
 	serverTime: string;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Spicy (end-to-end encrypted section). The server only ever sees the shapes below: public KDF
+// parameters, a wrapped content key (ciphertext) and opaque ciphertext blobs/notes.
+// ---------------------------------------------------------------------------------------------
+
+export type SpicyKdf = 'PBKDF2-SHA-256';
+
+/**
+ * Public key material for the pair's Spicy vault: how to derive the wrapping key from the master
+ * password and the content key wrapped with it. No password, KEK or plaintext CEK is included.
+ */
+export interface SpicyKeyInfo {
+	keyId: string;
+	kdf: SpicyKdf;
+	iterations: number;
+	/** base64 of the random master-password KDF salt. */
+	salt: string;
+	/** base64(iv || ciphertext): the 32-byte content key wrapped by the master-password key. */
+	wrappedCek: string;
+	/** Who set (or last changed) the master password. */
+	setBy: Role | null;
+	createdAt: string;
+	updatedAt: string;
+}
+
+/** One encrypted Spicy picture. The server stores ciphertext files + these metadata fields only. */
+export interface SpicyItem {
+	id: string;
+	addedBy: Role;
+	createdAt: string;
+	updatedAt: string;
+	/** Ciphertext sizes (the only thing the server knows about the file contents). */
+	fullBytes: number;
+	thumbBytes: number;
+	metaBytes: number;
+}
+
+export type SpicyItemPart = 'full' | 'thumb' | 'meta';
+
+export interface SpicyItemsResponse {
+	items: SpicyItem[];
+	hasMore: boolean;
+	/** Pass as `before` for the next older page (null when `hasMore` is false). */
+	nextCursor: string | null;
+}
+
+/** One shared Spicy note; `body` is base64(iv || ciphertext) of the UTF-8 text. */
+export interface SpicyNote {
+	id: string;
+	addedBy: Role;
+	body: string;
+	createdAt: string;
+	updatedAt: string;
+}
+
+/** Decrypted per-image metadata (only ever exists inside the encrypted `meta` blob). */
+export interface SpicyImageMeta {
+	v: 1;
+	caption: string;
+	width: number;
+	height: number;
+}
+
+export interface SpicyKeyResponse {
+	key: SpicyKeyInfo | null;
+}
+
+export interface SpicyItemResponse {
+	item: SpicyItem;
+}
+
+export interface SpicyNotesResponse {
+	notes: SpicyNote[];
+}
+
+export interface SpicyNoteResponse {
+	note: SpicyNote;
+}
+
 export interface DeviceListItem {
 	id: string;
 	userRole: Role;

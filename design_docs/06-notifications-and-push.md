@@ -3,6 +3,8 @@
 This document covers how a tap on "Send" on either phone becomes a buzz on the other person's phone: the delivery model, the default **Web Push** channel, the pluggable provider interface, the optional self-hosted **ntfy** channel with its AES-256-GCM envelope, and how clients stay in sync. It implements [ADR-0004](./adr/0004-web-push-default-ntfy-optional.md).
 
 > **Reciprocal since the 2026-12-25 update:** both people send and receive every kind. Push jobs fan out to the **recipient's** subscriptions — partner → owner's devices, owner → partner's devices — and both roles get the same subscription flow (`PushNotice` on Home, `PushControls` in Settings). A side simply gets no push while it has no registered subscription (or the kind is `silent`).
+>
+> **Spicy never notifies (v0.2.0):** the end-to-end encrypted Spicy section has **no notification/ping features at all**. Adding a Spicy picture, a caption or a shared note calls only the `/api/v1/spicy/*` endpoints (separate tables + ciphertext files); it never creates `messages`, `push_jobs`, subscriptions or service-worker push messages, and there are no notification previews to leak. Unlocking/creating a countdown or any other section behaviour is unchanged. There is no "Spicy" push type and the service worker does not know Spicy exists (it never caches `/api/*`, including Spicy ciphertext).
 
 ---
 

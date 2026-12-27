@@ -481,9 +481,9 @@
 		align-items: center;
 		justify-content: center;
 		gap: 2px;
-		min-width: 82px;
+		min-width: 72px;
 		min-height: 52px;
-		padding: 6px 14px;
+		padding: 6px 10px;
 		border-radius: 999px;
 		border: 2px solid transparent;
 		color: var(--ink-soft);

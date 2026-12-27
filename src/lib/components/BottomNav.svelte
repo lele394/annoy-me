@@ -15,9 +15,10 @@
 		match: (path: string) => boolean;
 	}
 
-	// Same three tabs for both people: Home (latest + shared thread + composer), History
-	// (picture timeline & photo map), Settings. The live map is a page reached from Home
-	// (and Settings → Sharing) instead of a tab.
+	// Same four tabs for both people: Home (latest + shared thread + composer), History
+	// (picture timeline & photo map), Spicy (end-to-end encrypted photos & shared notes, locked
+	// behind the 6-digit code) and Settings. The live map is a page reached from Home (and
+	// Settings → Sharing) instead of a tab.
 	const ITEMS: NavItem[] = [
 		{
 			href: '/',
@@ -31,6 +32,12 @@
 			label: 'History',
 			icon: 'clock',
 			match: (p) => p.startsWith('/history') || p.startsWith('/trips')
+		},
+		{
+			href: '/spicy',
+			label: 'Spicy',
+			icon: 'flame',
+			match: (p) => p.startsWith('/spicy')
 		},
 		{ href: '/settings', label: 'Settings', icon: 'settings', match: (p) => p.startsWith('/settings') }
 	];

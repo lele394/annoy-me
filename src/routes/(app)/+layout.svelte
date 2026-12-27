@@ -1,10 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import type { Snippet } from 'svelte';
-	import { goto } from '$app/navigation';
+	import { afterNavigate, goto } from '$app/navigation';
 	import { api } from '#lib/client/api.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
+	import { spicy } from '#lib/client/spicy.svelte.ts';
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import { update } from '#lib/client/update.svelte.ts';
@@ -85,6 +86,14 @@
 		const handleUnauthorized = () => {
 			if (session.me) void session.expire();
 		};
+		// Spicy auto-lock: leaving the app (tab hidden / page hidden / closed) drops the content key
+		// from memory; coming back always asks for the 6-digit code again.
+		const handleVisibility = () => {
+			if (document.visibilityState === 'hidden') spicy.lock();
+		};
+		const handlePageHide = () => spicy.lock();
+		document.addEventListener('visibilitychange', handleVisibility);
+		window.addEventListener('pagehide', handlePageHide);
 		window.addEventListener('online', handleOnline);
 		window.addEventListener('offline', handleOffline);
 		window.addEventListener('am:unauthorized', handleUnauthorized);
@@ -96,6 +105,8 @@
 		buildPoller.start();
 		return () => {
 			buildPoller.stop();
+			document.removeEventListener('visibilitychange', handleVisibility);
+			window.removeEventListener('pagehide', handlePageHide);
 			window.removeEventListener('online', handleOnline);
 			window.removeEventListener('offline', handleOffline);
 			window.removeEventListener('am:unauthorized', handleUnauthorized);
@@ -103,11 +114,27 @@
 		};
 	});
 
+	// Spicy locks whenever you leave its section: navigating away from /spicy requires the 6-digit
+	// code again. Any route outside /spicy and /settings also drops a pending key (e.g. the
+	// in-memory key kept briefly after setting the master password in Settings, until the code for
+	// this device has been chosen — Settings → Spicy or the Spicy tab itself can finish that).
+	afterNavigate(({ from, to }) => {
+		const fromPath = from?.url.pathname ?? '';
+		const toPath = to?.url.pathname ?? '';
+		if (fromPath.startsWith('/spicy') && !toPath.startsWith('/spicy')) spicy.lock();
+		else if (!toPath.startsWith('/spicy') && !toPath.startsWith('/settings')) spicy.lock();
+	});
+
 	// Unauthenticated visitors go to the invite screen. Every screen (Home, History, Map,
 	// Settings) is shared by both roles now — there are no role-based route redirects.
 	$effect(() => {
 		if (session.loading) return;
 		if (!session.me && !session.offline) void goto('/join', { replace: true });
+	});
+
+	// Signing out / session expiry forgets the in-memory Spicy key state.
+	$effect(() => {
+		if (!session.loading && !session.me) spicy.resetState();
 	});
 </script>
 

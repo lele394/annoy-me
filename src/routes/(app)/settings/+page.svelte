@@ -23,6 +23,7 @@
 	import Pip from '#lib/components/Pip.svelte';
 	import PushControls from '#lib/components/PushControls.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
+	import SpicySettingsCard from '#lib/components/SpicySettingsCard.svelte';
 	import Switch from '#lib/components/Switch.svelte';
 	import type {
 		DeviceListItem,
@@ -1018,6 +1019,9 @@
 			</form>
 		</div>
 	</section>
+
+	<!-- Spicy: end-to-end encrypted section — master password + this device's 6-digit code -->
+	<SpicySettingsCard {myRole} {otherName} />
 
 	<!-- Data & backups (same info for both people) -->
 	<section class="card mt-4 overflow-hidden" aria-labelledby="data-heading">

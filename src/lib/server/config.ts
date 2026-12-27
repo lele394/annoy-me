@@ -70,6 +70,8 @@ export interface AppConfig {
 	uploadsDir: string;
 	/** On-disk derivative cache (`<DATA_DIR>/cache/media`) — never counted as uploads. */
 	cacheDir: string;
+	/** Opaque ciphertext blobs for the Spicy section (`<DATA_DIR>/spicy`) — never plaintext. */
+	spicyDir: string;
 	backupDir: string;
 	locationRetentionDays: number;
 	messageRetentionCount: number;
@@ -130,6 +132,7 @@ function buildConfig(): AppConfig {
 		dataDir,
 		uploadsDir: path.join(dataDir, 'uploads'),
 		cacheDir: path.join(dataDir, 'cache', 'media'),
+		spicyDir: path.join(dataDir, 'spicy'),
 		backupDir,
 		locationRetentionDays: env.LOCATION_RETENTION_DAYS,
 		messageRetentionCount: env.MESSAGE_RETENTION_COUNT,

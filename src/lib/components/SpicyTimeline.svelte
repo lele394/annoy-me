@@ -1,0 +1,729 @@
+<script lang="ts">
+	import { onDestroy, onMount } from 'svelte';
+	import { api, errorMessage } from '#lib/client/api.ts';
+	import { formatClock, dayLabel } from '#lib/client/format.ts';
+	import { session } from '#lib/client/session.svelte.ts';
+	import { prepareSpicyImage } from '#lib/client/spicy-images.ts';
+	import { spicy } from '#lib/client/spicy.svelte.ts';
+	import { toasts } from '#lib/client/toast.svelte.ts';
+	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
+	import { LIMITS } from '#lib/shared/constants.ts';
+	import { groupByDay } from '#lib/shared/day-group.ts';
+	import {
+		bytesToBlob,
+		decryptRaw,
+		decryptString,
+		encryptBlob,
+		encryptString
+	} from '#lib/shared/spicy-crypto.ts';
+	import type {
+		Role,
+		SpicyImageMeta,
+		SpicyItem,
+		SpicyItemsResponse
+	} from '#lib/shared/types.ts';
+	import Icon from './Icon.svelte';
+	import Pip from './Pip.svelte';
+	import Sheet from './Sheet.svelte';
+
+	// The Spicy Timeline: encrypted pictures listed newest first, grouped by day like History.
+	// Ciphertext is fetched from /api/v1/spicy/items/{id}/{thumb|meta|full} and decrypted in memory
+	// with the unlocked content key; decrypted blobs are shown through blob: URLs that are revoked
+	// when this component unmounts (which happens on lock / leaving the section).
+
+	const MAX_BATCH = 12;
+
+	let me = $derived(session.me);
+	let myRole = $derived<Role>(me?.user.role ?? 'owner');
+	let otherRole = $derived<Role>(myRole === 'owner' ? 'partner' : 'owner');
+	let otherName = $derived(me?.partner && me.partner.claimed ? me.partner.displayName : 'your person');
+	let myColor = $derived(resolveAccentColor(myRole, me?.user.accentColor));
+	let otherColor = $derived(me?.partner?.accentColor ?? DEFAULT_ACCENTS[otherRole]);
+	function colorFor(role: Role): string {
+		return role === myRole ? myColor : otherColor;
+	}
+
+	let nowMs = $state(Date.now());
+
+	// ---- timeline list + decrypted caches (memory only)
+	let items = $state<SpicyItem[]>([]);
+	let metas = $state<Record<string, SpicyImageMeta>>({});
+	let metaFailed = $state<Record<string, boolean>>({});
+	let thumbs = $state<Record<string, string>>({});
+	let decodeErrors = $state<Record<string, boolean>>({});
+	let itemsLoaded = $state(false);
+	let itemsLoading = $state(false);
+	let itemsError = $state<string | null>(null);
+	let hasMore = $state(false);
+	let nextCursor = $state<string | null>(null);
+
+	/** Every decrypted blob: URL created here so lock/unmount can revoke them all. */
+	const objectUrls = new Set<string>();
+	let disposed = false;
+
+	function trackUrl(url: string): string {
+		objectUrls.add(url);
+		return url;
+	}
+
+	function revokeUrl(url: string | null | undefined): void {
+		if (!url) return;
+		try {
+			URL.revokeObjectURL(url);
+		} catch {
+			// ignore
+		}
+		objectUrls.delete(url);
+	}
+
+	function requireKey(): CryptoKey {
+		const key = spicy.key;
+		if (!key) throw new Error('Spicy is locked.');
+		return key;
+	}
+
+	async function fetchCipher(path: string): Promise<Uint8Array> {
+		const res = await fetch(path, { credentials: 'same-origin', cache: 'no-store' });
+		if (res.status === 401) window.dispatchEvent(new CustomEvent('am:unauthorized'));
+		if (!res.ok) throw new Error(`Request failed (${res.status}).`);
+		return new Uint8Array(await res.arrayBuffer());
+	}
+
+	async function loadItems(initial: boolean): Promise<void> {
+		if (itemsLoading) return;
+		if (!initial && (!hasMore || !nextCursor)) return;
+		itemsLoading = true;
+		if (initial) itemsError = null;
+		try {
+			const query = `limit=${LIMITS.spicyPageDefault}${
+				!initial && nextCursor ? `&before=${encodeURIComponent(nextCursor)}` : ''
+			}`;
+			const res = await api.get<SpicyItemsResponse>(`/api/v1/spicy/items?${query}`);
+			if (disposed) return;
+			if (initial) {
+				for (const url of Object.values(thumbs)) revokeUrl(url);
+				items = res.items;
+				thumbs = {};
+				metas = {};
+				metaFailed = {};
+				decodeErrors = {};
+			} else {
+				const known = new Set(items.map((item) => item.id));
+				const fresh = res.items.filter((item) => !known.has(item.id));
+				items = [...items, ...fresh];
+				void decodeItems(fresh);
+			}
+			hasMore = res.hasMore;
+			nextCursor = res.nextCursor;
+			itemsLoaded = true;
+			if (initial) void decodeItems(res.items);
+		} catch (err) {
+			if (initial) {
+				itemsError = errorMessage(err, "Couldn't load Spicy pictures.");
+				itemsLoaded = true;
+			} else {
+				toasts.show(errorMessage(err, "Couldn't load older pictures."), 'error');
+			}
+		} finally {
+			itemsLoading = false;
+		}
+	}
+
+	/** Decrypt thumbnails + metadata for a page of items (3 at a time), then show them. */
+	async function decodeItems(list: SpicyItem[]): Promise<void> {
+		if (list.length === 0) return;
+		const sessionAtStart = spicy.sessionId;
+		const queue = [...list];
+		const stale = () =>
+			disposed || !spicy.unlocked || spicy.sessionId !== sessionAtStart;
+		const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+			while (queue.length > 0) {
+				const item = queue.shift();
+				if (!item || stale()) return;
+				try {
+					const key = spicy.key;
+					if (!key) return;
+					const [thumbCipher, metaCipher] = await Promise.all([
+						fetchCipher(`/api/v1/spicy/items/${item.id}/thumb`),
+						fetchCipher(`/api/v1/spicy/items/${item.id}/meta`)
+					]);
+					if (stale()) return;
+					// Metadata first (caption, original dimensions) — small JSON inside ciphertext.
+					try {
+						const parsed = JSON.parse(await decryptString(key, metaCipher)) as Partial<SpicyImageMeta>;
+						metas = {
+							...metas,
+							[item.id]: {
+								v: 1,
+								caption: typeof parsed.caption === 'string' ? parsed.caption : '',
+								width: typeof parsed.width === 'number' ? parsed.width : 0,
+								height: typeof parsed.height === 'number' ? parsed.height : 0
+							}
+						};
+					} catch {
+						metaFailed = { ...metaFailed, [item.id]: true };
+					}
+					if (stale()) return;
+					const thumbPlain = await decryptRaw(key, thumbCipher);
+					if (stale()) return;
+					const url = trackUrl(URL.createObjectURL(bytesToBlob(thumbPlain, 'image/jpeg')));
+					thumbs = { ...thumbs, [item.id]: url };
+				} catch {
+					if (!stale()) decodeErrors = { ...decodeErrors, [item.id]: true };
+				}
+			}
+		});
+		await Promise.all(workers);
+	}
+
+	let grouped = $derived(groupByDay(items, (item) => item.createdAt, nowMs));
+
+	function itemWhen(iso: string): string {
+		return `${dayLabel(iso, nowMs)} · ${formatClock(iso)}`;
+	}
+
+	function tileAria(item: SpicyItem): string {
+		const who = item.addedBy === myRole ? 'you' : otherName;
+		return `Spicy photo from ${who}, ${itemWhen(item.createdAt)}${decodeErrors[item.id] ? ", couldn't decrypt" : ''}`;
+	}
+
+	// ---- detail sheet (decrypts the full picture on demand)
+	let detail = $state<SpicyItem | null>(null);
+	let detailUrl = $state<string | null>(null);
+	let detailLoading = $state(false);
+	let detailError = $state<string | null>(null);
+	let deleting = $state(false);
+
+	async function loadDetail(item: SpicyItem): Promise<void> {
+		detailError = null;
+		detailLoading = true;
+		if (detailUrl) {
+			revokeUrl(detailUrl);
+			detailUrl = null;
+		}
+		try {
+			const key = requireKey();
+			const cipher = await fetchCipher(`/api/v1/spicy/items/${item.id}/full`);
+			if (disposed || detail?.id !== item.id || !spicy.unlocked) return;
+			const plain = await decryptRaw(key, cipher);
+			if (disposed || detail?.id !== item.id || !spicy.unlocked) return;
+			detailUrl = trackUrl(URL.createObjectURL(bytesToBlob(plain, 'image/jpeg')));
+		} catch {
+			if (!disposed && detail?.id === item.id) detailError = "Couldn't decrypt this picture.";
+		} finally {
+			if (detail?.id === item.id) detailLoading = false;
+		}
+	}
+
+	function openDetail(item: SpicyItem): void {
+		if (detailUrl) {
+			revokeUrl(detailUrl);
+			detailUrl = null;
+		}
+		detail = item;
+		detailError = null;
+		void loadDetail(item);
+	}
+
+	function closeDetail(): void {
+		if (deleting) return;
+		detail = null;
+		detailLoading = false;
+		detailError = null;
+		if (detailUrl) {
+			revokeUrl(detailUrl);
+			detailUrl = null;
+		}
+	}
+
+	async function deleteDetail(): Promise<void> {
+		const item = detail;
+		if (!item || deleting) return;
+		if (!window.confirm('Delete this Spicy photo for both of you? This cannot be undone.')) return;
+		deleting = true;
+		try {
+			await api.del(`/api/v1/spicy/items/${item.id}`);
+			items = items.filter((entry) => entry.id !== item.id);
+			revokeUrl(thumbs[item.id]);
+			const nextThumbs = { ...thumbs };
+			delete nextThumbs[item.id];
+			thumbs = nextThumbs;
+			const nextMetas = { ...metas };
+			delete nextMetas[item.id];
+			metas = nextMetas;
+			const nextFailed = { ...metaFailed };
+			delete nextFailed[item.id];
+			metaFailed = nextFailed;
+			const nextErrors = { ...decodeErrors };
+			delete nextErrors[item.id];
+			decodeErrors = nextErrors;
+			closeDetailNow();
+			toasts.show('Deleted');
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't delete that photo."), 'error');
+		} finally {
+			deleting = false;
+		}
+	}
+
+	function closeDetailNow(): void {
+		detail = null;
+		detailLoading = false;
+		detailError = null;
+		if (detailUrl) {
+			revokeUrl(detailUrl);
+			detailUrl = null;
+		}
+	}
+
+	// ---- add sheet (prepare + encrypt + upload on the device)
+	interface PendingFile {
+		file: File;
+		previewUrl: string;
+	}
+	let addOpen = $state(false);
+	let addFileInput = $state<HTMLInputElement | undefined>(undefined);
+	let addCameraInput = $state<HTMLInputElement | undefined>(undefined);
+	let pending = $state<PendingFile[]>([]);
+	let caption = $state('');
+	let adding = $state(false);
+	let addProgress = $state('');
+	let addError = $state<string | null>(null);
+
+	const pendingPreviewUrls = new Set<string>();
+
+	function trackPendingPreview(url: string): string {
+		pendingPreviewUrls.add(url);
+		return url;
+	}
+
+	function revokePendingPreview(url: string): void {
+		try {
+			URL.revokeObjectURL(url);
+		} catch {
+			// ignore
+		}
+		pendingPreviewUrls.delete(url);
+	}
+
+	function clearPending(): void {
+		for (const entry of pending) revokePendingPreview(entry.previewUrl);
+		pending = [];
+	}
+
+	function openAdd(): void {
+		addError = null;
+		addProgress = '';
+		addOpen = true;
+	}
+
+	function closeAdd(): void {
+		if (adding) return;
+		addOpen = false;
+		addError = null;
+		addProgress = '';
+		clearPending();
+		caption = '';
+	}
+
+	function addPickedFiles(incoming: File[]): void {
+		if (incoming.length === 0) return;
+		addError = null;
+		const room = MAX_BATCH - pending.length;
+		const accepted = incoming.slice(0, Math.max(0, room));
+		if (incoming.length > accepted.length) {
+			addError = `You can add up to ${MAX_BATCH} photos at a time.`;
+		}
+		const next: PendingFile[] = accepted.map((file) => ({
+			file,
+			previewUrl: trackPendingPreview(URL.createObjectURL(file))
+		}));
+		pending = [...pending, ...next];
+	}
+
+	function onAddPicked(event: Event): void {
+		const input = event.currentTarget as HTMLInputElement;
+		// Copy the FileList before clearing the input — clearing empties the live FileList too.
+		const picked = Array.from(input.files ?? []);
+		input.value = '';
+		addPickedFiles(picked);
+	}
+
+	function removePending(index: number): void {
+		if (adding) return;
+		const entry = pending[index];
+		if (!entry) return;
+		revokePendingPreview(entry.previewUrl);
+		pending = pending.filter((_, i) => i !== index);
+	}
+
+	async function submitAdd(): Promise<void> {
+		if (adding || pending.length === 0) return;
+		adding = true;
+		addError = null;
+		addProgress = '';
+		let added = 0;
+		try {
+			const key = requireKey();
+			const text = caption.trim().slice(0, LIMITS.spicyCaptionMax);
+			while (pending.length > 0) {
+				const current = pending[0];
+				const total = added + pending.length;
+				addProgress = `Encrypting ${added + 1} of ${total}…`;
+				const prepared = await prepareSpicyImage(current.file);
+				const meta: SpicyImageMeta = {
+					v: 1,
+					caption: text,
+					width: prepared.width,
+					height: prepared.height
+				};
+				const [fullCipher, thumbCipher, metaPlain] = await Promise.all([
+					encryptBlob(key, prepared.full),
+					encryptBlob(key, prepared.thumb),
+					encryptString(key, JSON.stringify(meta))
+				]);
+				addProgress = `Uploading ${added + 1} of ${total}…`;
+				const form = new FormData();
+				form.append('full', fullCipher, 'full.bin');
+				form.append('thumb', thumbCipher, 'thumb.bin');
+				form.append('meta', bytesToBlob(metaPlain), 'meta.bin');
+				const res = await api.upload<{ item: SpicyItem }>('/api/v1/spicy/items', form);
+				if (disposed) return;
+				// Show the picture straight away from the local plaintext thumbnail (no re-download).
+				const thumbUrl = trackUrl(URL.createObjectURL(prepared.thumb));
+				thumbs = { ...thumbs, [res.item.id]: thumbUrl };
+				metas = { ...metas, [res.item.id]: meta };
+				items = [res.item, ...items];
+				itemsLoaded = true;
+				revokePendingPreview(current.previewUrl);
+				pending = pending.slice(1);
+				added += 1;
+			}
+			addOpen = false;
+			addProgress = '';
+			caption = '';
+			toasts.show(
+				added === 1 ? 'Added 1 photo to Spicy 🔒' : `Added ${added} photos to Spicy 🔒`,
+				'success'
+			);
+		} catch (err) {
+			addError =
+				err instanceof Error && !(err as { status?: number }).status
+					? err.message
+					: errorMessage(err, "Couldn't add that photo. Try again.");
+			if (added > 0) {
+				toasts.show(
+					added === 1 ? 'Added 1 photo before the error' : `Added ${added} photos before the error`,
+					'default'
+				);
+			}
+		} finally {
+			adding = false;
+			addProgress = '';
+		}
+	}
+
+	// ---- lifecycle
+	let ticker: number | undefined;
+
+	onMount(() => {
+		void loadItems(true);
+		ticker = window.setInterval(() => (nowMs = Date.now()), 60_000);
+	});
+
+	onDestroy(() => {
+		disposed = true;
+		if (ticker) clearInterval(ticker);
+		for (const url of objectUrls) {
+			try {
+				URL.revokeObjectURL(url);
+			} catch {
+				// ignore
+			}
+		}
+		objectUrls.clear();
+		for (const url of pendingPreviewUrls) {
+			try {
+				URL.revokeObjectURL(url);
+			} catch {
+				// ignore
+			}
+		}
+		pendingPreviewUrls.clear();
+	});
+
+</script>
+
+<div class="mt-4">
+	<div class="flex items-center justify-between gap-3">
+		<p class="text-sm text-[var(--ink-soft)]">
+			{#if itemsLoaded}
+				<span class="font-display font-semibold text-[var(--ink)]">{items.length}{hasMore ? '+' : ''}</span>
+				{items.length === 1 ? 'photo' : 'photos'} · encrypted end-to-end
+			{:else}
+				Decrypting on this device…
+			{/if}
+		</p>
+		<button type="button" class="btn btn-sm btn-coral shrink-0" onclick={openAdd}>
+			<Icon name="plus" size={16} /> Add photos
+		</button>
+	</div>
+
+	{#if !itemsLoaded && itemsLoading}
+		<div class="mt-4 grid grid-cols-3 gap-2 min-[520px]:grid-cols-4" aria-hidden="true">
+			{#each [0, 1, 2, 3] as index (index)}
+				<div class="skeleton aspect-square !rounded-[16px]"></div>
+			{/each}
+		</div>
+	{:else if itemsError && items.length === 0}
+		<div class="card-pop mt-4 p-5">
+			<div class="flex items-center gap-3">
+				<Pip size={64} pose="sleepy" soft />
+				<div>
+					<p class="font-display text-[17px] leading-tight">Couldn't load Spicy</p>
+					<p class="text-sm text-[var(--ink-soft)]">{itemsError}</p>
+				</div>
+			</div>
+			<button type="button" class="btn btn-sm mt-4" onclick={() => void loadItems(true)}>
+				<Icon name="refresh" size={16} /> Try again
+			</button>
+		</div>
+	{:else if items.length === 0}
+		<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
+			<Pip size={104} pose="wink" soft />
+			<h2 class="mt-2 text-[22px] leading-tight">No Spicy photos yet</h2>
+			<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
+				Add photos for a private wall of your own. They're re-encoded and encrypted on this device before
+				upload — the server only ever holds ciphertext, and nothing here sends a notification.
+			</p>
+			<button type="button" class="btn btn-primary mt-4" onclick={openAdd}>
+				<Icon name="plus" size={18} /> Add photos
+			</button>
+		</div>
+	{:else}
+		{#each grouped as day (day.key)}
+			<section class="mt-5" aria-label={day.label}>
+				<h3 class="eyebrow mb-2.5 px-1">{day.label}</h3>
+				<div class="grid grid-cols-3 gap-2 min-[520px]:grid-cols-4">
+					{#each day.items as item (item.id)}
+						<button
+							type="button"
+							onclick={() => openDetail(item)}
+							class="relative aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
+							aria-label={tileAria(item)}
+						>
+							{#if thumbs[item.id]}
+								<img src={thumbs[item.id]} alt="" class="h-full w-full object-cover" />
+							{:else if decodeErrors[item.id]}
+								<span class="flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-center text-[var(--ink-soft)]">
+									<Icon name="alert" size={20} />
+									<span class="text-[10px] font-semibold leading-tight">Couldn't decrypt</span>
+								</span>
+							{:else}
+								<span class="skeleton absolute inset-0 !rounded-none" aria-hidden="true"></span>
+								<span class="absolute inset-0 flex items-center justify-center text-[var(--ink-soft)]" aria-hidden="true">
+									<Icon name="lock" size={20} />
+								</span>
+							{/if}
+							<!-- Upload owner dot, like the History timeline / trip wall -->
+							<span
+								class="pointer-events-none absolute bottom-1.5 right-1.5 h-3.5 w-3.5 rounded-full border-2 border-[var(--pop-border)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+								style="background: {colorFor(item.addedBy)};"
+								title={`Added by ${item.addedBy === myRole ? 'you' : otherName}`}
+								aria-hidden="true"
+							></span>
+						</button>
+					{/each}
+				</div>
+			</section>
+		{/each}
+		{#if hasMore}
+			<button
+				type="button"
+				class="btn btn-sm btn-block mt-5"
+				disabled={itemsLoading}
+				onclick={() => void loadItems(false)}
+			>
+				{itemsLoading ? 'Decrypting…' : 'Load older'}
+			</button>
+		{/if}
+	{/if}
+</div>
+
+<!-- Detail: decrypts the full picture on demand -->
+<Sheet open={detail !== null} title="Spicy photo" onclose={closeDetail}>
+	{#if detail}
+		<div class="space-y-4">
+			<div class="flex items-center gap-3">
+				<span
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+					style="background: {colorFor(detail.addedBy)};"
+				>
+					<Icon name="flame" size={18} />
+				</span>
+				<div class="min-w-0">
+					<p class="truncate font-display text-lg leading-tight">
+						Added by {detail.addedBy === myRole ? 'you' : otherName}
+					</p>
+					<p class="text-xs text-[var(--ink-soft)]">{itemWhen(detail.createdAt)}</p>
+				</div>
+			</div>
+
+			{#if detailLoading}
+				<div class="skeleton aspect-square w-full !rounded-[20px]"></div>
+				<p class="flex items-center justify-center gap-2 text-center text-xs text-[var(--ink-soft)]" role="status">
+					<Icon name="lock" size={14} /> Decrypting on this device…
+				</p>
+			{:else if detailError}
+				<div class="rounded-[18px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-3 text-sm">
+					<p class="font-semibold">{detailError}</p>
+					<button type="button" class="btn btn-sm mt-2" onclick={() => { if (detail) void loadDetail(detail); }}>
+						<Icon name="refresh" size={15} /> Try again
+					</button>
+				</div>
+			{:else if detailUrl}
+				<figure class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]">
+					<img src={detailUrl} alt="Spicy, decrypted on this device" class="block max-h-[58dvh] w-full object-contain" />
+				</figure>
+			{/if}
+
+			{#if metas[detail.id]?.caption}
+				<p class="rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-3 text-sm leading-relaxed whitespace-pre-wrap break-words">
+					{metas[detail.id].caption}
+				</p>
+			{/if}
+			{#if metaFailed[detail.id]}
+				<p class="text-xs text-[var(--ink-soft)]">This photo's caption couldn't be decrypted.</p>
+			{/if}
+
+			<div class="flex flex-wrap items-center gap-2">
+				{#if detailUrl}
+					<a class="btn btn-sm" href={detailUrl} download={`spicy-${detail.id}.jpg`} rel="noopener">
+						<Icon name="download" size={16} /> Save image
+					</a>
+				{/if}
+				<button type="button" class="btn btn-sm btn-danger" disabled={deleting} onclick={deleteDetail}>
+					<Icon name="trash" size={16} /> {deleting ? 'Deleting…' : 'Delete'}
+				</button>
+			</div>
+			<p class="text-xs leading-relaxed text-[var(--ink-soft)]">
+				Decrypted only on this device. Either of you can delete it for both; nothing in Spicy sends a notification.
+			</p>
+		</div>
+	{/if}
+</Sheet>
+
+<!-- Add photos: choose / take → encode → encrypt → upload -->
+<Sheet open={addOpen} title="Add to Spicy" onclose={closeAdd}>
+	<input
+		bind:this={addFileInput}
+		type="file"
+		accept="image/*"
+		multiple
+		class="sr-only"
+		tabindex="-1"
+		aria-hidden="true"
+		onchange={onAddPicked}
+	/>
+	<input
+		bind:this={addCameraInput}
+		type="file"
+		accept="image/*"
+		capture="environment"
+		class="sr-only"
+		tabindex="-1"
+		aria-hidden="true"
+		onchange={onAddPicked}
+	/>
+	<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
+		Photos are re-encoded on this device (location and metadata stripped), encrypted with your key and
+		uploaded as ciphertext. The server can't see them — and nothing here sends a notification.
+	</p>
+
+	{#if pending.length === 0}
+		<div class="mt-4 grid grid-cols-2 gap-2">
+			<button type="button" class="btn" onclick={() => addFileInput?.click()}>
+				<Icon name="image" size={18} /> Choose photos
+			</button>
+			<button type="button" class="btn btn-sky" onclick={() => addCameraInput?.click()}>
+				<Icon name="camera" size={18} /> Take photo
+			</button>
+		</div>
+	{:else}
+		<div class="mt-4 grid grid-cols-3 gap-2 min-[520px]:grid-cols-4" aria-label="Selected photos">
+			{#each pending as entry, index (entry.previewUrl)}
+				<div
+					class="relative aspect-square overflow-hidden rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				>
+					<img src={entry.previewUrl} alt="" class="h-full w-full object-cover" />
+					<button
+						type="button"
+						class="absolute right-1 top-1 flex h-7 w-7 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)] text-[var(--ink)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+						aria-label={`Remove ${entry.file.name || 'photo'}`}
+						disabled={adding}
+						onclick={() => removePending(index)}
+					>
+						<Icon name="x" size={14} />
+					</button>
+				</div>
+			{/each}
+		</div>
+		<div class="mt-2 grid grid-cols-2 gap-2">
+			<button
+				type="button"
+				class="btn btn-sm"
+				disabled={adding || pending.length >= MAX_BATCH}
+				onclick={() => addFileInput?.click()}
+			>
+				<Icon name="image" size={16} /> Choose more
+			</button>
+			<button
+				type="button"
+				class="btn btn-sm btn-sky"
+				disabled={adding || pending.length >= MAX_BATCH}
+				onclick={() => addCameraInput?.click()}
+			>
+				<Icon name="camera" size={16} /> Take photo
+			</button>
+		</div>
+		<label class="field-label mt-4" for="spicy-caption">Caption (optional)</label>
+		<input
+			id="spicy-caption"
+			class="input"
+			type="text"
+			maxlength={LIMITS.spicyCaptionMax}
+			placeholder="a little note for the two of you…"
+			value={caption}
+			oninput={(event) => (caption = event.currentTarget.value)}
+			disabled={adding}
+		/>
+		<p class="mt-1 text-right text-xs text-[var(--ink-soft)]">{caption.length}/{LIMITS.spicyCaptionMax}</p>
+	{/if}
+
+	{#if addError}
+		<p
+			class="mt-3 rounded-[16px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-2.5 text-sm font-medium"
+			role="alert"
+		>
+			{addError}
+		</p>
+	{/if}
+
+	{#if pending.length > 0}
+		<button type="button" class="btn btn-primary btn-lg btn-block mt-4" disabled={adding} onclick={submitAdd}>
+			{#if adding}
+				<span
+					class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+					aria-hidden="true"
+				></span>
+				{addProgress || 'Encrypting…'}
+			{:else}
+				<Icon name="lock" size={19} /> Encrypt &amp; add
+				{pending.length === 1 ? 'photo' : `${pending.length} photos`}
+			{/if}
+		</button>
+		<button type="button" class="btn btn-quiet btn-block mt-2" disabled={adding} onclick={closeAdd}>
+			Cancel
+		</button>
+	{/if}
+</Sheet>

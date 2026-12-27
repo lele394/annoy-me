@@ -54,13 +54,14 @@ flowchart LR
 
 | Component | Responsibility | Runs on |
 |---|---|---|
-| **PWA shell & UI** (Svelte 5 + SvelteKit routes, Tailwind) | Shared Home (shared countdown, thread + composer, status card + live-map preview with distance), History (picture timeline + map), live map (with distance), settings, install help — identical for both people | Both browsers |
+| **PWA shell & UI** (Svelte 5 + SvelteKit routes, Tailwind) | Shared Home (shared countdown, thread + composer, status card + live-map preview with distance), History (picture timeline + map), **Spicy** (E2E encrypted timeline + shared notes behind a 6-digit code lock gate), live map (with distance), settings (incl. Spicy master-password card), install help — identical for both people | Both browsers |
 | **Service worker** (hand-written, SvelteKit `src/service-worker.ts`) | Precache app shell; offline fallback; `push` → show notification; `notificationclick` → deep link; `pushsubscriptionchange` → re-register | Browser |
 | **Client data layer** (`src/lib/client`) | Fetch wrapper, push subscription helpers, IndexedDB (`idb`) for outbox + light caches, visibility-driven sync, geolocation sampler, heartbeat | Browser |
 | **HTTP API** (`src/routes/api/v1/**/+server.ts`) | Auth, validation (Zod), role guards, status codes, cookies; delegates to services | Node |
 | **Auth service** | Invite codes with kind (`person` once-ever claim / own-account `device` link), pair lock (`users.claimed_at`), never-expiring sessions, token hashing, device records | Node |
 | **Message service** | Idempotent shared-thread insert (both senders, all kinds), per-user unread, high-water read receipts, picture location validation/storage, photo history paging, deletion by either person, enqueue push jobs for the recipient | Node |
 | **Countdown service** (`services/countdown.ts`) | The pair's single shared "until we see each other again" countdown (migration `0011`): `getCountdown`, `setCountdown` (future target ≤ 10 years, label ≤ 60, keeps `created_at`, records `set_by`), `clearCountdown`; either person may set, edit or clear | Node |
+| **Spicy service** (`services/spicy.ts`) | End-to-end encrypted section (migration `0012`): public key material (`spicy_key`: KDF params + base64 wrapped CEK, `keyId` kept across password changes), encrypted items (`spicy_items` + opaque `DATA_DIR/spicy/<id>-{full,thumb,meta}.bin` written byte-for-byte, keyset-paged list newest first, delete removes files), encrypted shared notes (`spicy_notes` base64 ciphertext, create/edit/delete by either person), reset-all (rows + key + directory). Size/base64 validation only — **never sniffs, decodes, resizes, logs or notifies**; no `messages`/`push_jobs` rows | Node |
 | **Media service** | Validate magic bytes, normalise with `sharp` (JPEG master ≤ 2560 q85 **keeping EXIF**, Orientation/dims updated; metadata-free WebP thumb 480), duplicate check by canonical EXIF-free JPEG SHA-256 (409 `duplicate_media`), on-the-fly WebP derivative ≤ 1200 **keeping EXIF** with parameterised disk cache, private storage | Node |
 | **Telemetry service** | **Symmetric:** per-person sharing rows, batch insert with dedupe/epoch per user (only the latest spot is exposed), retention purge, `getStatus(auth)` → `{ self, other, unreadCount }` (`other` always filtered by that person's switches); no track listing (removed) | Node |
 | **Push providers** (`webpush` default; `ntfy` optional) | Turn a message into a hint and deliver it; record results | Node |
@@ -193,6 +194,28 @@ sequenceDiagram
 
 **Pair lock + sessions in one line:**
 
+### 3.6 Spicy — end-to-end encrypted upload & unlock (v0.2.0)
+
+```
+Device (unlocked Spicy)                                   Server (ciphertext only)
+  choose photo ─▶ prepareSpicyImage: decode once,          DATA_DIR/spicy/spi_…-{full,thumb,meta}.bin
+                  canvas JPEG full ≤2000 + thumb ≤480        + spicy_items row (id, added_by, timestamps, sizes)
+  caption/meta ─▶ JSON {v,caption,width,height}
+  CEK (AES-256-GCM) ─▶ encrypt full / thumb / meta (fresh IV each)
+        │ multipart POST /api/v1/spicy/items {full, thumb, meta}
+        └─────────────────────────────────────────────────▶ store bytes untouched, return SpicyItem (no content)
+  on view: GET /api/v1/spicy/items/{id}/{thumb|meta|full} ◀─ octet-stream, attachment, no-store, nosniff
+  decrypt in memory (CEK) ─▶ blob: URL shown; revoked on lock
+
+Key setup / new device / unlock (no plaintext leaves the device):
+  master password ──PBKDF2-SHA-256(salt, 600k)──▶ KEK ──unwrap──▶ CEK (from spicy_key.wrapped_cek)
+  device code ──PBKDF2-SHA-256(local salt, 250k)──▶ wrap CEK ──▶ IndexedDB kv spicyDevice
+  unlock = code → local wrap key → unwrap CEK in memory (no network); lock = zero CEK, revoke blob URLs
+  notes: text ──AES-GCM(CEK)──▶ base64(iv‖ct) ──▶ spicy_notes.body (edit = fresh IV)
+```
+
+All Spicy crypto runs in the browser (`shared/spicy-crypto.ts`); the server only stores the salt, KDF parameters, wrapped CEK and opaque ciphertext ([ADR-0010](./adr/0010-spicy-e2ee.md), [08 §6](./08-security-privacy.md)). **No push jobs, messages or service-worker events are created for Spicy; the service worker skips all `/api/*` so ciphertext is never cached.** Leaving `/spicy`, hiding the app, `pagehide`, refresh or unmount locks the section.
+
 ## 4. Technology stack
 
 Chosen in [ADR-0002](./adr/0002-node-sveltekit-sqlite-stack.md). Majors as of Dec 2026 are listed in the [README](./README.md#5-environment-notes-verified-on-the-planning-machine); pin exact versions in `package.json` at M0.
@@ -208,12 +231,13 @@ Chosen in [ADR-0002](./adr/0002-node-sveltekit-sqlite-stack.md). Majors as of De
 | Media | **`sharp`** 0.35 (JPEG normalise ≤ 2560 q85, WebP derivative ≤ 1200, thumb 480; EXIF kept via `keepExif()`, orientation/dims updated; thumb metadata-free) + **`piexifjs`** (client: rebuild EXIF for HEIC/PNG/WebP originals, strip GPS IFD when location is off) + `crypto.randomBytes` IDs; **`exifr`** 7.1 (client-side EXIF GPS read, dynamic `import('exifr')` in the Composer); `piexifjs` (dev-only, builds GPS JPEG fixtures in tests/verification) | Verified prebuilt binary on Windows; no extra ID dependency; EXIF is read before the canvas strips it |
 | Push | **`web-push`** 4 (ESM named exports; VAPID, aes128gcm) | Battle-tested Web Push sender; only needed on server |
 | ntfy envelope (future) | **WebCrypto AES-256-GCM** (`crypto.subtle`) | No dependency; same code path in Node and browsers |
+| **Spicy E2E (v0.2.0)** | **WebCrypto only** (`crypto.subtle`): PBKDF2-HMAC-SHA-256 (600 000 iterations for the master password, 250 000 for a device's 6-digit code) → AES-GCM 256 wrapping key → wrapped random 256-bit CEK → AES-256-GCM for full image, thumbnail, metadata JSON and notes (fresh 96-bit IV per message, `[IV ‖ ciphertext ‖ tag]`); AES-KW not used | Zero new dependencies; the same pure module runs in the browser and in Node tests; requires a secure context (HTTPS/localhost); never runs on the server with real secrets |
 | Map | **MapLibre GL JS 6.23** loaded via dynamic `import` of `#lib/client/map/mapkit.ts` only when a map mounts; **OpenFreeMap vector tiles** (`https://tiles.openfreemap.org/planet`, OpenMapTiles schema, no API key) + glyphs, with the app's own **"Sticker & Ink" style JSON** (`src/lib/client/map/style-light.json` / `style-dark.json`, 91 layers, generated by `scripts/build-map-style.mjs` / `npm run map:style` from OpenFreeMap Liberty and recoloured to the app tokens, no sprite/POI icons). Follows `prefers-color-scheme` via `setStyle`. CSP: `connect-src https://tiles.openfreemap.org`, `worker-src 'self'`; worker emitted as a same-origin asset and wired with `setWorkerUrl` ([ADR-0008](./adr/0008-vector-map-openfreemap.md)) |
 | Media & videos | `services/media.ts`: image pipeline (sharp → **JPEG master** ≤ 2560 q85 **keeping EXIF** + metadata-free WebP thumb 480; **dedup** by normalised-JPEG SHA-256 pair-wide → `409 duplicate_media` with `uploadedBy`; **on-the-fly WebP derivative** ≤ `MEDIA_DERIVATIVE_MAX_EDGE` (default 1200) with **parameterised cache** in `DATA_DIR/cache/media` — cache after >`MEDIA_CACHE_HITS_PER_DAY` (default 2) hits on one UTC day, TTL `MEDIA_CACHE_TTL_DAYS` (default 5 days) sliding on every hit, hourly sweep; pure policy in `shared/media-cache.ts`) and trip-video pipeline (`sniffVideo`: MP4/MOV/WebM by magic bytes; `createVideoMediaFromUpload`: original video bytes ≤ 90 MB + client poster re-encoded to WebP ≤ 1280 px; no server transcode, no ffmpeg); `GET /media/{id}` serves images/thumbs as before and **streams videos with HTTP Range** (`206` / `416`, `Accept-Ranges: bytes`); `shared/media.ts` (`isVideoMime`, `mediaNoun`, `videoExtension`, `mediaCountLabel`, `parseByteRange`); `shared/video-meta.ts` (`parseMp4CreationTime` — MP4/QuickTime `moov/mvhd`); client `images.ts` (`isVideoFile`, `createVideoPoster` via canvas + `<video>`, `readTripVideoMeta`). Videos live **only in Trips** — `POST /messages` rejects video media |
 | Trips | `trips` + `trip_images` tables (migration `0006`; `0007` adds per-photo `taken_at` from EXIF/file date, clears old device-fallback spots and adds `users.trip_photo_order`; `0008` favorites + include-trip flag; `0009` timeline window, accent colours, cache; `0010` per-person likes `owner_favorited_at` / `partner_favorited_at` on `messages` and `trip_images`, backfilling legacy shared hearts to both), service `services/trips.ts` (EXIF-only locations, capture dates, taken-ordered photos/cover, keyset-paged history media), pure helpers `src/lib/shared/trip-cluster.ts` (40 m radius, centroid pins) + `src/lib/shared/trip-order.ts` (day grouping + oldest/newest order + Unknown date) + `src/lib/shared/window.ts` (sliding window for the timeline and trip walls), `TripMap.svelte` on the same MapLibre + OpenFreeMap map. Personal trip → creator only owns it; duo trip → both people. Photos reuse the `media` pipeline and the shared client photo helpers (`client/images.ts`) | Keeps albums out of the message thread; grouping keeps the map readable when many photos were taken at one spot; no length limit for notes | See [03 §3.13–3.14](./03-data-model.md), [04 §4.30–4.36](./04-api-specification.md), [05 §2.7a](./05-pwa-client.md) |
-| Client storage | **`idb`** wrapper over IndexedDB (`kv`, `telemetry_outbox`, `messages_cache`) | Telemetry outbox, cached session/sharing, last-sync cursor, 200-message read cache |
+| Client storage | **`idb`** wrapper over IndexedDB (`kv`, `telemetry_outbox`, `messages_cache`) | Telemetry outbox, cached session/sharing, last-sync cursor, 200-message read cache, public Spicy key info + code-wrapped CEK in `kv` (never Spicy content, plaintext CEK, passwords or codes) |
 | Logging | **Built-in JSON logger** (`src/lib/server/logger.ts`) | ~30 lines, no dependency; callers only pass safe fields, so tokens/coordinates/bodies never reach logs |
-| Testing | **Vitest 5** (service-level tests on a temp SQLite DB + installer/updater helper tests + trip clustering/ordering + video container/meta helpers + per-person likes/filters + phone-side EXIF extraction (GPS + date-time, JPEG and real iPhone HEIC fixtures checked) + version info + media cache/dedup + EXIF preservation/segment helpers + sliding window/day grouping/accents + distance formatting (metric m/km) + countdown calendar/breakdown/display units + shared countdown service + paint-bucket flood fill (incl. Night/ink no-leak) + drawing colour helpers, **217 tests in 22 files**) — **Playwright planned for M6** (not installed yet) | See [09 §4](./09-roadmap.md) |
+| Testing | **Vitest 5** (service-level tests on a temp SQLite DB + installer/updater helper tests + trip clustering/ordering + video container/meta helpers + per-person likes/filters + phone-side EXIF extraction (GPS + date-time, JPEG and real iPhone HEIC fixtures checked) + version info + media cache/dedup + EXIF preservation/segment helpers + sliding window/day grouping/accents + distance formatting (metric m/km) + countdown calendar/breakdown/display units + shared countdown service + paint-bucket flood fill (incl. Night/ink no-leak) + drawing colour helpers + **Spicy E2E crypto** (PBKDF2/AES-GCM wrap + content round trips, tamper/wrong-key/wrong-code detection, NFKC + long passwords, schemas) + **Spicy service** (key material lifecycle & validation, ciphertext stored byte-for-byte, parts/read/delete, keyset paging, notes CRUD, no messages/push jobs, reset removes files/rows, stale-keyId setup), **239 tests in 24 files**) — **Playwright planned for M6** (not installed yet) | See [09 §4](./09-roadmap.md) |
 | Service worker | Hand-written `src/service-worker.ts`; `$app/manifest` (`immutable`, `assets`) for precache; registered **only in production builds** (`serviceWorker.register` false in dev) | Full control of push/cache; avoids a PWA plugin lagging SvelteKit 3 |
 | Deploy | `adapter-node` build (`node build`) as a systemd unit or Docker container behind Cloudflare Tunnel or Nginx/Caddy | Single small process |
 | Config | Env vars read in `src/lib/server/config.ts` (simple `.env` loader; existing env wins; media knobs `MEDIA_DERIVATIVE_MAX_EDGE` 1200, `MEDIA_CACHE_HITS_PER_DAY` 2, `MEDIA_CACHE_TTL_DAYS` 5); SvelteKit options in `vite.config.ts`; `#lib/*` subpath imports with explicit `.ts` for server/shared modules | SvelteKit 3 conventions (verified against installed 3.7.0) |
@@ -233,24 +257,29 @@ gem-annoy-me/
 │  │  ├─ shared/                    # isomorphic, no secrets
 │  │  │  ├─ types.ts                # API DTO types (User, Message, PersonStatus, TrackWho, …)
 │  │  │  ├─ constants.ts            # roles, limits, defaults
-│  │  │  └─ schemas.ts              # Zod request schemas
+│  │  │  ├─ schemas.ts              # Zod request schemas (incl. SpicyKeyPutSchema, SpicyNoteBodySchema)
+│  │  │  └─ spicy-crypto.ts         # WebCrypto E2E: PBKDF2 → KEK, wrap/unwrap CEK, AES-256-GCM encrypt/decrypt (IV‖ct‖tag), base64/blob helpers
 │  │  ├─ server/                    # server-only modules (never imported by client code)
 │  │  │  ├─ config.ts  logger.ts  ids.ts  http.ts  guards.ts  rate-limit.ts  jobs.ts
 │  │  │  ├─ db/
 │  │  │  │  ├─ index.ts             # DatabaseSync singleton, pragmas, migration runner, tx()
-│  │  │  │  └─ migrations/0001_init.sql … 0008_favorites_timeline_trips.sql  0009_media_timeline_colors.sql  0010_per_person_likes.sql  0011_countdown.sql
+│  │  │  │  └─ migrations/0001_init.sql … 0008_favorites_timeline_trips.sql  0009_media_timeline_colors.sql  0010_per_person_likes.sql  0011_countdown.sql  0012_spicy.sql
 │  │  │  └─ services/
 │  │  │     ├─ auth.ts              # invites, sessions, devices, me (partner = the other user), display names
 │  │  │     ├─ messages.ts          # shared-thread create/list/get/read/delete, photo location, photo history, push enqueue, interaction retention (pruneOldInteractions)
 │  │  │     ├─ push.ts              # hint builder (/?m=<seq>), subscriptions, recipient fan-out, job worker, Web Push, test, reset
 │  │  │     ├─ media.ts             # sniff, sharp → JPEG master + WebP thumb, dedup, WebP derivative + cache, atomic files, orphan/cache cleanup
-│  │  │     └─ telemetry.ts         # sharing, epoch, heartbeat, batches, latest-spot status (per-caller unread), HR, retention
+│  │  │     ├─ telemetry.ts         # sharing, epoch, heartbeat, batches, latest-spot status (per-caller unread), HR, retention
+│  │  │     └─ spicy.ts             # E2E: public key material (salt/iterations/wrappedCek), encrypted items + DATA_DIR/spicy files, encrypted notes, reset (no sniffing/notifications)
 │  │  ├─ client/                    # browser-only
 │  │  │  ├─ api.ts  idb.ts  format.ts  poller.ts  push.ts  install.svelte.ts  uuid.ts
 │  │  │  ├─ session.svelte.ts  telemetry.svelte.ts  toast.svelte.ts  unread.svelte.ts
+│  │  │  ├─ spicy.svelte.ts          # Spicy E2E store: public key info, device code wrap (kv spicyDevice), CEK in memory only, unlock/lock/setup/change/forget/reset
+│  │  │  ├─ spicy-images.ts          # device-side re-encode for Spicy: decode once → canvas JPEG full ≤2000 + thumb ≤480 (EXIF/GPS stripped)
 │  │  │  ├─ map/                     # mapkit.ts (MapLibre helpers, pins, 15 %-padded fit) + style-light.json / style-dark.json (generated)
-│  │  ├─ components/                # Icon, Pip, BottomNav (3 tabs), Sheet, Switch, KindTile, MessageListItem, MessageDetail,
-│  │  │                             # StatusCard, CountdownCard, Composer, DrawingCanvas, MapView, PhotoMap, PushNotice, PushControls, ToastHost
+│  │  ├─ components/                # Icon, Pip, BottomNav (4 tabs), Sheet, Switch, KindTile, MessageListItem, MessageDetail,
+│  │  │                             # StatusCard, CountdownCard, Composer, DrawingCanvas, MapView, PhotoMap, PushNotice, PushControls, ToastHost,
+│  │  │                             # SpicyGate, SpicyTimeline, SpicyNotes, SpicySettingsCard
 │  ├─ routes/
 │  │  ├─ +layout.svelte  +layout.ts (ssr = false)  +error.svelte
 │  │  ├─ (app)/                     # authenticated shell (boot, auth gate, shared nav dock, offline banner)
@@ -260,6 +289,7 @@ gem-annoy-me/
 │  │  │  ├─ inbox/+page.svelte      # legacy redirect → /?m=<seq> (or /)
 │  │  │  ├─ sent/+page.svelte       # legacy redirect → /
 │  │  │  ├─ map/+page.svelte        # "Live map" page (no tab; Home back link): themed vector map, latest spots only, distance card (m/km), Request update! + Share now
+│  │  │  ├─ spicy/+page.svelte      # Spicy (E2E encrypted): 6-digit gate → Timeline + Notes (decrypted on the fly), lock + change-code buttons; auto-locks on leave/hide
 │  │  │  ├─ trips/[id]/+page.svelte # Trip page: notes, grouped-pin map (TripMap), photo & video wall grouped by taken day, add photos/videos (multi-select; photos: EXIF GPS + date; videos: original bytes + browser poster + mvhd/file date), edit sheet
 │  │  │  └─ settings/+page.svelte   # sharing, devices & PushControls, invite your person / device links, history, profile, data & backups (+ owner reset sheet), sign out
 │  │  ├─ join/+page.svelte  join/[code]/+page.svelte   # /join: first-account setup on a fresh install, else paste an invite link; /join/[code] previews link kind (person vs device)
@@ -268,7 +298,8 @@ gem-annoy-me/
 │  │                                # devices/self/heartbeat, push/subscriptions, push/test, messages,
 │  │                                # messages/read, messages/[seq], history/photos, media, media/[id], status,
 │  │                                # settings/sharing, telemetry/locations, telemetry/request, telemetry/heart-rate,
-│  │                                # auth/state, auth/first-account, admin/reset, trips, trips/[id], trips/[id]/images, trips/[id]/images/[imageId]
+│  │                                # auth/state, auth/first-account, admin/reset, trips, trips/[id], trips/[id]/images, trips/[id]/images/[imageId],
+│  │                                # countdown, spicy (DELETE all), spicy/key, spicy/items, spicy/items/[id], spicy/items/[id]/[part], spicy/notes, spicy/notes/[id]
 ├─ static/  manifest.webmanifest  offline.html  robots.txt  icons/ (192, 512, maskable, apple-touch, badge-72, favicon.svg)
 ├─ install.sh  update.sh             # wrappers: scripts/ensure-node.sh (Node >= 26 / nvm) → scripts/install.mjs | scripts/update.mjs
 ├─ scripts/  _lib.mjs  install.mjs  install-lib.mjs  update.mjs  update-lib.mjs  ensure-node.sh  setup.mjs  invite.mjs  backup.mjs  reset.mjs  reset-push.mjs  make-icons.mjs  build-map-style.mjs  build-info.mjs  bump-version.mjs  install-hooks.mjs
@@ -276,8 +307,8 @@ gem-annoy-me/
 ├─ install.sh                       # one-command production installer wrapper (Node >= 26 check; if node is missing/older and nvm is available: nvm install --lts + nvm alias default 'lts/*', sudo-aware; then scripts/install.mjs)
 ├─ deploy/cloudflared-config.yml.example   # Cloudflare Tunnel ingress sample (hostname → http://127.0.0.1:3000)
 ├─ .github/workflows/ci.yml         # CI: npm ci → check → test → build on Node 26
-├─ tests/    setup.ts  helpers.ts  auth.test.ts  messages.test.ts  telemetry.test.ts  media.test.ts  exif.test.ts  photo-meta.test.ts  likes.test.ts  media-cache.test.ts  push-hints.test.ts  rate-limit.test.ts  install.test.ts  install-script.test.ts  trips.test.ts  trip-cluster.test.ts  trip-order.test.ts  window.test.ts  video.test.ts  version.test.ts  update.test.ts  distance.test.ts  countdown.test.ts  drawing.test.ts  (217 tests in 22 files)
-├─ data/                            # gitignored: app.db (+wal/shm), uploads/YYYY/MM/med_*-full.{jpg,webp,mp4,mov,webm} + -thumb.webp, cache/media/ (hot WebP derivatives)
+├─ tests/    setup.ts  helpers.ts  auth.test.ts  messages.test.ts  telemetry.test.ts  media.test.ts  exif.test.ts  photo-meta.test.ts  likes.test.ts  media-cache.test.ts  push-hints.test.ts  rate-limit.test.ts  install.test.ts  install-script.test.ts  trips.test.ts  trip-cluster.test.ts  trip-order.test.ts  window.test.ts  video.test.ts  version.test.ts  update.test.ts  distance.test.ts  countdown.test.ts  drawing.test.ts  spicy-crypto.test.ts  spicy.test.ts  (239 tests in 24 files)
+├─ data/                            # gitignored: app.db (+wal/shm), uploads/YYYY/MM/med_*-full.{jpg,webp,mp4,mov,webm} + -thumb.webp, cache/media/ (hot WebP derivatives), spicy/spi_*-{full,thumb,meta}.bin (opaque Spicy ciphertext)
 ├─ backups/                         # gitignored: backup-<stamp>/{app.db, uploads/, manifest.json} + reset-<stamp>/{data/, manifest.json}
 ├─ logs/                            # gitignored: launchd stdout/stderr logs
 ├─ .env  .env.example  .gitignore  .gitattributes

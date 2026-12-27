@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { LIMITS } from './constants.ts';
+import { SPICY_KDF, isValidBase64Within } from './spicy-crypto.ts';
 
 const trimmed = (min: number, max: number) =>
 	z
@@ -91,6 +92,42 @@ export const FavoritePatchSchema = z.object({
 export const CountdownSetSchema = z.object({
 	targetAt: z.iso.datetime({ offset: true }),
 	label: z.string().trim().max(LIMITS.countdownLabelMax).optional()
+});
+
+// ---------------------------------------------------------------------------------------------
+// Spicy (E2E encrypted). The server only validates that these are base64 blobs of plausible size;
+// it cannot read any of them.
+// ---------------------------------------------------------------------------------------------
+
+function validBase64Size(value: string, minBytes: number, maxBytes: number): boolean {
+	if (!isValidBase64Within(value, maxBytes)) return false;
+	const bytes = (value.length / 4) * 3 - (value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0);
+	return bytes >= minBytes;
+}
+
+const base64Field = (minBytes: number, maxBytes: number, label: string) =>
+	z
+		.string()
+		.refine(
+			(value) => validBase64Size(value, minBytes, maxBytes),
+			`${label} must be base64 between ${minBytes} and ${maxBytes} bytes.`
+		);
+
+/** Public key material: PBKDF2 parameters + the wrapped content key (all non-secret ciphertext). */
+export const SpicyKeyPutSchema = z.object({
+	kdf: z.literal(SPICY_KDF).optional(),
+	iterations: z
+		.number()
+		.int()
+		.min(LIMITS.spicyIterationsMin)
+		.max(LIMITS.spicyIterationsMax),
+	salt: base64Field(16, 64, 'salt'),
+	wrappedCek: base64Field(44, 256, 'wrappedCek')
+});
+
+/** Encrypted note body (base64 of IV || ciphertext). */
+export const SpicyNoteBodySchema = z.object({
+	body: base64Field(28, LIMITS.spicyMaxNoteBytes, 'body')
 });
 
 export const InviteKindSchema = z.enum(['person', 'device']);

@@ -38,7 +38,7 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 | Enumerations | `TEXT` with `CHECK (col IN (...))` (SQLite has no enum type). |
 | JSON | API payloads are built in repo/service code (camelCase); DB columns are snake_case. No JSON columns needed in v1. |
 | Deletes | Hard deletes. Dependent rows use `ON DELETE CASCADE`; media rows/files are cleaned when unreferenced (see §6). |
-| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`, `0009_media_timeline_colors.sql`, `0010_per_person_likes.sql`, `0011_countdown.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
+| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`, `0009_media_timeline_colors.sql`, `0010_per_person_likes.sql`, `0011_countdown.sql`, `0012_spicy.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
 
 **Migration `0002_photo_location.sql`** (reciprocal messaging + picture history): adds the nullable `photo_lat`, `photo_lon`, `photo_accuracy_m`, `photo_location_source` columns to `messages` and the composite index `messages_kind_seq` on `messages(kind, seq)` (History queries: `WHERE kind = 'picture' AND seq < ? ORDER BY seq DESC`). No existing column changes — `sender_id`/`read_at` already supported both senders and one recipient per message.
 
@@ -59,6 +59,8 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 **Migration `0010_per_person_likes.sql`** (per-person likes, 2026-12-27): likes used to be one shared flag per item (`favorited_at`: either person toggled it for both). Adds `owner_favorited_at INTEGER` and `partner_favorited_at INTEGER` to both `messages` and `trip_images` (NULL = that person does not like the item; ms timestamp of their first like — re-liking keeps it). Backfills **both** columns from the legacy `favorited_at` wherever it is set, so everything hearted before the change stays in every like filter as **liked by both**. The old `favorited_at` columns are kept untouched for history and are no longer read or written by the app. Additive only.
 
 **Migration `0011_countdown.sql`** (shared countdown, 2026-12-27): creates the single-row `countdown` table (§3.16) — the pair's "until we see each other again" countdown (`label`, `target_at` UTC ms, `set_by` → `users(id)` `ON DELETE SET NULL`, `created_at`, `updated_at`). Both people read and can set, edit or clear the same row; the `id = 1` check keeps it to one countdown per pair. Additive only — existing data untouched.
+
+**Migration `0012_spicy.sql`** (Spicy, end-to-end encrypted section, 2026-12-27): adds `spicy_key` (§3.17, one row per pair with the public KDF parameters + the wrapped content key), `spicy_items` (§3.18, one encrypted picture per row; ciphertext files in `DATA_DIR/spicy`), and `spicy_notes` (§3.19, shared notes stored as base64 ciphertext). No plaintext, master password, 6-digit code or unwrapped key ever reaches these tables; the server treats every value as opaque ciphertext. Additive only — existing data untouched.
 
 Connection pragmas (set on open):
 
@@ -349,6 +351,52 @@ The pair's shared countdown until they see each other again (migration `0011_cou
 
 No indexes beyond the PK. `PUT /api/v1/countdown` upserts the row (keeps `created_at`, updates `label`, `target_at`, `set_by`, `updated_at`); `DELETE` removes it (idempotent); `GET` returns `null` when absent. Clearing or replacing the target is never blocked by the other person — both share one state.
 
+### 3.17 `spicy_key`
+
+Public Spicy key material — at most one row for the pair (`id = 1`, migration `0012_spicy.sql`). Everything here is either public or ciphertext; the master password, the KEK and the plaintext CEK are never stored on the server.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | INTEGER | PK, `CHECK (id = 1)` | Single row for the pair |
+| `key_id` | TEXT | NOT NULL | Random vault id (`sk_…`). Stays the same when the master password changes; a new setup after reset creates a new one so stale device caches are discarded |
+| `kdf` | TEXT | NOT NULL DEFAULT `'PBKDF2-SHA-256'` | Key-derivation function used to turn the master password into the wrapping key |
+| `iterations` | INTEGER | NOT NULL | PBKDF2 work factor (100 000–2 000 000; the app uses 600 000) |
+| `salt` | TEXT | NOT NULL | base64 of the 16-byte random KDF salt (not secret) |
+| `wrapped_cek` | TEXT | NOT NULL | base64(`12-byte IV ‖ AES-GCM(KEK, CEK) ‖ 16-byte tag`) — the random 256-bit content key encrypted with the master-password key. Only devices can unwrap it |
+| `set_by` | TEXT | NULL, REFERENCES `users`(id) ON DELETE SET NULL | Who set (or last changed) the master password |
+| `created_at` | INTEGER | NOT NULL | First setup time (kept on password change) |
+| `updated_at` | INTEGER | NOT NULL | Last password change |
+
+No extra indexes. `PUT /api/v1/spicy/key` inserts the row or updates `kdf`/`iterations`/`salt`/`wrapped_cek`/`set_by`/`updated_at` while keeping `key_id` + `created_at`; `DELETE /api/v1/spicy` removes it (along with everything else in Spicy).
+
+### 3.18 `spicy_items`
+
+Encrypted Spicy pictures (migration `0012_spicy.sql`). The actual ciphertext lives in `DATA_DIR/spicy/<id>-{full,thumb,meta}.bin`; this table only holds what the server needs to list, authorize and delete them.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | TEXT | PK | `spi_` + 16 random bytes (base64url) |
+| `added_by` | TEXT | NOT NULL REFERENCES `users`(id) ON DELETE CASCADE | Who added it (exposed as `addedBy` role) |
+| `created_at` | INTEGER | NOT NULL | Server time when added — used for display order, day grouping and keyset paging (`(created_at DESC, id DESC)`) |
+| `updated_at` | INTEGER | NOT NULL | Same as `created_at` (items are immutable; captions live inside the encrypted `meta` blob) |
+| `full_bytes` / `thumb_bytes` / `meta_bytes` | INTEGER | NOT NULL | Ciphertext byte sizes (all the server knows about the content) |
+
+Index: `spicy_items_created(created_at DESC, id DESC)`. No caption, MIME type, dimensions, filename or location columns exist — those are inside the encrypted `meta` blob (client-side: `{ v: 1, caption, width, height }`). Deleting the row also removes the three files; either person can delete any item.
+
+### 3.19 `spicy_notes`
+
+Shared Spicy notes (migration `0012_spicy.sql`), stored encrypted.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | TEXT | PK | `spn_` + 16 random bytes |
+| `added_by` | TEXT | NOT NULL REFERENCES `users`(id) ON DELETE CASCADE | Original author (kept when the other person edits the note) |
+| `body` | TEXT | NOT NULL | base64(`12-byte IV ‖ AES-GCM(CEK, UTF-8 note) ‖ tag`), max 128 KiB ciphertext. The server never sees the plaintext or transforms the body |
+| `created_at` | INTEGER | NOT NULL | Created time — notes are listed newest first |
+| `updated_at` | INTEGER | NOT NULL | Last edit time (a fresh IV/ciphertext is sent on every edit) |
+
+Index: `spicy_notes_created(created_at DESC, id DESC)`. Either person can create, edit or delete any note.
+
 ---
 
 ## 4. Derived read models (no extra tables)
@@ -407,6 +455,7 @@ Each `Message` carries its `location` (`{lat, lon, accuracyM, source}` or `null`
 | Expired invites | daily | `DELETE FROM invites WHERE expires_at < now − 7 days` |
 | Revoked sessions | hourly | `DELETE FROM sessions WHERE revoked_at IS NOT NULL AND revoked_at < now − 30 days` — sessions are **never** deleted or rejected for age (`expires_at` is ignored; 0 = never) |
 | Dead subscriptions | on error | `disabled_at` set by worker (row kept for the owner's Devices screen, removable with the device) |
+| Spicy items / notes (not pruned) | on demand | Not touched by retention or media-orphan jobs. `DELETE /spicy/items/{id}` removes the row + its 3 ciphertext files; `DELETE /spicy/notes/{id}` removes the note; `DELETE /spicy` erases all rows, the key row and `DATA_DIR/spicy/`. Backups copy the encrypted files (`spicyFiles`), install reset moves the whole data dir |
 
 "Delete location history" (either person, in-app) runs `DELETE FROM location_samples WHERE user_id = <caller>` immediately and bumps that person's sharing epoch; location never persists beyond in-memory state + the IndexedDB outbox, which is cleared for that person.
 

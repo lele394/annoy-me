@@ -12,7 +12,16 @@ import type { InstallState } from '#lib/shared/types.ts';
 export const PLACEHOLDER_OWNER_NAME = 'Me';
 export const PLACEHOLDER_PARTNER_NAME = 'Partner';
 
-const COUNT_TABLES = ['users', 'devices', 'messages', 'media', 'location_samples', 'heart_rate_samples'];
+const COUNT_TABLES = [
+	'users',
+	'devices',
+	'messages',
+	'media',
+	'location_samples',
+	'heart_rate_samples',
+	'spicy_items',
+	'spicy_notes'
+];
 
 /**
  * Make sure the two fixed accounts and their sharing rows exist (idempotent). A fresh install
