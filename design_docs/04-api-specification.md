@@ -184,11 +184,12 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 ---
 
 ### `TripSummary`, `TripDetail`, `TripImage`
-`imageCount` counts photos **and** videos; `videoCount` says how many of them are videos (`media.mime` starts with `video/`). `TripImage.media.thumbUrl` is the webp thumbnail or video poster; for a video `media.fullUrl` streams the original video.
+`imageCount` counts photos **and** videos; `videoCount` says how many of them are videos (`media.mime` starts with `video/`). `firstTakenAt` / `lastTakenAt` are the earliest / latest `takenAt` among the trip's dated items (photos or videos; undated items are ignored; both `null` when nothing is dated) — the trip's **time window** (`MM/YY - MM/YY` or `MM/YY` in the UI). `TripImage.media.thumbUrl` is the webp thumbnail or video poster; for a video `media.fullUrl` streams the original video.
 ```json
 // TripSummary (GET /trips, list items)
 { "id": "trip_…", "title": "Lisbon weekend", "kind": "duo", "createdBy": "owner",
   "imageCount": 7, "videoCount": 1, "locatedCount": 6,
+  "firstTakenAt": "2026-07-01T09:00:00.000Z", "lastTakenAt": "2026-09-15T17:00:00.000Z",
   "coverThumbUrl": "/api/v1/media/med_…?variant=thumb", "coverFullUrl": "/api/v1/media/med_…",
   "notesPreview": "Sun, tiles and too many pastéis. Day 1: Belém …",
   "createdAt": "2026-12-26T23:58:00.000Z", "updatedAt": "2026-12-27T00:02:11.000Z",
@@ -250,9 +251,9 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | POST | `/telemetry/heart-rate` | ✓ | owner | Add a manual HR sample (COROS slot; UI hidden) |
 | POST | `/devices/self/heartbeat` | ✓ | any | Presence + battery for either person; returns the caller's own sharing settings |
 | POST | `/admin/reset` | ✓ | owner | Move the data directory into a backup set, then bootstrap a fresh install (all sessions end, cookie cleared) |
-| GET | `/trips` | ✓ | any | List every trip (newest first): summary + counts + cover + `notesPreview` + `canEdit` |
+| GET | `/trips` | ✓ | any | List every trip **chronologically, newest on top, oldest at the bottom** (by `lastTakenAt`; trips without dated items fall back to `createdAt`, ties by creation): summary + counts + time window (`firstTakenAt`/`lastTakenAt`) + cover + `notesPreview` + `canEdit` |
 | POST | `/trips` | ✓ | any | Create a trip `{ title, kind: "personal"\|"duo", notes? }` → `{ trip }` (caller becomes creator/owner) |
-| GET | `/trips/{id}` | ✓ | any | One trip with `notes` (full, unlimited) and `images` oldest taken first (unknown dates last) + `canEdit` |
+| GET | `/trips/{id}` | ✓ | any | One trip with `notes` (full, unlimited), `images` oldest taken first (unknown dates last), the time window (`firstTakenAt`/`lastTakenAt`) + `canEdit` |
 | PATCH | `/trips/{id}` | ✓ | owner(s) | Edit `title` and/or `notes` (no length limit); `403` for the non-creator on a personal trip |
 | DELETE | `/trips/{id}` | ✓ | owner(s) | Delete the trip, its photos + unreferenced media files |
 | POST | `/trips/{id}/images` | ✓ | owner(s) | Add a photo to a trip `{ mediaId, location?, takenAt? }` — location EXIF-only (`source: "exif"`), `takenAt` from the image (personal → creator only; duo → both) |
@@ -478,7 +479,7 @@ Request: `{ "confirm": "RESET" }` (exact string, else `400 validation_error`). O
 Request: `{ "title": "Lisbon weekend", "kind": "personal" | "duo", "notes": "…" }` (`title` 1–80 trimmed; `kind` required; `notes` optional string, **no length limit**). Inserts the trip with `created_by = caller` and returns `201 { "trip": TripDetail }` (with `canEdit: true`). Errors: `400 validation_error`. Rate limit 30 / hour / user.
 
 ### 4.32 `GET /trips/{id}` (any role)
-`200 { "trip": TripDetail }` — full notes and photos oldest taken first (`takenAt` asc, photos with an unknown date last, ties by upload time). The cover is the latest-taken dated photo (falling back to the photo added last only when no photo has a date). `404 not_found` for unknown ids. Viewing is allowed for both people, whatever the kind.
+`200 { "trip": TripDetail }` — full notes, the trip's time window (`firstTakenAt`/`lastTakenAt`) and photos oldest taken first (`takenAt` asc, photos with an unknown date last, ties by upload time). The cover is the latest-taken dated photo (falling back to the photo added last only when no photo has a date). `404 not_found` for unknown ids. Viewing is allowed for both people, whatever the kind.
 
 ### 4.33 `PATCH /trips/{id}` (owner(s) only)
 Request (any subset, at least one): `{ "title"?: string, "notes"?: string }` — `notes` has **no length limit** and is stored verbatim (line breaks kept). Owner check: `kind = 'duo'` → either signed-in member; `personal` → only `created_by` (`403 forbidden` otherwise — "Only the creator of a personal trip can add photos or edit it."). `200 { "trip": TripDetail }`. Bumps `updated_at`. Errors: `400 validation_error`, `403 forbidden`, `404 not_found`. Rate limit 300 / hour / user.

@@ -15,6 +15,7 @@
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
 	import { mediaCountLabel } from '#lib/shared/media.ts';
+	import { tripTimeWindow } from '#lib/shared/trip-order.ts';
 	import type {
 		Message,
 		PhotoHistoryResponse,
@@ -44,6 +45,10 @@
 
 	// ---- Trips tab
 	let trips = $state<TripSummary[]>([]);
+	/** Trip time window label per trip id ("MM/YY" or "MM/YY - MM/YY"); '' when undated. */
+	let tripWindows = $derived(
+		new Map(trips.map((trip) => [trip.id, tripTimeWindow(trip.firstTakenAt, trip.lastTakenAt)]))
+	);
 	let tripsLoading = $state(false);
 	let tripsError = $state<string | null>(null);
 	let tripsLoadedOnce = $state(false);
@@ -350,7 +355,8 @@
 		<!-- Trips tab -->
 		<div class="mt-4 flex items-center justify-between gap-3">
 			<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-				Create a trip for a getaway or a day out. Add photos — the ones with a location light up on its map.
+				Create a trip for a getaway or a day out. Add photos and videos — photos with a location light up on the trip's
+				map.
 			</p>
 			<button type="button" class="btn btn-sm btn-coral shrink-0" onclick={openCreate}>
 				<Icon name="plus" size={16} /> New trip
@@ -430,6 +436,14 @@
 										<Icon name={trip.kind === 'duo' ? 'users' : 'user'} size={12} />
 										{trip.kind === 'duo' ? 'Duo' : 'Personal'}
 									</span>
+									{#if tripWindows.get(trip.id)}
+										<span
+											class="pill pill-soft !px-2 !py-0.5 !text-[11px]"
+											aria-label={`Trip time window: ${tripWindows.get(trip.id)}`}
+										>
+											<Icon name="clock" size={12} /> {tripWindows.get(trip.id)}
+										</span>
+									{/if}
 									<span class="text-[11px] text-[var(--ink-soft)]">
 										{trip.createdBy === myRole ? 'by you' : `by ${otherName}`} · {mediaCountLabel(trip.imageCount, trip.videoCount)}{#if trip.locatedCount > 0}{' · '}{trip.locatedCount} on the map{/if}
 									</span>

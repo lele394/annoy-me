@@ -108,13 +108,16 @@ describe('trips', () => {
 		trips.addTripImage(owner, newer.id, {
 			mediaId: m1,
 			location: { lat: 48.8584, lon: 2.2945, accuracyM: 12, source: 'exif' },
-			takenAt: '2026-07-10T09:00:00.000Z'
+			takenAt: '2027-01-02T09:00:00.000Z'
 		});
 		const m2 = await upload(OWNER);
-		trips.addTripImage(owner, newer.id, { mediaId: m2, takenAt: '2026-07-12T18:00:00.000Z' });
+		trips.addTripImage(owner, newer.id, { mediaId: m2, takenAt: '2027-01-04T18:00:00.000Z' });
 
 		const summary = trips.listTrips(owner).find((trip) => trip.id === newer.id)!;
 		expect(summary.imageCount).toBe(2);
+		expect(summary.videoCount).toBe(0);
+		expect(summary.firstTakenAt).toBe('2027-01-02T09:00:00.000Z');
+		expect(summary.lastTakenAt).toBe('2027-01-04T18:00:00.000Z');
 		expect(summary.locatedCount).toBe(1);
 		expect(summary.coverThumbUrl).toBe(`/api/v1/media/${m2}?variant=thumb`);
 		expect(summary.coverFullUrl).toBe(`/api/v1/media/${m2}`);
@@ -124,6 +127,69 @@ describe('trips', () => {
 		const asPartner = trips.listTrips(partner).find((trip) => trip.id === newer.id)!;
 		expect(asPartner.canEdit).toBe(true);
 		expect(asPartner.imageCount).toBe(2);
+	});
+
+	it('orders trips chronologically (newest taken item on top, oldest at the bottom) and exposes each time window', async () => {
+		const tripOld = trips.createTrip(owner, { title: 'Old trip (2018)', kind: 'personal' });
+		const tripMid = trips.createTrip(owner, { title: 'Mid trip (2025)', kind: 'duo' });
+		const tripNew = trips.createTrip(partner, { title: 'New trip (2026)', kind: 'duo' });
+		const tripUndated = trips.createTrip(owner, { title: 'Undated trip', kind: 'personal' });
+
+		// Created first, taken long ago.
+		trips.addTripImage(owner, tripOld.id, {
+			mediaId: await upload(OWNER),
+			takenAt: '2018-03-07T15:21:21.000Z'
+		});
+		trips.addTripImage(owner, tripMid.id, {
+			mediaId: await upload(OWNER),
+			takenAt: '2025-06-01T10:00:00.000Z'
+		});
+		trips.addTripImage(owner, tripMid.id, {
+			mediaId: await upload(OWNER),
+			takenAt: '2025-06-10T10:00:00.000Z'
+		});
+		// Added out of order, plus one undated item that must not widen the window.
+		trips.addTripImage(partner, tripNew.id, {
+			mediaId: await upload(PARTNER),
+			takenAt: '2026-09-15T09:00:00.000Z'
+		});
+		trips.addTripImage(partner, tripNew.id, {
+			mediaId: await upload(PARTNER),
+			takenAt: '2026-07-01T09:00:00.000Z'
+		});
+		trips.addTripImage(partner, tripNew.id, { mediaId: await upload(PARTNER), takenAt: null });
+		// Photos without a date only → falls back to when the trip was created.
+		trips.addTripImage(owner, tripUndated.id, { mediaId: await upload(OWNER), takenAt: null });
+
+		const list = trips.listTrips(owner);
+		const index = (id: string) => list.findIndex((trip) => trip.id === id);
+		// Newest taken on top … oldest taken at the bottom.
+		expect(index(tripNew.id)).toBeLessThan(index(tripMid.id));
+		expect(index(tripMid.id)).toBeLessThan(index(tripOld.id));
+		// The undated trip (created just now) sorts by its creation date → above all dated ones.
+		expect(index(tripUndated.id)).toBeLessThan(index(tripNew.id));
+
+		const byId = (id: string) => list.find((trip) => trip.id === id)!;
+		expect(byId(tripNew.id)).toMatchObject({
+			firstTakenAt: '2026-07-01T09:00:00.000Z',
+			lastTakenAt: '2026-09-15T09:00:00.000Z'
+		});
+		expect(byId(tripOld.id)).toMatchObject({
+			firstTakenAt: '2018-03-07T15:21:21.000Z',
+			lastTakenAt: '2018-03-07T15:21:21.000Z'
+		});
+		expect(byId(tripUndated.id)).toMatchObject({ firstTakenAt: null, lastTakenAt: null });
+		// The detail payload carries the same window (undated items ignored).
+		expect(trips.getTrip(owner, tripNew.id)).toMatchObject({
+			firstTakenAt: '2026-07-01T09:00:00.000Z',
+			lastTakenAt: '2026-09-15T09:00:00.000Z',
+			imageCount: 3
+		});
+		expect(trips.getTrip(partner, tripNew.id)).toMatchObject({
+			firstTakenAt: '2026-07-01T09:00:00.000Z',
+			lastTakenAt: '2026-09-15T09:00:00.000Z'
+		});
+		expect(trips.getTrip(owner, tripUndated.id)).toMatchObject({ firstTakenAt: null, lastTakenAt: null });
 	});
 
 	it('personal trip: only the creator can add photos, edit or delete; the other person can still look', async () => {

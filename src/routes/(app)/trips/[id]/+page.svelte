@@ -21,7 +21,7 @@
 	import Sheet from '#lib/components/Sheet.svelte';
 	import Switch from '#lib/components/Switch.svelte';
 	import TripMap from '#lib/components/TripMap.svelte';
-	import { groupTripImagesByDay, tripDayLabel } from '#lib/shared/trip-order.ts';
+	import { groupTripImagesByDay, tripDayLabel, tripTimeWindow } from '#lib/shared/trip-order.ts';
 	import type { PhotoLocation, Role, TripDetail, TripImage, TripPhotoOrder } from '#lib/shared/types.ts';
 
 	let me = $derived(session.me);
@@ -59,6 +59,8 @@
 	let untaggedCount = $derived(trip ? trip.images.length - locatedImages.length : 0);
 	/** Per-user setting (Settings → History): oldest first (default) or newest first. */
 	let photoOrder = $derived<TripPhotoOrder>(me?.config.tripPhotoOrder === 'newest' ? 'newest' : 'oldest');
+	/** Time window from the first to the last dated item: "MM/YY" or "MM/YY - MM/YY". */
+	let tripWindow = $derived(trip ? tripTimeWindow(trip.firstTakenAt, trip.lastTakenAt) : '');
 
 	/** Photos grouped by the day they were taken (from each image's own date), in the chosen order. */
 	let days = $derived(groupTripImagesByDay(trip?.images ?? [], photoOrder, nowMs));
@@ -384,6 +386,11 @@
 				<span class="pill pill-soft">
 					<Icon name="image" size={13} /> {mediaCountLabel(trip.imageCount, trip.videoCount)}
 				</span>
+				{#if tripWindow}
+					<span class="pill pill-soft" aria-label={`Trip time window: ${tripWindow}`}>
+						<Icon name="clock" size={13} /> {tripWindow}
+					</span>
+				{/if}
 				<span class="text-xs text-[var(--ink-soft)]">
 					{trip.createdBy === myRole ? 'made by you' : `made by ${otherName}`} · {shortDate(trip.createdAt)}
 				</span>

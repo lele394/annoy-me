@@ -129,6 +129,12 @@ export interface TripSummary {
 	imageCount: number;
 	/** How many of `imageCount` are videos (0 when the trip is photos only). */
 	videoCount: number;
+	/**
+	 * When the earliest / latest dated item was taken (the trip's time window, shown as
+	 * "MM/YY" or "MM/YY - MM/YY"). Items without a date are ignored; null when none is dated.
+	 */
+	firstTakenAt: string | null;
+	lastTakenAt: string | null;
 	/** How many of the trip's items have a saved location (show up on the trip map). */
 	locatedCount: number;
 	/** Newest photo, used as the card cover (null when the trip has no photos yet). */

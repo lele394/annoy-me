@@ -19,6 +19,39 @@ function pad2(value: number): string {
 	return String(value).padStart(2, '0');
 }
 
+/** "MM/YY" for a timestamp or ISO string (local calendar month), e.g. "07/26"; "" when unusable. */
+export function tripMonthLabel(value: string | number | null | undefined): string {
+	if (value === null || value === undefined) return '';
+	const date = new Date(value);
+	if (Number.isNaN(date.getTime())) return '';
+	return `${pad2(date.getMonth() + 1)}/${pad2(date.getFullYear() % 100)}`;
+}
+
+/**
+ * Trip time window from the first and last dated item:
+ *   - same month (or only one date) → "MM/YY" (e.g. "07/26");
+ *   - spanning more than one month → "MM/YY - MM/YY" (e.g. "07/26 - 09/26").
+ * Empty string when neither date is usable. Items without a date never widen the window.
+ */
+export function tripTimeWindow(
+	first: string | null | undefined,
+	last: string | null | undefined
+): string {
+	const firstMs = first ? Date.parse(first) : Number.NaN;
+	const lastMs = last ? Date.parse(last) : Number.NaN;
+	const validFirst = Number.isFinite(firstMs) ? firstMs : null;
+	const validLast = Number.isFinite(lastMs) ? lastMs : null;
+	const start = validFirst ?? validLast;
+	const end = validLast ?? validFirst;
+	if (start === null || end === null) return '';
+	const lo = Math.min(start, end);
+	const hi = Math.max(start, end);
+	const loMonth = localDayKey(lo).slice(0, 7);
+	const hiMonth = localDayKey(hi).slice(0, 7);
+	if (loMonth === hiMonth) return tripMonthLabel(lo);
+	return `${tripMonthLabel(lo)} - ${tripMonthLabel(hi)}`;
+}
+
 /** Local calendar-day key "YYYY-MM-DD" for a timestamp (ms). */
 export function localDayKey(ms: number): string {
 	const date = new Date(ms);

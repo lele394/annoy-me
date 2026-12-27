@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { groupTripImagesByDay, localDayKey, tripDayLabel } from '../src/lib/shared/trip-order.ts';
+import {
+	groupTripImagesByDay,
+	localDayKey,
+	tripDayLabel,
+	tripMonthLabel,
+	tripTimeWindow
+} from '../src/lib/shared/trip-order.ts';
 import type { TripImage } from '../src/lib/shared/types.ts';
 
 let counter = 0;
@@ -80,6 +86,31 @@ describe('trip photo wall grouping', () => {
 		expect(groups.map((g) => g.key)).toEqual([localDayKey(local(2026, 5, 1)), 'unknown']);
 		expect(groups[1].items.map((i) => i.id)).toEqual([broken.id]);
 		expect(input.map((i) => i.id)).toEqual(snapshot);
+	});
+
+	it('formats month labels and the trip time window as MM/YY or MM/YY - MM/YY', () => {
+		expect(tripMonthLabel(local(2026, 7, 10))).toBe('07/26');
+		expect(tripMonthLabel(local(2026, 12, 31))).toBe('12/26');
+		expect(tripMonthLabel(local(2005, 1, 1))).toBe('01/05');
+		expect(tripMonthLabel(null)).toBe('');
+		expect(tripMonthLabel('not-a-date')).toBe('');
+
+		// Same month → one MM/YY, even across different days or the year boundary inside a month.
+		expect(tripTimeWindow(new Date(local(2026, 7, 2)).toISOString(), new Date(local(2026, 7, 28)).toISOString())).toBe('07/26');
+		// One item / one known date → MM/YY.
+		const only = new Date(local(2026, 9, 15)).toISOString();
+		expect(tripTimeWindow(only, only)).toBe('09/26');
+		expect(tripTimeWindow(only, null)).toBe('09/26');
+		expect(tripTimeWindow(null, only)).toBe('09/26');
+		// Spanning more than one month → MM/YY - MM/YY.
+		expect(tripTimeWindow(new Date(local(2026, 7, 1)).toISOString(), new Date(local(2026, 9, 15)).toISOString())).toBe('07/26 - 09/26');
+		// Across a year boundary.
+		expect(tripTimeWindow(new Date(local(2025, 12, 20)).toISOString(), new Date(local(2026, 2, 3)).toISOString())).toBe('12/25 - 02/26');
+		// Reversed inputs are ordered before formatting.
+		expect(tripTimeWindow(new Date(local(2026, 9, 15)).toISOString(), new Date(local(2026, 7, 1)).toISOString())).toBe('07/26 - 09/26');
+		// No usable date → nothing to show.
+		expect(tripTimeWindow(null, null)).toBe('');
+		expect(tripTimeWindow(undefined, 'nope')).toBe('');
 	});
 
 	it('labels days as Today, Yesterday, a date, and adds the year when it differs', () => {

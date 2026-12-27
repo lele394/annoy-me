@@ -48,7 +48,7 @@ npm run dev                          # http://localhost:5173 → "You're first. 
 - **Same app, same experience for both people:** each person opens an invite link (Safari on iPhone → Add to Home Screen, or Chrome on Android → Install app) and gets the same Home — **Latest** (the 3 newest messages), the **other person's status card** ("how they're doing": presence, last known spot, battery — or "Sharing is paused"), a live-map preview, buttons to send **or answer with** a quiet note, a real notification, a picture, or a doodle, and the shared thread. History, Live map, Settings and push work the same for both.
 - **You both share:** each person has their own sharing switches (location, battery, pause, delete own history); location is sampled every ~5 min while that person's app is open and sharing is on. The **Live map** shows only each person's **latest spot** — You in sky, the other person in coral (no track history) — with your own "Sharing is on / Share now" card and a **Request update!** button that pushes "*{name} has requested a location update*" to the other person so their app takes a fresh fix. There's no he/she anywhere: copy uses "they/them" or names.
 - **Pictures can keep their location:** the composer's "Save location with this picture" switch (default ON) uses the photo's own EXIF GPS when present, otherwise your current location at send time; OFF strips all location; if neither exists the picture goes out without one. Every picture lands in **History** with its location (or "No location saved").
-- **Trips with photos & videos:** History → **Trips** — either of you can create a personal or duo trip and add photos plus **videos** (MP4/MOV/WebM up to 90 MB: original bytes, a poster frame captured in the browser, a play badge on the tile, playback in the sheet with Save video). Every item is grouped by the day it was taken (photo EXIF date, video recording date from the file header, else the file's date), ordered oldest or newest from Settings → History; photos with GPS share pins on the trip map and everything else is counted as "N images with no geo-tag".
+- **Trips with photos & videos:** History → **Trips** — either of you can create a personal or duo trip and add photos plus **videos** (MP4/MOV/WebM up to 90 MB: original bytes, a poster frame captured in the browser, a play badge on the tile, playback in the sheet with Save video). Every item is grouped by the day it was taken (photo EXIF date, video recording date from the file header, else the file's date), ordered oldest or newest from Settings → History; photos with GPS share pins on the trip map and everything else is counted as "N images with no geo-tag". Trips are listed chronologically (newest on top, oldest at the bottom) and show their time window from the first to the last dated item — `MM/YY - MM/YY` when spanning more than one month, otherwise `MM/YY` (hidden when nothing is dated).
 - **Only the two of you, ever:** each person joins once (one-time invite); after that you can only create **device links for your own account** (they never rename you or change settings). Logins never expire — you're signed out only when you sign out or remove the device.
 - **One small Node.js server** you run yourself holds everything (SQLite + local image files) behind Cloudflare. No App Store, no Apple Developer account, no Firebase project, no third-party accounts, no sign-up page.
 
@@ -94,7 +94,7 @@ For real deployments set `ORIGIN` to your HTTPS origin, set `BODY_SIZE_LIMIT=100
 | `npm run dev` | Vite dev server on `http://localhost:5173` (no service worker) |
 | `npm run build` / `npm start` | Build with adapter-node → `build/`; `npm start` runs `node --env-file-if-exists=.env build` (loads `.env` before adapter-node reads `PORT` / `HOST` / `BODY_SIZE_LIMIT`) |
 | `npm run check` | `svelte-kit sync` + `svelte-check` (expects 0 errors / 0 warnings) |
-| `npm test` | Vitest service + installer + trips + videos + version + updater tests (temp SQLite per file; 139 tests) |
+| `npm test` | Vitest service + installer + trips + videos + version + updater tests (temp SQLite per file; 141 tests) |
 | `npm run hooks:install` | Point git's `core.hooksPath` at `.githooks` so commits bump the patch version (already done by `npm install` via `prepare`) |
 | `npm run version:bump` | Bump the patch version in `package.json` + `package-lock.json` yourself (the pre-commit hook does this on every commit) |
 | `npm run setup` | Create `.env` (+ VAPID keys), data dir, DB, seed the two accounts (unclaimed, neutral placeholders "Me" / "Partner") and default sharing. Safe to re-run |
@@ -162,7 +162,7 @@ src/routes/          (app) Home / History / Live map (page) / Settings (+ legacy
 src/service-worker.ts
 scripts/             install, install-lib, update, update-lib, ensure-node, setup, invite, backup, reset, reset-push, make-icons, build-map-style, build-info, bump-version, install-hooks  ·  .githooks/pre-commit  ·  root: install.sh, update.sh
 deploy/              cloudflared-config.yml.example  ·  .github/workflows/ci.yml
-tests/               14 Vitest files (139 tests)
+tests/               14 Vitest files (141 tests)
 design_docs/         00–13 + adr/
 ```
 

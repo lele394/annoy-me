@@ -23,6 +23,8 @@ interface TripListRow extends TripRow {
 	image_count: number;
 	video_count: number;
 	located_count: number;
+	first_taken_at: number | null;
+	last_taken_at: number | null;
 	cover_media_id: string | null;
 }
 
@@ -123,7 +125,11 @@ function summaryBase(row: TripRow, auth: AuthContext) {
 	};
 }
 
-/** Every trip (newest first) with counts, cover photo and whether the caller can edit it. */
+/**
+ * Every trip ordered chronologically, newest on top: by the date the trip's latest item was
+ * taken (`last_taken_at`). Trips with no dated items fall back to when they were created, and
+ * ties break by creation time. Each row carries counts, cover photo, time window and `canEdit`.
+ */
 export function listTrips(auth: AuthContext): TripSummary[] {
 	const rows = db()
 		.prepare(
@@ -132,11 +138,19 @@ export function listTrips(auth: AuthContext): TripSummary[] {
 			        (SELECT COUNT(*) FROM trip_images ti JOIN media m ON m.id = ti.media_id
 			          WHERE ti.trip_id = t.id AND m.mime LIKE 'video/%') AS video_count,
 			        (SELECT COUNT(*) FROM trip_images ti WHERE ti.trip_id = t.id AND ti.lat IS NOT NULL) AS located_count,
+			        (SELECT MIN(ti.taken_at) FROM trip_images ti
+			          WHERE ti.trip_id = t.id AND ti.taken_at IS NOT NULL) AS first_taken_at,
+			        (SELECT MAX(ti.taken_at) FROM trip_images ti
+			          WHERE ti.trip_id = t.id AND ti.taken_at IS NOT NULL) AS last_taken_at,
 			        (SELECT ti.media_id FROM trip_images ti WHERE ti.trip_id = t.id
 			          ORDER BY (ti.taken_at IS NULL) ASC, ti.taken_at DESC, ti.created_at DESC, ti.rowid DESC
 			          LIMIT 1) AS cover_media_id
 			 FROM trips t JOIN users u ON u.id = t.created_by
-			 ORDER BY t.created_at DESC, t.rowid DESC`
+			 ORDER BY COALESCE(
+			            (SELECT MAX(ti.taken_at) FROM trip_images ti
+			              WHERE ti.trip_id = t.id AND ti.taken_at IS NOT NULL),
+			            t.created_at
+			          ) DESC, t.created_at DESC, t.rowid DESC`
 		)
 		.all() as unknown as TripListRow[];
 	return rows.map((row) => {
@@ -147,6 +161,8 @@ export function listTrips(auth: AuthContext): TripSummary[] {
 			imageCount: row.image_count,
 			videoCount: row.video_count,
 			locatedCount: row.located_count,
+			firstTakenAt: row.first_taken_at !== null ? iso(row.first_taken_at) : null,
+			lastTakenAt: row.last_taken_at !== null ? iso(row.last_taken_at) : null,
 			coverThumbUrl: coverApi?.thumbUrl ?? null,
 			coverFullUrl: coverApi?.fullUrl ?? null
 		};
@@ -169,9 +185,19 @@ export function getTrip(auth: AuthContext, id: string): TripDetail {
 	if (!newest && images.length > 0) newest = images[images.length - 1];
 	let locatedCount = 0;
 	let videoCount = 0;
+	// Time window: first and last dated item (photos or videos); undated items are ignored.
+	let firstTaken: number | null = null;
+	let lastTaken: number | null = null;
 	for (const image of images) {
 		if (image.location) locatedCount += 1;
 		if (image.media.mime.startsWith('video/')) videoCount += 1;
+		if (image.takenAt !== null) {
+			const ms = Date.parse(image.takenAt);
+			if (Number.isFinite(ms)) {
+				if (firstTaken === null || ms < firstTaken) firstTaken = ms;
+				if (lastTaken === null || ms > lastTaken) lastTaken = ms;
+			}
+		}
 	}
 	return {
 		...summaryBase(row, auth),
@@ -179,6 +205,8 @@ export function getTrip(auth: AuthContext, id: string): TripDetail {
 		images,
 		imageCount: images.length,
 		videoCount,
+		firstTakenAt: firstTaken !== null ? iso(firstTaken) : null,
+		lastTakenAt: lastTaken !== null ? iso(lastTaken) : null,
 		locatedCount,
 		coverThumbUrl: newest?.media.thumbUrl ?? null,
 		coverFullUrl: newest?.media.fullUrl ?? null
