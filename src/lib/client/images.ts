@@ -1,8 +1,15 @@
 // Client-side photo helpers shared by the composer (pictures) and Trips (trip photos):
-// EXIF GPS + capture-date reading, canvas downscale (strips metadata), and the device-location
-// fallback. Trips use only the image's own metadata (GPS tags + date), never the device.
+// EXIF GPS + capture-date reading, canvas downscale, EXIF re-attachment (the original metadata is
+// carried into the JPEG we upload so the server can keep it), and the device-location fallback.
+// Trips use only the image's own metadata (GPS tags + date), never the device.
 
 import type { PhotoLocation } from '#lib/shared/types.ts';
+import {
+	buildApp1ExifSegment,
+	findJpegExifSegment,
+	insertJpegExifSegment,
+	patchExifOrientationAndSize
+} from '#lib/shared/exif.ts';
 import { parseMp4CreationTime } from '#lib/shared/video-meta.ts';
 
 export interface ExifGps {
@@ -64,6 +71,11 @@ export async function readExifGps(file: File): Promise<ExifGps | null> {
 
 type ExifrParse = (input: File) => Promise<Record<string, unknown> | undefined>;
 
+interface ParsedExifMeta extends ExifMeta {
+	make: string | null;
+	model: string | null;
+}
+
 function plausibleDate(value: unknown): number | null {
 	if (value instanceof Date) {
 		const ms = value.getTime();
@@ -76,20 +88,17 @@ function plausibleDate(value: unknown): number | null {
 	return null;
 }
 
-/**
- * Read the image's own metadata: GPS coordinates + capture date (EXIF blocks). Returns nulls for
- * whatever the file does not carry (or when it isn't a supported image).
- */
-export async function readExifMeta(file: File): Promise<ExifMeta> {
+/** Read GPS + capture date + camera make/model from the file's EXIF blocks (all nulls if none). */
+async function readParsedExif(file: File): Promise<ParsedExifMeta> {
 	try {
 		const mod = (await import('exifr')) as unknown as {
 			parse?: ExifrParse;
 			default?: { parse?: ExifrParse };
 		};
 		const parse = mod.parse ?? mod.default?.parse;
-		if (!parse) return { gps: null, takenAt: null };
+		if (!parse) return { gps: null, takenAt: null, make: null, model: null };
 		const data = await parse(file);
-		if (!data) return { gps: null, takenAt: null };
+		if (!data) return { gps: null, takenAt: null, make: null, model: null };
 		const lat = data.latitude;
 		const lon = data.longitude;
 		const gps =
@@ -106,14 +115,33 @@ export async function readExifMeta(file: File): Promise<ExifMeta> {
 			plausibleDate(data.CreateDate) ??
 			plausibleDate(data.DateTimeDigitized) ??
 			plausibleDate(data.ModifyDate);
-		return { gps, takenAt };
+		const text = (value: unknown): string | null =>
+			typeof value === 'string' && value.trim() ? value.trim() : null;
+		return { gps, takenAt, make: text(data.Make), model: text(data.Model) };
 	} catch {
-		return { gps: null, takenAt: null };
+		return { gps: null, takenAt: null, make: null, model: null };
 	}
+}
+
+/**
+ * Read the image's own metadata: GPS coordinates + capture date (EXIF blocks). Returns nulls for
+ * whatever the file does not carry (or when it isn't a supported image).
+ */
+export async function readExifMeta(file: File): Promise<ExifMeta> {
+	const parsed = await readParsedExif(file);
+	return { gps: parsed.gps, takenAt: parsed.takenAt };
 }
 
 /** Earliest file date we trust as a capture date (2000-01-01 UTC); anything older = unknown. */
 const EARLIEST_FILE_DATE = Date.UTC(2000, 0, 1);
+
+function tripTakenAt(takenAt: number | null, file: File): number | null {
+	if (takenAt !== null) return takenAt;
+	if (typeof file.lastModified === 'number' && file.lastModified >= EARLIEST_FILE_DATE) {
+		return file.lastModified;
+	}
+	return null;
+}
 
 /**
  * Metadata for a trip photo, taken from the image itself: GPS tags + capture date. If the file
@@ -121,12 +149,8 @@ const EARLIEST_FILE_DATE = Date.UTC(2000, 0, 1);
  * unknown. The user's current time and current location are never used for trip photos.
  */
 export async function readTripImageMeta(file: File): Promise<TripImageMeta> {
-	const meta = await readExifMeta(file);
-	let takenAt = meta.takenAt;
-	if (takenAt === null && typeof file.lastModified === 'number' && file.lastModified >= EARLIEST_FILE_DATE) {
-		takenAt = file.lastModified;
-	}
-	return { gps: meta.gps, takenAt };
+	const parsed = await readParsedExif(file);
+	return { gps: parsed.gps, takenAt: tripTakenAt(parsed.takenAt, file) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -278,11 +302,17 @@ export async function readTripVideoMeta(file: File): Promise<TripImageMeta> {
 	return { gps: null, takenAt };
 }
 
-/** Downscale a chosen photo to a JPEG (long edge <= maxEdge). The canvas strips all metadata. */
-export async function downscaleImage(
+interface DownscaledJpeg {
+	blob: Blob;
+	width: number;
+	height: number;
+}
+
+/** Downscale a chosen photo to an upright JPEG (long edge <= maxEdge); canvas strips metadata. */
+async function downscaleToJpeg(
 	file: File,
 	opts: { maxEdge?: number; maxBytes?: number } = {}
-): Promise<Blob> {
+): Promise<DownscaledJpeg> {
 	const maxEdge = opts.maxEdge ?? DEFAULT_MAX_EDGE;
 	let width = 0;
 	let height = 0;
@@ -320,7 +350,266 @@ export async function downscaleImage(
 	const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
 	if (!blob) throw new Error('encode failed');
 	if (opts.maxBytes && blob.size > opts.maxBytes) throw new Error('too large');
+	return { blob, width: w, height: h };
+}
+
+/** Downscale a chosen photo to a JPEG (long edge <= maxEdge). The canvas itself strips metadata. */
+export async function downscaleImage(
+	file: File,
+	opts: { maxEdge?: number; maxBytes?: number } = {}
+): Promise<Blob> {
+	return (await downscaleToJpeg(file, opts)).blob;
+}
+
+// ---------------------------------------------------------------------------------------------
+// EXIF preservation: the uploaded JPEG must carry the original file's metadata again
+// ---------------------------------------------------------------------------------------------
+
+interface PiexifModule {
+	ImageIFD: { Make: number; Model: number; Orientation: number; Software: number };
+	ExifIFD: {
+		DateTimeOriginal: number;
+		DateTimeDigitized: number;
+		DateTime: number;
+		PixelXDimension: number;
+		PixelYDimension: number;
+	};
+	GPSIFD: { GPSLatitudeRef: number; GPSLatitude: number; GPSLongitudeRef: number; GPSLongitude: number };
+	dump(exif: Record<string, unknown>): string;
+	load(jpegBinary: string): {
+		'0th': Record<number, unknown>;
+		Exif: Record<number, unknown>;
+		GPS: Record<number, unknown>;
+		[key: string]: unknown;
+	};
+}
+
+async function loadPiexif(): Promise<PiexifModule> {
+	const mod = (await import('piexifjs')) as unknown as PiexifModule & { default?: PiexifModule };
+	return mod.default ?? mod;
+}
+
+/** Bytes → binary string (chunked, safe for multi-MB JPEGs) as piexifjs expects. */
+function bytesToBinaryString(bytes: Uint8Array): string {
+	let out = '';
+	const chunk = 0x8000;
+	for (let i = 0; i < bytes.length; i += chunk) {
+		out += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + chunk)));
+	}
+	return out;
+}
+
+function pad2(value: number): string {
+	return String(value).padStart(2, '0');
+}
+
+/** EXIF date format ("YYYY:MM:DD HH:MM:SS") in local time, matching how camera clocks store it. */
+function formatExifDate(ms: number): string {
+	const d = new Date(ms);
+	return `${d.getFullYear()}:${pad2(d.getMonth() + 1)}:${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(
+		d.getMinutes()
+	)}:${pad2(d.getSeconds())}`;
+}
+
+/** Decimal degrees → EXIF DMS rationals (degrees, minutes, seconds × 100). */
+function dmsRationals(value: number): Array<[number, number]> {
+	const abs = Math.abs(value);
+	let deg = Math.floor(abs);
+	const minFloat = (abs - deg) * 60;
+	let min = Math.floor(minFloat);
+	let sec = Math.round((minFloat - min) * 60 * 100);
+	if (sec >= 6000) {
+		sec = 0;
+		min += 1;
+	}
+	if (min >= 60) {
+		min = 0;
+		deg += 1;
+	}
+	return [
+		[deg, 1],
+		[min, 1],
+		[sec, 100]
+	];
+}
+
+function binaryStringToBytes(text: string): Uint8Array {
+	const out = new Uint8Array(text.length);
+	for (let i = 0; i < text.length; i += 1) out[i] = text.charCodeAt(i) & 0xff;
+	return out;
+}
+
+/**
+ * Build a fresh EXIF APP1 segment from parsed metadata (for HEIC/PNG/WebP originals that have no
+ * JPEG APP1 segment to copy): GPS latitude/longitude, capture dates, camera make/model,
+ * Orientation 1 and the canvas dimensions.
+ */
+async function buildExifSegmentFromMeta(
+	parsed: ParsedExifMeta,
+	width: number,
+	height: number,
+	includeGps: boolean
+): Promise<Uint8Array | null> {
+	if ((!includeGps || !parsed.gps) && parsed.takenAt === null && !parsed.make && !parsed.model) return null;
+	try {
+		const piexif = await loadPiexif();
+		const ifd0: Record<number, unknown> = { [piexif.ImageIFD.Orientation]: 1 };
+		if (parsed.make) ifd0[piexif.ImageIFD.Make] = parsed.make.slice(0, 60);
+		if (parsed.model) ifd0[piexif.ImageIFD.Model] = parsed.model.slice(0, 60);
+		ifd0[piexif.ImageIFD.Software] = 'Annoy Me';
+		const exifIfd: Record<number, unknown> = {
+			[piexif.ExifIFD.PixelXDimension]: width,
+			[piexif.ExifIFD.PixelYDimension]: height
+		};
+		if (parsed.takenAt !== null) {
+			const stamp = formatExifDate(parsed.takenAt);
+			exifIfd[piexif.ExifIFD.DateTimeOriginal] = stamp;
+			exifIfd[piexif.ExifIFD.DateTimeDigitized] = stamp;
+			exifIfd[piexif.ExifIFD.DateTime] = stamp;
+		}
+		const gps: Record<number, unknown> = {};
+		if (includeGps && parsed.gps) {
+			gps[piexif.GPSIFD.GPSLatitudeRef] = parsed.gps.lat >= 0 ? 'N' : 'S';
+			gps[piexif.GPSIFD.GPSLatitude] = dmsRationals(parsed.gps.lat);
+			gps[piexif.GPSIFD.GPSLongitudeRef] = parsed.gps.lon >= 0 ? 'E' : 'W';
+			gps[piexif.GPSIFD.GPSLongitude] = dmsRationals(parsed.gps.lon);
+		}
+		const dumped = piexif.dump({ '0th': ifd0, Exif: exifIfd, GPS: gps, '1st': {}, thumbnail: null });
+		if (typeof dumped !== 'string' || dumped.length === 0) return null;
+		return buildApp1ExifSegment(binaryStringToBytes(dumped));
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Rebuild a JPEG original's EXIF through piexifjs with the GPS IFD removed (used when the user
+ * turns the location switch OFF so the photo's other EXIF stays but its coordinates do not).
+ */
+async function rebuildExifWithoutGps(
+	originalBytes: Uint8Array,
+	width: number,
+	height: number
+): Promise<Uint8Array | null> {
+	try {
+		const piexif = await loadPiexif();
+		const obj = piexif.load(bytesToBinaryString(originalBytes));
+		obj.GPS = {};
+		if (obj['0th']) obj['0th'][piexif.ImageIFD.Orientation] = 1;
+		if (obj.Exif) {
+			obj.Exif[piexif.ExifIFD.PixelXDimension] = width;
+			obj.Exif[piexif.ExifIFD.PixelYDimension] = height;
+		}
+		const dumped = piexif.dump(obj);
+		if (typeof dumped !== 'string' || dumped.length === 0) return null;
+		return buildApp1ExifSegment(binaryStringToBytes(dumped));
+	} catch {
+		return null;
+	}
+}
+
+function blobFromBytes(bytes: Uint8Array, type = 'image/jpeg'): Blob {
+	// Copy into a fresh ArrayBuffer so the Blob owns plain bytes (also satisfies strict DOM typings).
+	const copy = new Uint8Array(bytes.length);
+	copy.set(bytes);
+	return new Blob([copy.buffer], { type });
+}
+
+/**
+ * Put the original file's EXIF back into the canvas-encoded JPEG:
+ *  - JPEG originals with an APP1 Exif segment: copy the whole segment (all tags incl. MakerNotes),
+ *    patching Orientation to 1 and the pixel dimensions to the resized canvas size;
+ *  - HEIC/PNG/WebP originals (or JPEGs without EXIF): synthesize EXIF (GPS, capture dates,
+ *    camera make/model) from the parsed metadata.
+ * If anything fails, the plain canvas JPEG is returned.
+ */
+async function attachExifToJpeg(
+	blob: Blob,
+	width: number,
+	height: number,
+	original: File,
+	parsed: ParsedExifMeta,
+	includeGps: boolean
+): Promise<Blob> {
+	try {
+		const canvasBytes = new Uint8Array(await blob.arrayBuffer());
+		const head = new Uint8Array(await original.slice(0, 12).arrayBuffer());
+		if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
+			const originalBytes = new Uint8Array(await original.arrayBuffer());
+			const found = findJpegExifSegment(originalBytes);
+			if (found) {
+				if (includeGps) {
+					const patched = patchExifOrientationAndSize(found.segment, width, height);
+					return blobFromBytes(insertJpegExifSegment(canvasBytes, patched));
+				}
+				// Location switch OFF: keep the other EXIF tags but drop the GPS IFD.
+				const noGps = await rebuildExifWithoutGps(originalBytes, width, height);
+				return noGps
+					? blobFromBytes(insertJpegExifSegment(canvasBytes, noGps))
+					: blobFromBytes(canvasBytes);
+			}
+		}
+		const segment = await buildExifSegmentFromMeta(parsed, width, height, includeGps);
+		if (segment) return blobFromBytes(insertJpegExifSegment(canvasBytes, segment));
+	} catch {
+		// Keep the plain canvas JPEG.
+	}
 	return blob;
+}
+
+export interface PreparedImage {
+	/** Upright JPEG (≤ maxEdge) carrying the original file's EXIF again. */
+	blob: Blob;
+	/** GPS + capture date read from the original file (before the canvas re-encode). */
+	meta: ExifMeta;
+}
+
+export interface PrepareImageOptions {
+	maxEdge?: number;
+	maxBytes?: number;
+	/**
+	 * Whether the uploaded file's EXIF keeps the GPS tags (default true). When false (the
+	 * location switch is OFF), the GPS IFD is removed from the EXIF while the other tags stay.
+	 */
+	keepLocation?: boolean;
+}
+
+/**
+ * Prepare a chosen picture for upload: read its EXIF (GPS + capture date) from the original file,
+ * downscale/convert to JPEG, and re-attach the EXIF to that JPEG so the server stores and serves
+ * it with its metadata. Resolves only when both the blob and its metadata are ready (no race with
+ * the Send button).
+ */
+export async function prepareImage(
+	file: File,
+	opts: PrepareImageOptions = {}
+): Promise<PreparedImage> {
+	const parsed = await readParsedExif(file);
+	const downscaled = await downscaleToJpeg(file, opts);
+	const blob = await attachExifToJpeg(
+		downscaled.blob,
+		downscaled.width,
+		downscaled.height,
+		file,
+		parsed,
+		opts.keepLocation !== false
+	);
+	return {
+		blob,
+		meta: { gps: parsed.gps, takenAt: parsed.takenAt }
+	};
+}
+
+/** Trip photos: same as `prepareImage`, plus the file-date fallback for `takenAt`. */
+export async function prepareTripImage(
+	file: File,
+	opts: PrepareImageOptions = {}
+): Promise<{ blob: Blob; meta: TripImageMeta }> {
+	const prepared = await prepareImage(file, opts);
+	return {
+		blob: prepared.blob,
+		meta: { gps: prepared.meta.gps, takenAt: tripTakenAt(prepared.meta.takenAt, file) }
+	};
 }
 
 /** Ask the browser for the current position (null if unavailable, denied, errored or timed out). */

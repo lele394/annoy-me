@@ -7,6 +7,7 @@ import { db, tx } from '../db';
 import { newId, sha256hexBytes } from '../ids';
 import { ApiError } from '../http';
 import { LIMITS } from '#lib/shared/constants.ts';
+import { stripJpegExifSegments } from '#lib/shared/exif.ts';
 import {
 	decideMediaCacheHit,
 	derivativeCacheKey,
@@ -162,11 +163,12 @@ export function findDuplicateImage(sha256: string): DuplicateMediaDetails | null
 const WHITE = { r: 255, g: 255, b: 255 };
 
 /**
- * Validate, normalise to JPEG (good quality, long edge ≤ 2560, EXIF stripped, transparency
+ * Validate, normalise to JPEG (good quality, long edge ≤ 2560, EXIF **kept**, transparency
  * flattened onto white), create a WebP thumbnail, store the files and insert the media row.
  *
- * Deduplication: the normalised JPEG's SHA-256 is checked against existing pictures. If the same
- * picture was already uploaded (by either person), the upload is skipped and a
+ * Deduplication: the SHA-256 of the normalised JPEG **with its APP1 EXIF segment stripped** is
+ * checked against existing pictures, so the same pixels uploaded with different metadata still
+ * match. If the same picture was already uploaded (by either person), the upload is skipped and a
  * `409 duplicate_media` error is thrown with `details.uploadedBy` naming the uploader(s).
  */
 export async function createMediaFromUpload(
@@ -192,8 +194,10 @@ export async function createMediaFromUpload(
 		if (meta.width * meta.height > LIMITS.maxSourcePixels) {
 			throw new ApiError(422, 'image_unprocessable', 'That image has too many pixels.');
 		}
-		// Stored master: normalised JPEG (resized, rotated upright, metadata stripped, flattened
-		// onto white for transparency, fixed quality so identical uploads hash identically).
+		// Stored master: normalised JPEG (resized, rotated upright, flattened onto white for
+		// transparency, fixed quality). EXIF is kept — sharp updates Orientation to 1 and the
+		// pixel dimensions after rotate/resize, and all other tags (GPS, capture dates, camera…)
+		// stay in the APP1 segment.
 		full = await input()
 			.rotate()
 			.resize({
@@ -203,6 +207,7 @@ export async function createMediaFromUpload(
 				withoutEnlargement: true
 			})
 			.flatten({ background: WHITE })
+			.keepExif()
 			.jpeg({ quality: LIMITS.mediaJpegQuality, chromaSubsampling: '4:2:0' })
 			.toBuffer({ resolveWithObject: true });
 	} catch (err) {
@@ -210,7 +215,10 @@ export async function createMediaFromUpload(
 		throw new ApiError(422, 'image_unprocessable', "Couldn't process that image — try another one.");
 	}
 
-	const sha256 = sha256hexBytes(full.data);
+	// Dedup key = canonical metadata-free JPEG: strip the APP1 Exif segment before hashing, so
+	// identical pixels hash identically regardless of EXIF (and match rows stored before EXIF was
+	// kept).
+	const sha256 = sha256hexBytes(stripJpegExifSegments(full.data));
 	const duplicate = findDuplicateImage(sha256);
 	if (duplicate) {
 		const names = [...new Set(duplicate.uploadedBy.map((entry) => entry.displayName))];
@@ -453,6 +461,8 @@ async function fileExists(file: string): Promise<boolean> {
 
 async function buildDerivative(row: MediaRow): Promise<Buffer> {
 	const source = await fsp.readFile(mediaFilePath(row, 'full'));
+	// Keep the stored EXIF (GPS, dates, camera…) on the full-size WebP too, so what the app shows
+	// and what Save image downloads still carry the photo's metadata.
 	return sharp(source, { limitInputPixels: LIMITS.maxSourcePixels, failOn: 'error' })
 		.resize({
 			width: config.mediaDerivativeMaxEdge,
@@ -460,6 +470,7 @@ async function buildDerivative(row: MediaRow): Promise<Buffer> {
 			fit: 'inside',
 			withoutEnlargement: true
 		})
+		.keepExif()
 		.webp({ quality: 80 })
 		.toBuffer();
 }

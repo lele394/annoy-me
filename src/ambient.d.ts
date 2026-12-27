@@ -1,5 +1,8 @@
 /// <reference types="vite/client" />
 
+/** piexifjs ships no type declarations (used client-side to rebuild EXIF for non-JPEG originals). */
+declare module 'piexifjs';
+
 /** Build id shared by the client bundle and the service worker (see vite.config.ts). */
 declare const __BUILD_ID__: string;
 /** Version + commit info baked in at build time (see scripts/build-info.mjs & vite.config.ts). */

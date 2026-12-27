@@ -5,9 +5,8 @@
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
 	import {
 		createVideoPoster,
-		downscaleImage,
 		isVideoFile,
-		readTripImageMeta,
+		prepareTripImage,
 		readTripVideoMeta
 	} from '#lib/client/images.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
@@ -389,9 +388,12 @@
 						addedVideos += 1;
 						continue;
 					}
-					// Photos: read the image's own metadata first (the canvas downscale strips it).
-					const meta = await readTripImageMeta(file);
-					const blob = await downscaleImage(file, { maxBytes });
+					// Photos: read the image's own metadata from the original file, downscale to JPEG
+					// and re-attach its EXIF to that JPEG (so the stored/served file keeps its tags).
+					// With the location switch OFF the EXIF stays but its GPS tags are removed.
+					const prepared = await prepareTripImage(file, { maxBytes, keepLocation });
+					const meta = prepared.meta;
+					const blob = prepared.blob;
 					let location: PhotoLocation | null = null;
 					if (keepLocation && meta.gps) {
 						location = { lat: meta.gps.lat, lon: meta.gps.lon, accuracyM: null, source: 'exif' };

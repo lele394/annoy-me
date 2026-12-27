@@ -291,13 +291,13 @@ The CLI `invite` script generates links for the origin in `.env`; run it on the 
 ├─ app.db-wal / -shm # transient
 ├─ uploads/
 │  └─ 2026/12/
-│     ├─ med_<id>-full.jpg       # stored JPEG master (legacy rows: -full.webp; videos: -full.mp4|mov|webm)
-│     └─ med_<id>-thumb.webp
+│     ├─ med_<id>-full.jpg       # stored JPEG master, EXIF kept (legacy rows: -full.webp; videos: -full.mp4|mov|webm)
+│     ├─ med_<id>-thumb.webp     # metadata-free 480 px WebP thumbnail / video poster
 └─ cache/
    └─ media/                     # hot WebP derivatives (≤ 1200 px), e.g. 2026/12/med_<id>-w1200.webp; rebuildable, swept hourly
 ```
 
-`DATA_DIR/cache/media` is not backed up by `npm run backup` (it is rebuilt on demand); the in-app install reset moves the whole `DATA_DIR` (including the cache) into the reset backup set.
+Stored JPEG masters keep their EXIF (GPS, capture dates, camera info) and the cached/full-size WebP derivatives keep it too; thumbnails do not. `DATA_DIR/cache/media` is not backed up by `npm run backup` (it is rebuilt on demand); the in-app install reset moves the whole `DATA_DIR` (including the cache) into the reset backup set.
 
 **Backup:** `npm run backup` (or `node scripts/backup.mjs`) writes a self-contained set `${BACKUP_DIR}/backup-YYYYMMDD-HHmmss/`:
 

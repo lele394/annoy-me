@@ -1,10 +1,21 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import * as exifr from 'exifr';
 import sharp from 'sharp';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { config } from '../src/lib/server/config.ts';
 import { ApiError } from '../src/lib/server/http.ts';
+import { stripJpegExifSegments } from '../src/lib/shared/exif.ts';
 import { derivativeCacheKey, MS_PER_DAY } from '../src/lib/shared/media-cache.ts';
 import { seedPair } from './helpers.ts';
+
+const piexif = createRequire(import.meta.url)('piexifjs') as {
+	ImageIFD: Record<string, number>;
+	ExifIFD: Record<string, number>;
+	GPSIFD: Record<string, number>;
+	dump(exif: Record<string, unknown>): string;
+	insert(exif: string, jpeg: string): string;
+};
 
 let media: typeof import('../src/lib/server/services/media.ts');
 
@@ -39,6 +50,47 @@ async function jpegWithMetadata(
 	return image.jpeg({ quality: 90 }).toBuffer();
 }
 
+/** Add camera + GPS EXIF (piexifjs writes GPS rationals that sharp cannot). */
+function withGpsExif(
+	jpeg: Buffer,
+	opts: { orientation?: number; lat?: number; lon?: number; date?: string; make?: string; model?: string } = {}
+): Buffer {
+	const orientation = opts.orientation ?? 1;
+	const lat = opts.lat ?? 48.8567;
+	const lon = opts.lon ?? 2.3517;
+	const date = opts.date ?? '2026:07:10 09:30:00';
+	const dms = (value: number): Array<[number, number]> => {
+		const abs = Math.abs(value);
+		const deg = Math.floor(abs);
+		const minFloat = (abs - deg) * 60;
+		const min = Math.floor(minFloat);
+		const sec = Math.round((minFloat - min) * 60 * 100);
+		return [
+			[deg, 1],
+			[min, 1],
+			[sec, 100]
+		];
+	};
+	const exif = {
+		'0th': {
+			[piexif.ImageIFD.Make]: opts.make ?? 'TestCam',
+			[piexif.ImageIFD.Model]: opts.model ?? 'TestModel',
+			[piexif.ImageIFD.Orientation]: orientation
+		},
+		Exif: {
+			[piexif.ExifIFD.DateTimeOriginal]: date,
+			[piexif.ExifIFD.DateTimeDigitized]: date
+		},
+		GPS: {
+			[piexif.GPSIFD.GPSLatitudeRef]: lat >= 0 ? 'N' : 'S',
+			[piexif.GPSIFD.GPSLatitude]: dms(lat),
+			[piexif.GPSIFD.GPSLongitudeRef]: lon >= 0 ? 'E' : 'W',
+			[piexif.GPSIFD.GPSLongitude]: dms(lon)
+		}
+	};
+	return Buffer.from(piexif.insert(piexif.dump(exif), jpeg.toString('binary')), 'binary');
+}
+
 describe('sniffImage', () => {
 	it('detects JPEG, PNG and WebP by magic bytes', async () => {
 		const jpeg = await jpegWithMetadata(8, 8);
@@ -62,7 +114,7 @@ describe('sniffImage', () => {
 });
 
 describe('createMediaFromUpload', () => {
-	it('normalises to a good-quality JPEG, creates a WebP thumbnail and strips metadata', async () => {
+	it('normalises to a good-quality JPEG, KEEPS EXIF, and creates a WebP thumbnail', async () => {
 		const input = await jpegWithMetadata(3200, 1600, true, 1);
 		const created = await media.createMediaFromUpload(input, 'usr_partner');
 		expect(created.mime).toBe('image/jpeg');
@@ -84,17 +136,71 @@ describe('createMediaFromUpload', () => {
 		expect(fullMeta.format).toBe('jpeg');
 		expect(fullMeta.width).toBe(2560);
 		expect(fullMeta.height).toBe(1280);
-		expect(fullMeta.exif).toBeUndefined();
-		expect(JSON.stringify(fullMeta)).not.toContain('secret-copyright');
+		// EXIF is no longer stripped: the original tags are still on the stored JPEG.
+		expect(fullMeta.exif).toBeDefined();
+		const parsedFull = (await exifr.parse(fullSource)) as Record<string, unknown> | undefined;
+		expect(parsedFull?.Copyright).toBe('secret-copyright-owner');
+		expect(parsedFull?.ImageDescription).toBe('secret-description');
 
 		const thumbMeta = await sharp(fs.readFileSync(thumbPath)).metadata();
 		expect(thumbMeta.format).toBe('webp');
 		expect(thumbMeta.width).toBe(480);
 		expect(thumbMeta.height).toBe(240);
+		expect(thumbMeta.exif).toBeUndefined(); // tiny tile preview stays metadata-free
 
 		// Thumbnails are much smaller than the stored JPEG.
 		expect(fs.statSync(thumbPath).size).toBeLessThan(fs.statSync(fullPath).size);
 
+		await media.deleteMediaRowAndFiles(row);
+	});
+
+	it('keeps GPS tags, capture date, camera info and resets orientation on rotated photos (stored JPEG + WebP derivative)', async () => {
+		const base = await jpegWithMetadata(400, 300, false, 120);
+		const input = withGpsExif(base, {
+			orientation: 6, // camera rotated: pixels need a 90° rotation
+			lat: 48.8567,
+			lon: 2.3517,
+			date: '2026:07:10 09:30:00',
+			make: 'TestCam',
+			model: 'TestModel'
+		});
+		const created = await media.createMediaFromUpload(input, 'usr_partner');
+		// Orientation 6 swaps the displayed dimensions: upright 300×400, not 400×300.
+		expect(created.width).toBe(300);
+		expect(created.height).toBe(400);
+		const row = media.getMediaRow(created.id)!;
+		const fullPath = media.mediaFilePath(row, 'full');
+		const fullSource = fs.readFileSync(fullPath);
+		const parsed = (await exifr.parse(fullSource)) as Record<string, unknown> | undefined;
+		expect(parsed?.latitude).toBeCloseTo(48.8567, 3);
+		expect(parsed?.longitude).toBeCloseTo(2.3517, 3);
+		expect(parsed?.Make).toBe('TestCam');
+		expect(parsed?.Model).toBe('TestModel');
+		expect(parsed?.Orientation).toBe('Horizontal (normal)');
+		expect(parsed?.ExifImageWidth).toBe(300);
+		expect(parsed?.ExifImageHeight).toBe(400);
+		expect(parsed?.DateTimeOriginal).toBeInstanceOf(Date);
+		const fullMeta = await sharp(fullSource).metadata();
+		expect(fullMeta.width).toBe(300);
+		expect(fullMeta.height).toBe(400);
+		expect(fullMeta.orientation).toBe(1);
+		// Dedup hash is the canonical metadata-free JPEG (APP1 Exif stripped).
+		const canonical = stripJpegExifSegments(fullSource);
+		expect(row.sha256).toMatch(/^[0-9a-f]{64}$/);
+		expect(row.sha256).not.toBe((await import('node:crypto')).createHash('sha256').update(fullSource).digest('hex'));
+		expect(canonical.length).toBeLessThan(fullSource.length);
+
+		// The full-size WebP derivative served to the app keeps EXIF too (GPS, dates, camera).
+		const day = Date.UTC(2026, 11, 27, 9, 0, 0);
+		const deriv = await media.getImageDerivative(row, day);
+		const webpMeta = await sharp(deriv.data).metadata();
+		expect(webpMeta.format).toBe('webp');
+		expect(webpMeta.width).toBe(300);
+		expect(webpMeta.height).toBe(400);
+		expect(webpMeta.exif).toBeDefined();
+		expect(webpMeta.exif!.toString('latin1')).toContain('Exif');
+		// The Exif payload still carries the camera + GPS IFD (not just an empty header).
+		expect(webpMeta.exif!.length).toBeGreaterThan(100);
 		await media.deleteMediaRowAndFiles(row);
 	});
 

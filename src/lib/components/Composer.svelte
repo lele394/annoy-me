@@ -7,7 +7,7 @@
 		duplicateUploaderSentence,
 		parseDuplicateDetails
 	} from '#lib/shared/duplicates.ts';
-	import { currentDeviceLocation, downscaleImage, readExifGps } from '#lib/client/images.ts';
+	import { currentDeviceLocation, prepareImage } from '#lib/client/images.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { newUuid } from '#lib/client/uuid.ts';
@@ -60,6 +60,7 @@
 	let caption = $state('');
 	let picturePreview = $state(true);
 	let previewUrl = $state<string | null>(null);
+	let selectedFile = $state<File | null>(null);
 	let preparedBlob = $state<Blob | null>(null);
 	let preparing = $state(false);
 	/** GPS coordinates found in the chosen picture's EXIF tags (null = none). */
@@ -133,6 +134,13 @@
 		// The picture's meaning changes → make a retry a fresh message.
 		pendingClientId = null;
 		error = null;
+		// Re-prepare the chosen picture so its EXIF either keeps or drops the GPS tags.
+		if (selectedFile) {
+			const token = ++fileToken;
+			preparing = true;
+			stage = 'preparing';
+			void prepareChosen(selectedFile, token);
+		}
 	}
 
 	function close() {
@@ -152,6 +160,36 @@
 
 	let fileToken = 0;
 
+	/**
+	 * Prepare the JPEG and read its EXIF (GPS) together: the Send button only becomes enabled once
+	 * both are ready, so a quick tap can never send a geotagged photo without its location. The
+	 * original EXIF is re-attached to the JPEG (GPS removed when the location switch is OFF) so the
+	 * server stores and serves the file with its metadata.
+	 */
+	async function prepareChosen(file: File, token: number) {
+		try {
+			const prepared = await prepareImage(file, {
+				maxBytes: config.maxUploadBytes,
+				keepLocation
+			});
+			if (token !== fileToken) return;
+			preparedBlob = prepared.blob;
+			exifGps = prepared.meta.gps;
+			uploadedMediaId = null;
+		} catch {
+			if (token === fileToken) {
+				error = "Couldn't read that image — try another one.";
+				preparedBlob = null;
+				exifGps = null;
+			}
+		} finally {
+			if (token === fileToken) {
+				preparing = false;
+				stage = 'idle';
+			}
+		}
+	}
+
 	async function onFileChosen(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
 		const file = input.files?.[0] ?? null;
@@ -160,6 +198,7 @@
 		error = null;
 		if (previewUrl) URL.revokeObjectURL(previewUrl);
 		previewUrl = URL.createObjectURL(file);
+		selectedFile = file;
 		preparedBlob = null;
 		exifGps = null;
 		uploadedMediaId = null;
@@ -168,19 +207,7 @@
 		preparing = true;
 		stage = 'preparing';
 		const token = ++fileToken;
-		// EXIF GPS is read from the original file before the downscale strips all metadata.
-		void readExifGps(file).then((gps) => {
-			if (gps && token === fileToken) exifGps = gps;
-		});
-		try {
-			preparedBlob = await downscaleImage(file, { maxBytes: config.maxUploadBytes });
-		} catch {
-			error = "Couldn't read that image — try another one.";
-			preparedBlob = null;
-		} finally {
-			preparing = false;
-			stage = 'idle';
-		}
+		await prepareChosen(file, token);
 	}
 
 	function onDrawChange(hasInk: boolean) {
@@ -203,6 +230,7 @@
 			toasts.show('Sent — go annoy them 💥', 'success');
 		} else if (sentTab === 'picture') {
 			caption = '';
+			selectedFile = null;
 			preparedBlob = null;
 			exifGps = null;
 			uploadedMediaId = null;
