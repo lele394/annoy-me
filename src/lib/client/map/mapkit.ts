@@ -182,9 +182,10 @@ export const PIN_PATH =
 	'M 7.3 27.4 A 16.5 16.5 0 1 1 36.7 27.4 L 22 56 Z';
 
 /** Marker root for a live spot: a precise pin (tip on the coordinate) over a small ground dot. */
-export function createLivePin(theme: 'sky' | 'coral', label: string): HTMLDivElement {
+export function createLivePin(color: string, label: string): HTMLDivElement {
 	const root = document.createElement('div');
-	root.className = `map-pin-wrap is-${theme}`;
+	root.className = 'map-pin-wrap';
+	root.style.setProperty('--pin-color', color);
 	root.title = label;
 	root.setAttribute('role', 'img');
 	root.setAttribute('aria-label', label);
@@ -198,10 +199,11 @@ export function createLivePin(theme: 'sky' | 'coral', label: string): HTMLDivEle
 }
 
 /** Tiny dot at the exact coordinate under a live pin. */
-export function createGroundDot(theme: 'sky' | 'coral'): HTMLDivElement {
+export function createGroundDot(color: string): HTMLDivElement {
 	const root = document.createElement('div');
 	root.className = 'map-dot-wrap';
-	root.innerHTML = `<span class="map-dot is-${theme}" aria-hidden="true"></span>`;
+	root.style.setProperty('--pin-color', color);
+	root.innerHTML = `<span class="map-dot" aria-hidden="true"></span>`;
 	return root;
 }
 

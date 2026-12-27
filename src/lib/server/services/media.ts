@@ -7,7 +7,13 @@ import { db, tx } from '../db';
 import { newId, sha256hexBytes } from '../ids';
 import { ApiError } from '../http';
 import { LIMITS } from '#lib/shared/constants.ts';
-import type { MessageMedia } from '#lib/shared/types.ts';
+import {
+	decideMediaCacheHit,
+	derivativeCacheKey,
+	type MediaCacheState
+} from '#lib/shared/media-cache.ts';
+import type { DuplicateMediaDetails, DuplicateUploader } from '#lib/shared/duplicates.ts';
+import type { MessageMedia, Role } from '#lib/shared/types.ts';
 
 interface MediaRow {
 	id: string;
@@ -29,7 +35,8 @@ function mediaToApi(row: MediaRow): MessageMedia {
 		mime: row.mime,
 		sizeBytes: row.size_bytes,
 		thumbUrl: `/api/v1/media/${row.id}?variant=thumb`,
-		fullUrl: `/api/v1/media/${row.id}`
+		fullUrl: `/api/v1/media/${row.id}`,
+		originalUrl: `/api/v1/media/${row.id}?variant=original`
 	};
 }
 
@@ -95,13 +102,20 @@ const VIDEO_FULL_EXT: Record<string, string> = {
 	'video/webm': 'webm'
 };
 
+/** Extension of the stored full file for image rows (new uploads are JPEG; older rows are WebP). */
+const IMAGE_FULL_EXT: Record<string, string> = {
+	'image/jpeg': 'jpg',
+	'image/webp': 'webp'
+};
+
 /**
- * Storage filenames for a media row. Images: `-full.webp` + `-thumb.webp`. Videos: the original
- * video file as `-full.<mp4|mov|webm>` + the client-generated poster frame as `-thumb.webp`.
+ * Storage filenames for a media row. Images: `-full.jpg` (JPEG, good quality) + `-thumb.webp`.
+ * Older image rows: `-full.webp` + `-thumb.webp`. Videos: the original video file as
+ * `-full.<mp4|mov|webm>` + the client-generated poster frame as `-thumb.webp`.
  */
-function storagePaths(storageKey: string, mime = 'image/webp'): { full: string; thumb: string } {
+function storagePaths(storageKey: string, mime = 'image/jpeg'): { full: string; thumb: string } {
 	const base = path.join(config.uploadsDir, ...storageKey.split('/'));
-	const ext = VIDEO_FULL_EXT[mime] ?? 'webp';
+	const ext = VIDEO_FULL_EXT[mime] ?? IMAGE_FULL_EXT[mime] ?? 'jpg';
 	return { full: `${base}-full.${ext}`, thumb: `${base}-thumb.webp` };
 }
 
@@ -112,7 +126,49 @@ async function writeAtomic(file: string, data: Buffer): Promise<void> {
 	await fsp.rename(tmp, file);
 }
 
-/** Validate, re-encode (EXIF stripped), store files and insert the media row. */
+// ---------------------------------------------------------------------------------------------
+// Duplicate detection (pictures are normalised to JPEG first, then hashed)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Who already uploaded a picture with this normalised-JPEG hash, plus the existing media row.
+ * Dedup is pair-wide: if A uploaded a picture and B uploads the same one, B's upload is skipped
+ * and the popup names A (and vice-versa); re-uploading your own picture names you.
+ */
+export function findDuplicateImage(sha256: string): DuplicateMediaDetails | null {
+	const rows = db()
+		.prepare(
+			`SELECT m.id, m.sender_id, u.role, u.display_name
+			 FROM media m JOIN users u ON u.id = m.sender_id
+			 WHERE m.sha256 = ? AND m.mime LIKE 'image/%'
+			 ORDER BY m.created_at ASC, m.rowid ASC`
+		)
+		.all(sha256) as Array<{ id: string; sender_id: string; role: Role; display_name: string }>;
+	if (rows.length === 0) return null;
+	const seen = new Set<Role>();
+	const uploadedBy: DuplicateUploader[] = [];
+	for (const row of rows) {
+		if (seen.has(row.role)) continue;
+		seen.add(row.role);
+		uploadedBy.push({ role: row.role, displayName: row.display_name });
+	}
+	return { mediaId: rows[0].id, uploadedBy };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Uploads
+// ---------------------------------------------------------------------------------------------
+
+const WHITE = { r: 255, g: 255, b: 255 };
+
+/**
+ * Validate, normalise to JPEG (good quality, long edge ≤ 2560, EXIF stripped, transparency
+ * flattened onto white), create a WebP thumbnail, store the files and insert the media row.
+ *
+ * Deduplication: the normalised JPEG's SHA-256 is checked against existing pictures. If the same
+ * picture was already uploaded (by either person), the upload is skipped and a
+ * `409 duplicate_media` error is thrown with `details.uploadedBy` naming the uploader(s).
+ */
 export async function createMediaFromUpload(
 	buffer: Buffer,
 	senderId: string
@@ -136,6 +192,8 @@ export async function createMediaFromUpload(
 		if (meta.width * meta.height > LIMITS.maxSourcePixels) {
 			throw new ApiError(422, 'image_unprocessable', 'That image has too many pixels.');
 		}
+		// Stored master: normalised JPEG (resized, rotated upright, metadata stripped, flattened
+		// onto white for transparency, fixed quality so identical uploads hash identically).
 		full = await input()
 			.rotate()
 			.resize({
@@ -144,9 +202,29 @@ export async function createMediaFromUpload(
 				fit: 'inside',
 				withoutEnlargement: true
 			})
-			.webp({ quality: 82 })
+			.flatten({ background: WHITE })
+			.jpeg({ quality: LIMITS.mediaJpegQuality, chromaSubsampling: '4:2:0' })
 			.toBuffer({ resolveWithObject: true });
-		thumb = await input()
+	} catch (err) {
+		if (err instanceof ApiError) throw err;
+		throw new ApiError(422, 'image_unprocessable', "Couldn't process that image — try another one.");
+	}
+
+	const sha256 = sha256hexBytes(full.data);
+	const duplicate = findDuplicateImage(sha256);
+	if (duplicate) {
+		const names = [...new Set(duplicate.uploadedBy.map((entry) => entry.displayName))];
+		const who = names.length > 0 ? names.join(' and ') : 'someone';
+		throw new ApiError(
+			409,
+			'duplicate_media',
+			`That picture has already been uploaded by ${who}.`,
+			duplicate
+		);
+	}
+
+	try {
+		thumb = await sharp(buffer, { limitInputPixels: LIMITS.maxSourcePixels, failOn: 'error' })
 			.rotate()
 			.resize({
 				width: LIMITS.thumbLongEdge,
@@ -154,10 +232,10 @@ export async function createMediaFromUpload(
 				fit: 'inside',
 				withoutEnlargement: true
 			})
+			.flatten({ background: WHITE })
 			.webp({ quality: 75 })
 			.toBuffer({ resolveWithObject: true });
-	} catch (err) {
-		if (err instanceof ApiError) throw err;
+	} catch {
 		throw new ApiError(422, 'image_unprocessable', "Couldn't process that image — try another one.");
 	}
 
@@ -166,20 +244,29 @@ export async function createMediaFromUpload(
 	const yyyy = String(now.getUTCFullYear());
 	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
 	const storageKey = `${yyyy}/${mm}/${id}`;
-	const paths = storagePaths(storageKey);
+	const paths = storagePaths(storageKey, 'image/jpeg');
 	await writeAtomic(paths.full, full.data);
 	await writeAtomic(paths.thumb, thumb.data);
 	const row: MediaRow = {
 		id,
 		sender_id: senderId,
-		mime: 'image/webp',
+		mime: 'image/jpeg',
 		width: full.info.width,
 		height: full.info.height,
 		size_bytes: full.data.length,
-		sha256: sha256hexBytes(full.data),
+		sha256,
 		storage_key: storageKey,
 		created_at: Date.now()
 	};
+	// Another upload of the same picture may have finished while this one was being encoded.
+	const raced = findDuplicateImage(sha256);
+	if (raced) {
+		await fsp.rm(paths.full, { force: true }).catch(() => {});
+		await fsp.rm(paths.thumb, { force: true }).catch(() => {});
+		const names = [...new Set(raced.uploadedBy.map((entry) => entry.displayName))];
+		const who = names.length > 0 ? names.join(' and ') : 'someone';
+		throw new ApiError(409, 'duplicate_media', `That picture has already been uploaded by ${who}.`, raced);
+	}
 	try {
 		db()
 			.prepare(
@@ -206,9 +293,9 @@ export async function createMediaFromUpload(
 }
 
 /**
- * Store a trip video: the original video bytes (MP4 / MOV / WebM, ≤ 100 MB, no server
- * transcode) plus a poster frame image sent by the client (generated from the video in the
- * browser) re-encoded to WebP ≤ 1280 px. The poster is the thumbnail everywhere (tiles, pins,
+ * Store a trip video: the original video bytes (MP4 / MOV / WebM, ≤ 90 MiB, no server transcode)
+ * plus a poster frame image sent by the client (generated from the video in the browser)
+ * re-encoded to WebP ≤ 1280 px. The poster is the thumbnail everywhere (tiles, pins,
  * `<video poster>`).
  */
 export async function createVideoMediaFromUpload(
@@ -311,7 +398,168 @@ export function mediaFilePath(row: MediaRow, variant: 'full' | 'thumb'): string 
 	return variant === 'thumb' ? paths.thumb : paths.full;
 }
 
+// ---------------------------------------------------------------------------------------------
+// On-the-fly WebP derivatives + parameterised on-disk cache
+// ---------------------------------------------------------------------------------------------
+
+interface MediaCacheRow {
+	media_id: string;
+	day: string;
+	hits_today: number;
+	cached_until: number;
+	cache_key: string | null;
+}
+
+/** Path of the cached WebP derivative for a media row and cache key (e.g. "w1200"). */
+export function mediaCacheFilePath(row: Pick<MediaRow, 'storage_key'>, cacheKey: string): string {
+	const base = path.join(config.cacheDir, ...row.storage_key.split('/'));
+	return `${base}-${cacheKey}.webp`;
+}
+
+function getCacheRow(mediaId: string): MediaCacheRow | undefined {
+	return db().prepare('SELECT * FROM media_cache WHERE media_id = ?').get(mediaId) as
+		| MediaCacheRow
+		| undefined;
+}
+
+function saveCacheRow(
+	mediaId: string,
+	state: MediaCacheState,
+	now: number
+): void {
+	db()
+		.prepare(
+			`INSERT INTO media_cache (media_id, day, hits_today, cached_until, cache_key, last_hit_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(media_id) DO UPDATE SET
+			   day = excluded.day,
+			   hits_today = excluded.hits_today,
+			   cached_until = excluded.cached_until,
+			   cache_key = excluded.cache_key,
+			   last_hit_at = excluded.last_hit_at,
+			   updated_at = excluded.updated_at`
+		)
+		.run(mediaId, state.day, state.hitsToday, state.cachedUntil, state.cacheKey, now, now);
+}
+
+async function fileExists(file: string): Promise<boolean> {
+	try {
+		await fsp.access(file);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function buildDerivative(row: MediaRow): Promise<Buffer> {
+	const source = await fsp.readFile(mediaFilePath(row, 'full'));
+	return sharp(source, { limitInputPixels: LIMITS.maxSourcePixels, failOn: 'error' })
+		.resize({
+			width: config.mediaDerivativeMaxEdge,
+			height: config.mediaDerivativeMaxEdge,
+			fit: 'inside',
+			withoutEnlargement: true
+		})
+		.webp({ quality: 80 })
+		.toBuffer();
+}
+
+export interface DerivativeResult {
+	data: Buffer;
+	/** True when the bytes came from the on-disk cache (cache hit, TTL reset). */
+	fromCache: boolean;
+	/** ETag for this derivative (depends on the stored file hash + configured max edge). */
+	etag: string;
+}
+
+/**
+ * Serve the app's WebP derivative of a stored picture (long edge ≤ MEDIA_DERIVATIVE_MAX_EDGE).
+ * Applies the cache policy (see shared/media-cache.ts): the first two hits of a day build the
+ * WebP on the fly; the 3rd+ hit writes it to the derivative cache for 5 days (parameterised by
+ * MEDIA_CACHE_HITS_PER_DAY / MEDIA_CACHE_TTL_DAYS) and every later cache hit pushes the expiry
+ * out again by the full TTL. `now` is injectable for tests.
+ */
+export async function getImageDerivative(row: MediaRow, now = Date.now()): Promise<DerivativeResult> {
+	const cacheKey = derivativeCacheKey(config.mediaDerivativeMaxEdge);
+	const cachePath = mediaCacheFilePath(row, cacheKey);
+	const etag = `"${row.sha256.slice(0, 20)}-${cacheKey}"`;
+	const cacheEnabled = config.mediaCacheTtlDays > 0;
+
+	const prevRow = cacheEnabled ? getCacheRow(row.id) : undefined;
+	const prev: MediaCacheState | null = prevRow
+		? {
+				day: prevRow.day,
+				hitsToday: prevRow.hits_today,
+				cachedUntil: prevRow.cached_until,
+				cacheKey: prevRow.cache_key
+			}
+		: null;
+	const cacheFileExists = cacheEnabled && prev?.cacheKey === cacheKey ? await fileExists(cachePath) : false;
+	const decision = decideMediaCacheHit(
+		prev,
+		now,
+		cacheKey,
+		{ hitsPerDay: config.mediaCacheHitsPerDay, ttlDays: config.mediaCacheTtlDays },
+		cacheFileExists
+	);
+	if (cacheEnabled) saveCacheRow(row.id, decision.state, now);
+
+	// Drop a stale cache file when the entry is no longer cached under that key (expired + not yet
+	// re-cached, or the configured derivative size changed). A fresh build below overwrites it.
+	if (cacheEnabled && prev?.cacheKey && prev.cacheKey !== decision.state.cacheKey) {
+		await fsp.rm(mediaCacheFilePath(row, prev.cacheKey), { force: true }).catch(() => {});
+	}
+
+	if (decision.hitCached) {
+		try {
+			const data = await fsp.readFile(cachePath);
+			return { data, fromCache: true, etag };
+		} catch {
+			// Cache file vanished between the check and the read — rebuild it below.
+		}
+	}
+
+	const data = await buildDerivative(row);
+	if (decision.shouldCacheNow || decision.hitCached) {
+		await writeAtomic(cachePath, data).catch(() => {});
+	}
+	return { data, fromCache: false, etag };
+}
+
+/**
+ * Delete cached derivatives whose sliding TTL ran out. Called from the hourly maintenance tick;
+ * their files are removed and the hit counter starts fresh on the next request.
+ */
+export async function cleanupExpiredMediaCache(now = Date.now()): Promise<number> {
+	const rows = db()
+		.prepare(
+			`SELECT mc.media_id, mc.cache_key, m.storage_key
+			 FROM media_cache mc JOIN media m ON m.id = mc.media_id
+			 WHERE mc.cached_until > 0 AND mc.cached_until <= ?`
+		)
+		.all(now) as Array<{ media_id: string; cache_key: string | null; storage_key: string }>;
+	for (const row of rows) {
+		if (row.cache_key) {
+			await fsp
+				.rm(mediaCacheFilePath({ storage_key: row.storage_key }, row.cache_key), { force: true })
+				.catch(() => {});
+		}
+		db().prepare('DELETE FROM media_cache WHERE media_id = ?').run(row.media_id);
+	}
+	return rows.length;
+}
+
+/** Delete one media row, its stored files and any cached derivatives. */
 export async function deleteMediaRowAndFiles(row: MediaRow): Promise<void> {
+	const cacheRow = getCacheRow(row.id);
+	if (cacheRow?.cache_key) {
+		await fsp
+			.rm(mediaCacheFilePath(row, cacheRow.cache_key), { force: true })
+			.catch(() => {});
+	}
+	await fsp
+		.rm(mediaCacheFilePath(row, derivativeCacheKey(config.mediaDerivativeMaxEdge)), { force: true })
+		.catch(() => {});
 	const paths = storagePaths(row.storage_key, row.mime);
 	await fsp.rm(paths.full, { force: true }).catch(() => {});
 	await fsp.rm(paths.thumb, { force: true }).catch(() => {});

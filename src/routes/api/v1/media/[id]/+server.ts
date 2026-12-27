@@ -1,25 +1,62 @@
 import fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { Readable } from 'node:stream';
+import { config } from '#lib/server/config.ts';
 import { api, ApiError } from '#lib/server/http.ts';
 import { requireAuth } from '#lib/server/guards.ts';
-import { getMediaRow, mediaFilePath } from '#lib/server/services/media.ts';
+import { getImageDerivative, getMediaRow, mediaFilePath } from '#lib/server/services/media.ts';
 import { isVideoMime, parseByteRange } from '#lib/shared/media.ts';
+import { derivativeCacheKey } from '#lib/shared/media-cache.ts';
 
+type Variant = 'thumb' | 'full' | 'original';
+
+function parseVariant(raw: string | null): Variant {
+	if (raw === 'thumb') return 'thumb';
+	if (raw === 'original') return 'original';
+	return 'full';
+}
+
+async function readStored(file: string, contentType: string, etag: string): Promise<Response> {
+	let data: Buffer;
+	try {
+		data = await fs.readFile(file);
+	} catch {
+		throw new ApiError(404, 'not_found', 'Media not found.');
+	}
+	return new Response(new Uint8Array(data), {
+		status: 200,
+		headers: {
+			'content-type': contentType,
+			'content-length': String(data.length),
+			'content-disposition': 'inline',
+			'cache-control': 'private, max-age=86400, immutable',
+			etag,
+			'x-content-type-options': 'nosniff'
+		}
+	});
+}
+
+/**
+ * Serve media to any signed-in member (both people are part of the same private pair):
+ *  - `variant=thumb` (default for tiles): stored WebP thumbnail (480 px); for videos the poster;
+ *  - default (`full`): pictures → WebP derivative (long edge ≤ MEDIA_DERIVATIVE_MAX_EDGE, default
+ *    1200 px) built on the fly from the stored JPEG and served from the derivative cache once it
+ *    is hot; videos → the original video stream with HTTP Range support;
+ *  - `variant=original`: the stored original (good-quality JPEG for new pictures, legacy WebP for
+ *    older ones, the original file for videos) — used by "Save image" / "Save video".
+ */
 export const GET = api(async (event) => {
-	// Both people are part of the same private pair now, so any signed-in member may view media
-	// (owner's pictures show up in the partner's history/map too). Anonymous → 401.
 	requireAuth(event);
 	const id = event.params.id;
 	const row = id ? getMediaRow(id) : undefined;
 	if (!row) throw new ApiError(404, 'not_found', 'Media not found.');
-	const variant = event.url.searchParams.get('variant') === 'thumb' ? 'thumb' : 'full';
-	const etag = `"${row.sha256.slice(0, 20)}-${variant}"`;
-	const cacheHeaders = { etag, 'cache-control': 'private, max-age=86400, immutable' };
+	const variant = parseVariant(event.url.searchParams.get('variant'));
 
 	// Videos: stream the original file with byte-range support (Safari needs 206 responses to
-	// play and seek). `variant=thumb` is the WebP poster frame, served like an image below.
-	if (variant === 'full' && isVideoMime(row.mime)) {
+	// play and seek). `variant=thumb` is the WebP poster frame below.
+	if (isVideoMime(row.mime) && variant !== 'thumb') {
+		const etag = `"${row.sha256.slice(0, 20)}-video"`;
+		const cacheHeaders = { etag, 'cache-control': 'private, max-age=86400, immutable' };
 		let size: number;
 		try {
 			size = (await fs.stat(mediaFilePath(row, 'full'))).size;
@@ -54,25 +91,50 @@ export const GET = api(async (event) => {
 		});
 	}
 
+	if (variant === 'thumb') {
+		const etag = `"${row.sha256.slice(0, 20)}-thumb"`;
+		if (event.request.headers.get('if-none-match') === etag) {
+			return new Response(null, {
+				status: 304,
+				headers: { etag, 'cache-control': 'private, max-age=86400, immutable' }
+			});
+		}
+		return readStored(mediaFilePath(row, 'thumb'), 'image/webp', etag);
+	}
+
+	if (variant === 'original') {
+		const etag = `"${row.sha256.slice(0, 20)}-original"`;
+		if (event.request.headers.get('if-none-match') === etag) {
+			return new Response(null, {
+				status: 304,
+				headers: { etag, 'cache-control': 'private, max-age=86400, immutable' }
+			});
+		}
+		return readStored(mediaFilePath(row, 'full'), row.mime, etag);
+	}
+
+	// Default picture request: the app-facing WebP derivative (≤ MEDIA_DERIVATIVE_MAX_EDGE).
+	const etag = `"${row.sha256.slice(0, 20)}-${derivativeCacheKey(config.mediaDerivativeMaxEdge)}"`;
+	const cacheHeaders = { etag, 'cache-control': 'private, max-age=86400, immutable' };
 	if (event.request.headers.get('if-none-match') === etag) {
 		return new Response(null, { status: 304, headers: cacheHeaders });
 	}
-	let data: Buffer;
+	let result: Awaited<ReturnType<typeof getImageDerivative>>;
 	try {
-		data = await fs.readFile(mediaFilePath(row, variant));
+		result = await getImageDerivative(row);
 	} catch {
-		throw new ApiError(404, 'not_found', 'Media not found.');
+		throw new ApiError(422, 'image_unprocessable', "Couldn't process that image.");
 	}
-	return new Response(new Uint8Array(data), {
+	return new Response(new Uint8Array(result.data), {
 		status: 200,
 		headers: {
-			// Thumbs are always WebP (for videos too — the poster frame); full images are WebP.
-			'content-type': variant === 'thumb' ? 'image/webp' : row.mime,
-			'content-length': String(data.length),
+			'content-type': 'image/webp',
+			'content-length': String(result.data.length),
 			'content-disposition': 'inline',
-			'cache-control': 'private, max-age=86400, immutable',
-			etag,
-			'x-content-type-options': 'nosniff'
+			...cacheHeaders,
+			etag: result.etag,
+			'x-content-type-options': 'nosniff',
+			'x-media-cache': result.fromCache ? 'hit' : 'miss'
 		}
 	});
 });

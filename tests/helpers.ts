@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { db } from '../src/lib/server/db/index.ts';
+import { resolveAccentColor } from '../src/lib/shared/accents.ts';
 import type { AuthContext } from '../src/lib/server/services/auth.ts';
 
 export const OWNER = 'usr_owner';
@@ -13,18 +14,12 @@ export function seedPair(ownerName = 'Alex', partnerName = 'Sam'): void {
 	seeded = true;
 	const now = Date.now();
 	const d = db();
-	d.prepare('INSERT OR IGNORE INTO users (id, role, display_name, created_at) VALUES (?, ?, ?, ?)').run(
-		OWNER,
-		'owner',
-		ownerName,
-		now
-	);
-	d.prepare('INSERT OR IGNORE INTO users (id, role, display_name, created_at) VALUES (?, ?, ?, ?)').run(
-		PARTNER,
-		'partner',
-		partnerName,
-		now
-	);
+	d.prepare(
+		'INSERT OR IGNORE INTO users (id, role, display_name, created_at, include_trip_media) VALUES (?, ?, ?, ?, 1)'
+	).run(OWNER, 'owner', ownerName, now);
+	d.prepare(
+		'INSERT OR IGNORE INTO users (id, role, display_name, created_at, include_trip_media) VALUES (?, ?, ?, ?, 1)'
+	).run(PARTNER, 'partner', partnerName, now);
 	const insertSharing = d.prepare(
 		`INSERT OR IGNORE INTO sharing_settings
 		   (user_id, location_enabled, share_history, history_hours, share_battery, share_heart_rate, telemetry_epoch, updated_at)
@@ -50,13 +45,21 @@ export function authFor(role: 'owner' | 'partner'): AuthContext {
 	seedPair();
 	const isOwner = role === 'owner';
 	const deviceId = makeDevice(isOwner ? OWNER : PARTNER);
-	const user = db().prepare('SELECT id, role, display_name FROM users WHERE role = ?').get(role) as {
+	const user = db()
+		.prepare('SELECT id, role, display_name, accent_color FROM users WHERE role = ?')
+		.get(role) as {
 		id: string;
 		role: 'owner' | 'partner';
 		display_name: string;
+		accent_color: string | null;
 	};
 	return {
-		user: { id: user.id, role: user.role, displayName: user.display_name },
+		user: {
+			id: user.id,
+			role: user.role,
+			displayName: user.display_name,
+			accentColor: resolveAccentColor(user.role, user.accent_color)
+		},
 		device: { id: deviceId, name: 'Test device', platform: isOwner ? 'android' : 'ios' },
 		sessionId: 'test-session',
 		token: 'test-token'

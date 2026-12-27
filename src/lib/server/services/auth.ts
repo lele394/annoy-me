@@ -5,6 +5,7 @@ import { newId, newToken, sha256hex } from '../ids';
 import { ApiError } from '../http';
 import { ensureInstallRows } from './install';
 import { LIMITS, USER_IDS } from '#lib/shared/constants.ts';
+import { normalizeAccentColor, resolveAccentColor } from '#lib/shared/accents.ts';
 import type { InviteKind, Me, Platform, Role, TripPhotoOrder, User } from '#lib/shared/types.ts';
 
 export interface AuthContext {
@@ -22,7 +23,13 @@ interface UserRow {
 	history_map_limit: number;
 	trip_photo_order: TripPhotoOrder;
 	include_trip_media: number;
+	timeline_window: number;
+	timeline_step: number;
+	accent_color: string | null;
 }
+
+const USER_COLUMNS =
+	'id, role, display_name, claimed_at, history_map_limit, trip_photo_order, include_trip_media, timeline_window, timeline_step, accent_color';
 
 export function sessionCookieName(): string {
 	return config.isProd ? '__Host-session' : 'session';
@@ -50,24 +57,27 @@ export function clearSessionCookie(cookies: Cookies): void {
 	cookies.delete(sessionCookieName(), { path: '/' });
 }
 
-export function userToApi(row: Pick<UserRow, 'id' | 'role' | 'display_name'>): User {
-	return { id: row.id, role: row.role, displayName: row.display_name };
+export function userToApi(
+	row: Pick<UserRow, 'id' | 'role' | 'display_name'> & { accent_color?: string | null }
+): User {
+	return {
+		id: row.id,
+		role: row.role,
+		displayName: row.display_name,
+		accentColor: resolveAccentColor(row.role, row.accent_color)
+	};
 }
 
 function getUserByRole(role: Role): UserRow | undefined {
-	return db()
-		.prepare(
-			'SELECT id, role, display_name, claimed_at, history_map_limit, trip_photo_order, include_trip_media FROM users WHERE role = ?'
-		)
-		.get(role) as UserRow | undefined;
+	return db().prepare(`SELECT ${USER_COLUMNS} FROM users WHERE role = ?`).get(role) as
+		| UserRow
+		| undefined;
 }
 
 export function getUserById(id: string): UserRow | undefined {
-	return db()
-		.prepare(
-			'SELECT id, role, display_name, claimed_at, history_map_limit, trip_photo_order, include_trip_media FROM users WHERE id = ?'
-		)
-		.get(id) as UserRow | undefined;
+	return db().prepare(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`).get(id) as
+		| UserRow
+		| undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -298,7 +308,7 @@ export function redeemInvite(
 			throw new ApiError(410, 'invite_expired', 'That invite link has expired.');
 		}
 		const user = database
-			.prepare('SELECT id, role, display_name, claimed_at FROM users WHERE role = ?')
+			.prepare('SELECT id, role, display_name, claimed_at, accent_color FROM users WHERE role = ?')
 			.get(invite.role) as UserRow | undefined;
 		if (!user) {
 			throw new ApiError(500, 'setup_required', 'Server is not set up yet. Run npm run setup.');
@@ -405,10 +415,10 @@ export function registerFirstAccount(
 	return tx((database) => {
 		ensureInstallRows(database);
 		const owner = database
-			.prepare('SELECT id, role, display_name, claimed_at FROM users WHERE role = ?')
+			.prepare('SELECT id, role, display_name, claimed_at, accent_color FROM users WHERE role = ?')
 			.get('owner') as UserRow | undefined;
 		const partner = database
-			.prepare('SELECT id, role, display_name, claimed_at FROM users WHERE role = ?')
+			.prepare('SELECT id, role, display_name, claimed_at, accent_color FROM users WHERE role = ?')
 			.get('partner') as UserRow | undefined;
 		if (!owner || !partner) {
 			throw new ApiError(500, 'setup_required', 'Could not prepare this install. Try again.');
@@ -465,7 +475,7 @@ export function resolveSession(rawToken: string | undefined): ResolvedSession | 
 	const row = db()
 		.prepare(
 			`SELECT s.id AS session_id, s.last_used_at, s.revoked_at,
-			        u.id AS user_id, u.role, u.display_name,
+			        u.id AS user_id, u.role, u.display_name, u.accent_color,
 			        d.id AS device_id, d.name AS device_name, d.platform
 			 FROM sessions s
 			 JOIN users u ON u.id = s.user_id
@@ -480,6 +490,7 @@ export function resolveSession(rawToken: string | undefined): ResolvedSession | 
 				user_id: string;
 				role: Role;
 				display_name: string;
+				accent_color: string | null;
 				device_id: string;
 				device_name: string;
 				platform: Platform;
@@ -507,7 +518,12 @@ export function resolveSession(rawToken: string | undefined): ResolvedSession | 
 	return {
 		extended,
 		auth: {
-			user: { id: row.user_id, role: row.role, displayName: row.display_name },
+			user: {
+				id: row.user_id,
+				role: row.role,
+				displayName: row.display_name,
+				accentColor: resolveAccentColor(row.role, row.accent_color)
+			},
 			device: { id: row.device_id, name: row.device_name, platform: row.platform },
 			sessionId: row.session_id,
 			token: rawToken
@@ -545,11 +561,41 @@ export function updateTripPhotoOrder(userId: string, order: TripPhotoOrder): Tri
 	return order;
 }
 
-/** Per-user setting: also list trip photos & videos in the History timeline (default off). */
+/** Per-user setting: also list trip photos & videos in the History timeline (default ON). */
 export function updateIncludeTripMedia(userId: string, include: boolean): boolean {
 	const value = include === true;
 	db().prepare('UPDATE users SET include_trip_media = ? WHERE id = ?').run(value ? 1 : 0, userId);
 	return value;
+}
+
+/** Per-user timeline / trip-wall window: max tiles rendered at once (10–200, default 50). */
+export function updateTimelineWindow(userId: string, value: number): number {
+	const next = Math.min(
+		LIMITS.timelineWindowMax,
+		Math.max(LIMITS.timelineWindowMin, Math.round(value))
+	);
+	db().prepare('UPDATE users SET timeline_window = ? WHERE id = ?').run(next, userId);
+	return next;
+}
+
+/** Per-user timeline / trip-wall scroll step: tiles loaded & unloaded per scroll (5–100, default 25). */
+export function updateTimelineStep(userId: string, value: number): number {
+	const next = Math.min(
+		LIMITS.timelineStepMax,
+		Math.max(LIMITS.timelineStepMin, Math.round(value))
+	);
+	db().prepare('UPDATE users SET timeline_step = ? WHERE id = ?').run(next, userId);
+	return next;
+}
+
+/** Per-person accent colour ("#rrggbb"). Invalid values are refused with 400 validation_error. */
+export function updateAccentColor(userId: string, color: string): string {
+	const normalized = normalizeAccentColor(color);
+	if (!normalized) {
+		throw new ApiError(400, 'validation_error', 'Color must be a hex value like #6b9bff.');
+	}
+	db().prepare('UPDATE users SET accent_color = ? WHERE id = ?').run(normalized, userId);
+	return normalized;
 }
 
 /**
@@ -576,13 +622,36 @@ export function getMe(auth: AuthContext): Me {
 		Math.max(LIMITS.historyMapLimitMin, self?.history_map_limit ?? LIMITS.historyMapLimitDefault)
 	);
 	const tripPhotoOrder: TripPhotoOrder = self?.trip_photo_order === 'newest' ? 'newest' : 'oldest';
+	const timelineWindow = Math.min(
+		LIMITS.timelineWindowMax,
+		Math.max(
+			LIMITS.timelineWindowMin,
+			self?.timeline_window ?? LIMITS.timelineWindowDefault
+		)
+	);
+	const timelineStep = Math.min(
+		LIMITS.timelineStepMax,
+		Math.max(LIMITS.timelineStepMin, self?.timeline_step ?? LIMITS.timelineStepDefault)
+	);
 	const partnerInvite =
 		other && other.claimed_at === null ? getLivePersonInvite(otherRole) : null;
 	return {
-		user: auth.user,
+		user: userToApi(
+			self ?? {
+				id: auth.user.id,
+				role: auth.user.role,
+				display_name: auth.user.displayName,
+				accent_color: null
+			}
+		),
 		device: auth.device,
 		partner: other
-			? { displayName: other.display_name, claimed: other.claimed_at !== null, invite: partnerInvite }
+			? {
+					displayName: other.display_name,
+					accentColor: resolveAccentColor(otherRole, other.accent_color),
+					claimed: other.claimed_at !== null,
+					invite: partnerInvite
+				}
 			: null,
 		config: {
 			vapidPublicKey: config.pushEnabled ? config.vapidPublicKey : null,
@@ -591,7 +660,10 @@ export function getMe(auth: AuthContext): Me {
 			locationIntervalMinutes: LIMITS.locationIntervalMinutes,
 			historyMapLimit,
 			tripPhotoOrder,
-			includeTripMediaInTimeline: self?.include_trip_media === 1,
+			// Default ON: only an explicit opt-out (0) hides trip media from the timeline.
+			includeTripMediaInTimeline: self ? self.include_trip_media !== 0 : true,
+			timelineWindow,
+			timelineStep,
 			maxTextLength: LIMITS.maxTextLength,
 			maxCaptionLength: LIMITS.maxCaptionLength,
 			maxUploadBytes: LIMITS.maxUploadBytes,

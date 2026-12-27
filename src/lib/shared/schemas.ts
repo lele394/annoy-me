@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { LIMITS } from './constants.ts';
 
 const trimmed = (min: number, max: number) =>
 	z
@@ -34,21 +35,50 @@ export const InstallResetSchema = z.object({
 
 export const TripPhotoOrderSchema = z.enum(['oldest', 'newest']);
 
+/** Six-digit hex colour ("#rrggbb"), stored lowercase. */
+export const AccentColorSchema = z
+	.string()
+	.trim()
+	.regex(/^#[0-9a-fA-F]{6}$/, 'accentColor must be a hex colour like #6b9bff')
+	.transform((value) => value.toLowerCase());
+
 export const ProfilePatchSchema = z
 	.object({
 		displayName: trimmed(1, 40).optional(),
-		historyMapLimit: z.number().int().min(1).max(100).optional(),
+		historyMapLimit: z
+			.number()
+			.int()
+			.min(LIMITS.historyMapLimitMin)
+			.max(LIMITS.historyMapLimitMax)
+			.optional(),
 		tripPhotoOrder: TripPhotoOrderSchema.optional(),
-		includeTripMediaInTimeline: z.boolean().optional()
+		includeTripMediaInTimeline: z.boolean().optional(),
+		timelineWindow: z
+			.number()
+			.int()
+			.min(LIMITS.timelineWindowMin)
+			.max(LIMITS.timelineWindowMax)
+			.optional(),
+		timelineStep: z
+			.number()
+			.int()
+			.min(LIMITS.timelineStepMin)
+			.max(LIMITS.timelineStepMax)
+			.optional(),
+		accentColor: AccentColorSchema.optional()
 	})
 	.refine(
 		(value) =>
 			value.displayName !== undefined ||
 			value.historyMapLimit !== undefined ||
 			value.tripPhotoOrder !== undefined ||
-			value.includeTripMediaInTimeline !== undefined,
+			value.includeTripMediaInTimeline !== undefined ||
+			value.timelineWindow !== undefined ||
+			value.timelineStep !== undefined ||
+			value.accentColor !== undefined,
 		{
-			message: 'Provide a displayName, historyMapLimit, tripPhotoOrder or includeTripMediaInTimeline to update'
+			message:
+				'Provide a displayName, historyMapLimit, tripPhotoOrder, includeTripMediaInTimeline, timelineWindow, timelineStep or accentColor to update'
 		}
 	);
 

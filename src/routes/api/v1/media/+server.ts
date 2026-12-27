@@ -10,8 +10,12 @@ import { LIMITS } from '#lib/shared/constants.ts';
 
 /**
  * Upload media as multipart/form-data:
- *  - images: field `file` (JPEG/PNG/WebP, ≤ 12 MB) → re-encoded to WebP + thumbnail;
- *  - videos (for Trips): field `file` (MP4/MOV/WebM, ≤ 100 MB) + field `poster` (a JPEG/PNG/WebP
+ *  - images: field `file` (JPEG/PNG/WebP, ≤ 12 MB) → normalised to a good-quality JPEG (long edge
+ *    ≤ 2560, metadata stripped) + WebP thumbnail. Deduplicated by the SHA-256 of the normalised
+ *    JPEG: a repeat upload (by either person) is skipped with `409 duplicate_media` and
+ *    `details.uploadedBy` saying who already uploaded it. The app receives a smaller WebP
+ *    derivative (≤ 1200 px, cached on the server) from `GET /media/{id}`;
+ *  - videos (for Trips): field `file` (MP4/MOV/WebM, ≤ 90 MiB) + field `poster` (a JPEG/PNG/WebP
  *    frame generated from the video by the browser) → original video bytes + WebP poster.
  * The kind is sniffed from the `file` bytes, not trusted from the client's content type.
  */

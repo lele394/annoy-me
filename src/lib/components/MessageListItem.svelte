@@ -8,10 +8,12 @@
 		message: Message;
 		viewerRole: Role;
 		otherName: string;
+		/** The sender's chosen accent colour (dot next to their name). */
+		senderColor?: string;
 		onopen: (message: Message) => void;
 	}
 
-	let { message, viewerRole, otherName, onopen }: Props = $props();
+	let { message, viewerRole, otherName, senderColor = 'var(--sky)', onopen }: Props = $props();
 
 	let own = $derived(message.sender === viewerRole);
 	let unread = $derived(!own && message.readAt === null);
@@ -37,6 +39,11 @@
 	<KindTile kind={message.kind} />
 	<span class="min-w-0 flex-1">
 		<span class="flex items-center gap-2">
+			<span
+				class="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--pop-border)]"
+				style="background: {senderColor};"
+				aria-hidden="true"
+			></span>
 			<span class="truncate font-display text-[15px] font-semibold leading-tight">{senderName}</span>
 			<span class="shrink-0 text-xs leading-tight text-[var(--ink-soft)]">· {kindLabel(message.kind)}</span>
 			{#if unread}

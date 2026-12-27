@@ -29,8 +29,18 @@ function expectApiError(fn: () => unknown, status: number, code?: string): void 
 	throw new Error('expected ApiError');
 }
 
+let pngSeed = 0;
+/** A fresh, unique PNG per call (upload dedup skips identical pictures). */
 async function tinyPng(): Promise<Buffer> {
-	return sharp({ create: { width: 64, height: 48, channels: 4, background: { r: 255, g: 107, b: 92, alpha: 1 } } })
+	pngSeed += 1;
+	return sharp({
+		create: {
+			width: 64,
+			height: 48,
+			channels: 4,
+			background: { r: (pngSeed * 53 + 11) % 256, g: (pngSeed * 97 + 40) % 256, b: (pngSeed * 31 + 90) % 256, alpha: 1 }
+		}
+	})
 		.png()
 		.toBuffer();
 }

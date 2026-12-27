@@ -15,8 +15,21 @@ export const LIMITS = {
 	videoPosterLongEdge: 1280,
 	videoPosterMaxBytes: 4 * 1024 * 1024,
 	maxSourcePixels: 25_000_000,
+	/** Stored picture long edge (the good-quality JPEG kept on the server) and JPEG quality. */
 	mediaLongEdge: 2560,
+	mediaJpegQuality: 85,
+	/** WebP thumbnail long edge shown in tiles, pins and rails. */
 	thumbLongEdge: 480,
+	/**
+	 * WebP served to the app when it asks for a full picture: generated on the fly from the stored
+	 * JPEG, long edge ≤ this (override with MEDIA_DERIVATIVE_MAX_EDGE).
+	 */
+	mediaDerivativeMaxEdgeDefault: 1200,
+	mediaDerivativeMaxEdgeMin: 200,
+	mediaDerivativeMaxEdgeMax: 2560,
+	/** Server-side derivative cache defaults (override with MEDIA_CACHE_HITS_PER_DAY / _TTL_DAYS). */
+	mediaCacheHitsPerDayDefault: 2,
+	mediaCacheTtlDaysDefault: 5,
 	messagePageDefault: 50,
 	messagePageMax: 100,
 	telemetryBatchMax: 500,
@@ -25,6 +38,13 @@ export const LIMITS = {
 	historyMapLimitDefault: 30,
 	historyMapLimitMin: 1,
 	historyMapLimitMax: 100,
+	/** History timeline / trip walls: tiles rendered at once (50 default, 10–200) and per scroll step. */
+	timelineWindowDefault: 50,
+	timelineWindowMin: 10,
+	timelineWindowMax: 200,
+	timelineStepDefault: 25,
+	timelineStepMin: 5,
+	timelineStepMax: 100,
 	/** Sessions never expire server-side; the cookie is re-issued (sliding) when older than this. */
 	sessionTouchMs: 24 * 60 * 60 * 1000,
 	/** Browser cookie lifetime (400 days is the maximum Chrome accepts); re-issued on use. */

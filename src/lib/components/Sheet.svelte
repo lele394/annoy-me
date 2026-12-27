@@ -1,3 +1,9 @@
+<script lang="ts" module>
+	// Number of sheets currently open (nested sheets keep the page scroll locked until the last
+	// one closes).
+	let openSheetCount = 0;
+</script>
+
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import Icon from './Icon.svelte';
@@ -25,13 +31,15 @@
 		if (typeof document === 'undefined') return;
 		if (open && !wasOpen) {
 			wasOpen = true;
+			openSheetCount += 1;
 			lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 			document.body.style.overflow = 'hidden';
 			window.addEventListener('keydown', onKeydown);
 			queueMicrotask(() => panel?.focus());
 		} else if (!open && wasOpen) {
 			wasOpen = false;
-			document.body.style.overflow = '';
+			openSheetCount = Math.max(0, openSheetCount - 1);
+			if (openSheetCount === 0) document.body.style.overflow = '';
 			window.removeEventListener('keydown', onKeydown);
 			lastFocused?.focus?.();
 		}
@@ -40,7 +48,11 @@
 	$effect(() => {
 		return () => {
 			if (typeof document !== 'undefined') {
-				document.body.style.overflow = '';
+				if (wasOpen) {
+					openSheetCount = Math.max(0, openSheetCount - 1);
+					wasOpen = false;
+				}
+				if (openSheetCount === 0) document.body.style.overflow = '';
 				window.removeEventListener('keydown', onKeydown);
 			}
 		};

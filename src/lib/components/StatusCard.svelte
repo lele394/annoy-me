@@ -6,9 +6,11 @@
 	interface Props {
 		status: PersonStatus;
 		nowMs: number;
+		/** The other person's chosen accent colour. */
+		color?: string;
 	}
 
-	let { status, nowMs }: Props = $props();
+	let { status, nowMs, color = 'var(--sky)' }: Props = $props();
 
 	let presence = $derived(presenceLabel(status.lastSeenAt, status.appState, nowMs));
 	let location = $derived(status.location);
@@ -21,7 +23,14 @@
 	<div class="flex items-start justify-between gap-3 px-5 pt-5">
 		<div>
 			<p class="eyebrow">how they're doing</p>
-			<h2 class="mt-1 text-[26px] leading-none">{status.displayName}</h2>
+			<h2 class="mt-1 flex items-center gap-2 text-[26px] leading-none">
+				<span
+					class="h-3.5 w-3.5 shrink-0 rounded-full border-2 border-[var(--pop-border)]"
+					style="background: {color};"
+					aria-hidden="true"
+				></span>
+				{status.displayName}
+			</h2>
 		</div>
 		<span class="pill {presence.active ? 'pill-mint' : 'pill-soft'} mt-1">
 			{#if presence.active}
@@ -58,7 +67,8 @@
 			<!-- last known position -->
 			<div class="flex items-center gap-3">
 				<span
-					class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+					class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-2 border-[var(--pop-border)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+					style="background: {color};"
 				>
 					<Icon name="map-pin" size={21} />
 				</span>

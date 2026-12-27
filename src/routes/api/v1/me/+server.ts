@@ -2,9 +2,12 @@ import { api, json, parseJson } from '#lib/server/http.ts';
 import { requireAuth } from '#lib/server/guards.ts';
 import {
 	getMe,
+	updateAccentColor,
 	updateDisplayName,
 	updateHistoryMapLimit,
 	updateIncludeTripMedia,
+	updateTimelineStep,
+	updateTimelineWindow,
 	updateTripPhotoOrder
 } from '#lib/server/services/auth.ts';
 import { ProfilePatchSchema } from '#lib/shared/schemas.ts';
@@ -22,6 +25,9 @@ export const PATCH = api(async (event) => {
 	if (input.includeTripMediaInTimeline !== undefined) {
 		updateIncludeTripMedia(auth.user.id, input.includeTripMediaInTimeline);
 	}
+	if (input.timelineWindow !== undefined) updateTimelineWindow(auth.user.id, input.timelineWindow);
+	if (input.timelineStep !== undefined) updateTimelineStep(auth.user.id, input.timelineStep);
+	if (input.accentColor !== undefined) updateAccentColor(auth.user.id, input.accentColor);
 	let me = getMe(auth);
 	if (input.displayName !== undefined) {
 		const user = updateDisplayName(auth.user.id, input.displayName);

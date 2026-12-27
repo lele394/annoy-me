@@ -38,7 +38,7 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 | Enumerations | `TEXT` with `CHECK (col IN (...))` (SQLite has no enum type). |
 | JSON | API payloads are built in repo/service code (camelCase); DB columns are snake_case. No JSON columns needed in v1. |
 | Deletes | Hard deletes. Dependent rows use `ON DELETE CASCADE`; media rows/files are cleaned when unreferenced (see §6). |
-| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
+| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`, `0009_media_timeline_colors.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
 
 **Migration `0002_photo_location.sql`** (reciprocal messaging + picture history): adds the nullable `photo_lat`, `photo_lon`, `photo_accuracy_m`, `photo_location_source` columns to `messages` and the composite index `messages_kind_seq` on `messages(kind, seq)` (History queries: `WHERE kind = 'picture' AND seq < ? ORDER BY seq DESC`). No existing column changes — `sender_id`/`read_at` already supported both senders and one recipient per message.
 
@@ -48,11 +48,13 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 
 **Migration `0005_history_map_limit.sql`** (History map limit, 2026-12-26): adds `users.history_map_limit INTEGER NOT NULL DEFAULT 30 CHECK (history_map_limit BETWEEN 1 AND 100)` — how many of the newest located pictures the caller's History map shows (configurable in Settings → History; exposed as `Me.config.historyMapLimit`). No data migration needed.
 
-**Migration `0006_trips.sql`** (Trips, 2026-12-27): adds `trips` (title, kind `personal`|`duo`, `created_by`, free-form `notes`, timestamps) and `trip_images` (a trip's photos: `trip_id`, `media_id`, `added_by`, optional location `lat`/`lon`/`accuracy_m`/`location_source`, `created_at`). Photos still go through the normal `media` pipeline (WebP re-encode, thumbnails, EXIF stripped from the file); `trip_images` links them to a trip. Additive only — existing data untouched.
+**Migration `0006_trips.sql`** (Trips, 2026-12-27): adds `trips` (title, kind `personal`|`duo`, `created_by`, free-form `notes`, timestamps) and `trip_images` (a trip's photos: `trip_id`, `media_id`, `added_by`, optional location `lat`/`lon`/`accuracy_m`/`location_source`, `created_at`). Photos still go through the normal `media` pipeline (normalised JPEG master + WebP thumbnail + WebP derivative on read, EXIF stripped from the stored file; videos keep their original bytes + WebP poster); `trip_images` links them to a trip. Additive only — existing data untouched.
 
 **Migration `0007_trip_metadata.sql`** (trip photo metadata, 2026-12-27): adds `trip_images.taken_at INTEGER` — when the photo was taken, in ms, read from the image's own EXIF date (DateTimeOriginal → CreateDate → DateTimeDigitized → ModifyDate) or the file date, `NULL` = unknown; legacy rows are backfilled with `created_at` because older rows never stored a capture date. Clears any trip photo saved through the old `device` fallback (`lat`/`lon`/`accuracy_m`/`location_source` set to `NULL` where `location_source = 'device'`), so trip photos only ever keep the image's own GPS tags. Adds `users.trip_photo_order TEXT NOT NULL DEFAULT 'oldest' CHECK (trip_photo_order IN ('oldest','newest'))` — the per-user order of the trip photo wall (`Me.config.tripPhotoOrder`, edited in Settings → History).
 
-**Migration `0008_favorites_timeline_trips.sql`** (favorites + include trip media in the timeline, 2026-12-27): adds `messages.favorited_at INTEGER` and `trip_images.favorited_at INTEGER` (NULL = not a favorite; ms timestamp of the first heart — re-hearting keeps it; favorites are shared pair state, either person can heart/unheart) and `users.include_trip_media INTEGER NOT NULL DEFAULT 0 CHECK (include_trip_media IN (0, 1))` (per-user setting, default off: also list trip photos & videos in the History timeline; `Me.config.includeTripMediaInTimeline`). Additive only — existing data untouched.
+**Migration `0008_favorites_timeline_trips.sql`** (favorites + include trip media in the timeline, 2026-12-27): adds `messages.favorited_at INTEGER` and `trip_images.favorited_at INTEGER` (NULL = not a favorite; ms timestamp of the first heart — re-hearting keeps it; favorites are shared pair state, either person can heart/unheart) and `users.include_trip_media INTEGER NOT NULL DEFAULT 0 CHECK (include_trip_media IN (0, 1))` (per-user setting: also list trip photos & videos in the History timeline; `Me.config.includeTripMediaInTimeline`; the table-level default stayed 0 but **migration 0009 backfills every row to 1** and fresh installs insert 1, so the effective default is ON). Additive only — existing data untouched.
+
+**Migration `0009_media_timeline_colors.sql`** (timeline window, media cache, dedup index, accent colours, 2026-12-27): creates `media_cache` (§3.15) and the `media_sha256` index on `media(sha256)`; adds `users.timeline_window` (INTEGER NOT NULL DEFAULT 50 CHECK 10–200), `users.timeline_step` (INTEGER NOT NULL DEFAULT 25 CHECK 5–100) and `users.accent_color` (TEXT NULL); sets `users.include_trip_media = 1` for every existing user. Additive — existing pictures keep their WebP files and still get WebP derivatives; new uploads are stored as JPEG (`-full.jpg`).
 
 Connection pragmas (set on open):
 
@@ -79,7 +81,10 @@ PRAGMA trusted_schema = OFF;
 | `claimed_at` | INTEGER | NULL (added by 0003) | When this person first joined (first redeemed person invite). `NULL` = never joined yet. Once set it is never cleared: **person invites for this role are refused** (`409 already_claimed`); later links can only be `device` links, which never modify `display_name`. Existing users were backfilled from their earliest device/session. |
 | `history_map_limit` | INTEGER | NOT NULL DEFAULT 30 CHECK BETWEEN 1 AND 100 (added by 0005) | How many of the newest located pictures this person's History map shows (pins + photo rail); edited in Settings → History (`PATCH /me`). |
 | `trip_photo_order` | TEXT | NOT NULL DEFAULT `oldest` CHECK IN (`oldest`,`newest`) (added by 0007) | Per-user order of days and photos on the trip photo wall; edited in Settings → History (`PATCH /me { tripPhotoOrder }`). |
-| `include_trip_media` | INTEGER | NOT NULL DEFAULT 0 CHECK IN (0,1) (added by 0008) | Per-user setting: also list trip photos & videos in the History timeline, grouped by the month they were taken (default off); edited in Settings → History (`PATCH /me { includeTripMediaInTimeline }`). |
+| `include_trip_media` | INTEGER | NOT NULL DEFAULT 0 CHECK IN (0,1) at table level (added by 0008); migration 0009 backfills every row to **1**, and fresh installs insert 1 | Per-user setting: also list trip photos & videos in the History timeline, grouped by the day they were taken (**default ON**; an explicit opt-out is 0); edited in Settings → History (`PATCH /me { includeTripMediaInTimeline }`). |
+| `timeline_window` | INTEGER | NOT NULL DEFAULT 50 CHECK BETWEEN 10 AND 200 (added by 0009) | Max tiles rendered at once in the History timeline and on trip walls (default **50**); edited in Settings → History (`PATCH /me { timelineWindow }`). |
+| `timeline_step` | INTEGER | NOT NULL DEFAULT 25 CHECK BETWEEN 5 AND 100 (added by 0009) | Tiles loaded at the bottom and unloaded at the top per scroll (default **25**); edited in Settings → History (`PATCH /me { timelineStep }`). |
+| `accent_color` | TEXT | NULL (added by 0009); app stores `#rrggbb` lowercase | This person's chosen colour; NULL = role default (owner sky `#6b9bff`, partner coral `#ff6b5c`). Exposed as `User.accentColor` / `Me.partner.accentColor`, set with `PATCH /me { accentColor }`. |
 
 ### 3.2 `devices`
 
@@ -181,15 +186,19 @@ Indexes: `messages(created_at)`, `messages(sender_id, seq)`, partial `messages(s
 |---|---|---|---|
 | `id` | TEXT | PK | `med_` + 22 b64url chars (132 bits random, non-enumerable) |
 | `sender_id` | TEXT | NOT NULL REFERENCES `users`(id) | Who uploaded |
-| `mime` | TEXT | NOT NULL | `image/webp` for photos/drawings; `video/mp4` \| `video/quicktime` \| `video/webm` for trip videos |
-| `width` | INTEGER | NOT NULL | Image: full variant long edge ≤ 2560. Video: poster width (≤ 1280) |
+| `mime` | TEXT | NOT NULL | **`image/jpeg`** for new photos/drawings (the normalised JPEG master); legacy rows keep `image/webp`; `video/mp4` \| `video/quicktime` \| `video/webm` for trip videos |
+| `width` | INTEGER | NOT NULL | Image: stored JPEG long edge ≤ 2560 (legacy WebP same limit). Video: poster width (≤ 1280) |
 | `height` | INTEGER | NOT NULL | |
-| `size_bytes` | INTEGER | NOT NULL | Image: full WebP size. Video: original video bytes size |
-| `sha256` | TEXT | NOT NULL | Of the full variant (image: WebP; video: the original video bytes) |
-| `storage_key` | TEXT | NOT NULL UNIQUE | Relative key `YYYY/MM/<id>` → files `<key>-full.<ext>`, `<key>-thumb.webp` (`webp` for images; `mp4` \| `mov` \| `webm` for videos — the original video bytes; `thumb.webp` is the poster frame) |
+| `size_bytes` | INTEGER | NOT NULL | Image: stored JPEG size (legacy WebP size). Video: original video bytes size |
+| `sha256` | TEXT | NOT NULL, indexed (`media_sha256`, migration 0009) | Image: SHA-256 of the **normalised JPEG** (the dedup key — same picture uploaded twice hashes identically; legacy rows hold the old WebP hash). Video: the original video bytes |
+| `storage_key` | TEXT | NOT NULL UNIQUE | Relative key `YYYY/MM/<id>` → files `<key>-full.<ext>`, `<key>-thumb.webp` (`jpg` for new images, `webp` for legacy image rows; `mp4` \| `mov` \| `webm` for videos — the original video bytes; `thumb.webp` is the 480 px thumbnail / poster frame) |
 | `created_at` | INTEGER | NOT NULL | |
 
 For images `thumb` is the 480 px WebP thumbnail (dimensions derived); for videos `thumb` is the client-captured poster frame (WebP, long edge ≤ 1280) and `full` is the untouched video file. No schema change was needed for videos — `mime` tells them apart; no migration.
+
+**Dedup:** before writing files, `createMediaFromUpload` normalises the upload to JPEG (rotate, resize ≤ 2560, flatten white, q85, metadata stripped) and hashes it. `findDuplicateImage(sha256)` looks up `media WHERE sha256 = ? AND mime LIKE 'image/%' ORDER BY created_at ASC` (index `media_sha256`); if any row exists the upload is skipped with `409 duplicate_media` and `details = { mediaId, uploadedBy: [{ role, displayName }] }` (distinct uploaders, so a historical duplicate uploaded by both names both). Nothing is written for a skipped upload. Only new-format JPEG masters participate (legacy WebP hashes differ).
+
+**Derivatives:** the stored `full` JPEG is never sent to the app for inline display; `GET /media/{id}` builds a WebP derivative (long edge ≤ `MEDIA_DERIVATIVE_MAX_EDGE`, default 1200) and caches it per the policy in §3.15.
 
 ### 3.8 `location_samples`
 
@@ -301,6 +310,22 @@ Enqueue rule: for each non-`silent` message, insert one `pending` job per subscr
 
 Indexes: `trips_created(created_at DESC)`, `trip_images_trip(trip_id, created_at)`, `trip_images_media(media_id)`.
 
+### 3.15 `media_cache`
+
+Per-picture derivative cache bookkeeping (migration `0009_media_timeline_colors.sql`); one row per picture that has been requested.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `media_id` | TEXT | PK, REFERENCES `media`(id) ON DELETE CASCADE | Deleting the media row removes its cache bookkeeping |
+| `day` | TEXT | NOT NULL | UTC day key `YYYY-MM-DD` the hit counter belongs to; resets `hits_today` on a new UTC day without dropping a live cache entry |
+| `hits_today` | INTEGER | NOT NULL DEFAULT 0 | Requests for this picture on `day` (any variant of the full derivative) |
+| `cached_until` | INTEGER | NOT NULL DEFAULT 0 | Epoch ms until which the cached derivative is valid; `0`/past = not cached. Set to `now + MEDIA_CACHE_TTL_DAYS` when the hit count exceeds `MEDIA_CACHE_HITS_PER_DAY` and pushed forward on every cache hit |
+| `cache_key` | TEXT | NULL | Which derivative is cached, e.g. `w1200` (`w` + `MEDIA_DERIVATIVE_MAX_EDGE`); NULL when nothing is cached |
+| `last_hit_at` | INTEGER | NULL | Last request time |
+| `updated_at` | INTEGER | NOT NULL | Last change |
+
+Index: `media_cache_until(cached_until)` (hourly sweep). Cache files live outside `uploads/`: `DATA_DIR/cache/media/<storage_key>-<cache_key>.webp`. Policy (pure helper `decideMediaCacheHit` in `src/lib/shared/media-cache.ts`): hits 1–2 of a day are built on the fly and not stored; hit 3 (more than 2 by default) writes the file and sets `cached_until = now + 5 days`; every hit while valid serves the file and resets the TTL to a full 5 days; when expired the next hits start the count over (3 hits that day re-cache) and the stale file is removed. `MEDIA_CACHE_TTL_DAYS=0` disables caching.
+
 ---
 
 ## 4. Derived read models (no extra tables)
@@ -355,6 +380,7 @@ Each `Message` carries its `location` (`{lat, lon, accuracyM, source}` or `null`
 | Interaction retention | on every new message + hourly + at boot | `DELETE FROM messages WHERE kind IN ('silent','notify') AND seq NOT IN (SELECT seq FROM messages WHERE kind IN ('silent','notify') ORDER BY seq DESC LIMIT ?)` with `MESSAGE_RETENTION_COUNT` (default **200**, `0` = off). Pictures and drawings (`kind IN ('picture','drawing')`) are never pruned and never counted. Deleting old text rows cascades their `push_jobs` (FK `ON DELETE CASCADE`); no files are involved |
 | Push log pruning | hourly | `DELETE FROM push_jobs WHERE status IN ('sent','failed','cancelled') AND created_at < now − 30 days` |
 | Orphan media | hourly | Media rows with no referencing message **and no referencing trip photo** (`NOT EXISTS` in `messages` and `trip_images`) and `created_at < now − 24 h`: delete files, then row |
+| Expired derivative cache | hourly (+ on read) | Rows in `media_cache` with `cached_until > 0 AND cached_until <= now`: delete the cached file in `DATA_DIR/cache/media` and the row. A request that finds its cached entry expired also drops the stale file immediately. Deleting a media row removes its cache file + row (FK cascade) |
 | Expired invites | daily | `DELETE FROM invites WHERE expires_at < now − 7 days` |
 | Revoked sessions | hourly | `DELETE FROM sessions WHERE revoked_at IS NOT NULL AND revoked_at < now − 30 days` — sessions are **never** deleted or rejected for age (`expires_at` is ignored; 0 = never) |
 | Dead subscriptions | on error | `disabled_at` set by worker (row kept for the owner's Devices screen, removable with the device) |
@@ -367,11 +393,11 @@ Each `Message` carries its `location` (`{lat, lon, accuracyM, source}` or `null`
 
 ## 6. Media deletion rules
 
-- Deleting a message (`DELETE /api/v1/messages/:seq`) sets `media_id` to NULL via FK; the service then checks whether any message still references that media. If none: delete `<key>-full.webp` and `<key>-thumb.webp` (ignore `ENOENT`), then delete the `media` row. Deleting a picture message also removes it from History (timeline and map). The owner may delete any message; the partner only her own.
+- Deleting a message (`DELETE /api/v1/messages/:seq`) sets `media_id` to NULL via FK; the service then checks whether any message still references that media. If none: delete `<key>-full.jpg` (legacy `.webp`), `<key>-thumb.webp`, any cached derivative in `DATA_DIR/cache/media` and the `media` row (which cascades `media_cache`). Deleting a picture message also removes it from History (timeline and map). Either person may delete any message.
 - Deleting a trip photo (`DELETE /api/v1/trips/{id}/images/{imageId}`) deletes the `trip_images` row, then deletes the media row + files when no message or trip photo references the media anymore (`deleteMediaIfUnreferenced` checks both). Deleting a trip cascades its `trip_images` rows and runs the same cleanup for every photo. Deleting a message or a trip never removes media still used elsewhere.
 - Uploaded media that is never attached to a message or a trip is removed by the orphan job after 24 h.
 - Filesystem writes are atomic: write to `<file>.tmp`, `fs.rename()` into place, then insert the DB row; if the DB insert fails, unlink the files.
-- `sha256` allows detecting duplicates/re-encoding bugs; it is not used for deduplication in v1.
+- `sha256` of the normalised JPEG is the **dedup key** for new picture uploads (pair-wide): a repeat upload is skipped with `409 duplicate_media` and never stores files or rows; videos are not deduplicated. EXIF is stripped from stored JPEGs and thumbnails (location lives on the message/trip row only).
 
 ---
 
@@ -389,7 +415,7 @@ Each `Message` carries its `location` (`{lat, lon, accuracyM, source}` or `null`
 |---|---|---|
 | Location samples | ≤ 288/day (theoretical max; v1 foreground-only is far lower) | ~8 640 rows, < 1 MB |
 | Messages | tens per day | < 10 000 rows |
-| Media | ~2–5 MB full + ~50 KB thumb per picture | dominated by pictures; disk usage shown in Settings → Data |
+| Media | ~2–5 MB JPEG master + ~50 KB thumb per picture; optional cached WebP derivative (≤ 1200 px, tens of KB–hundreds of KB) only for images hit > 2×/day | dominated by pictures; cache lives in `DATA_DIR/cache/media` (excluded from the uploads count); disk usage shown in Settings → Data |
 | Push jobs | ≤ messages × subscriptions (1–2) | pruned at 30 days |
 
 All queries are indexed lookups against a single-user dataset; the synchronous `DatabaseSync` API is appropriate and avoids async transaction pitfalls. Write transactions are short (`BEGIN IMMEDIATE` for multi-statement writes such as message + jobs).

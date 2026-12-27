@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api.ts';
 	import { formatCoords, presenceLabel, timeAgo } from '#lib/client/format.ts';
+	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
@@ -9,10 +10,17 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import MapView, { type MapLayer } from '#lib/components/MapView.svelte';
 	import Pip from '#lib/components/Pip.svelte';
-	import type { PersonStatus, StatusResponse } from '#lib/shared/types.ts';
+	import type { Me, PersonStatus, Role, StatusResponse } from '#lib/shared/types.ts';
 
 	let me = $derived(session.me);
 	let otherName = $derived(me?.partner?.displayName ?? 'them');
+	let myRole = $derived(me?.user.role ?? 'owner');
+	let otherRole = $derived<Role>(myRole === 'owner' ? 'partner' : 'owner');
+	// Each person's chosen colour (Settings → Your color); defaults: owner sky, partner coral.
+	let myColor = $derived(resolveAccentColor(myRole, me?.user.accentColor));
+	let otherColor = $derived(
+		me?.partner?.accentColor ?? resolveAccentColor(otherRole, DEFAULT_ACCENTS[otherRole])
+	);
 
 	// Live location only: the latest spot of each person (no tracks/history).
 	let self = $state<PersonStatus | null>(null);
@@ -33,8 +41,8 @@
 	let otherPaused = $derived(Boolean(other && !other.sharing.locationEnabled));
 
 	let layers = $derived<MapLayer[]>([
-		{ marker: selfMarker, theme: 'sky', label: 'You' },
-		{ marker: otherMarker, theme: 'coral', label: otherName }
+		{ marker: selfMarker, theme: 'sky', color: myColor, label: 'You' },
+		{ marker: otherMarker, theme: 'coral', color: otherColor, label: otherName }
 	]);
 
 	let geoMessage = $derived.by(() => {
@@ -58,9 +66,13 @@
 			return;
 		}
 		try {
-			const s = await api.get<StatusResponse>('/api/v1/status');
+			const [s, fresh] = await Promise.all([
+				api.get<StatusResponse>('/api/v1/status'),
+				api.get<Me>('/api/v1/me')
+			]);
 			self = s.self;
 			other = s.other;
+			session.setMe(fresh);
 			telemetry.applyExternalSharing(s.self.sharing);
 			nowMs = Date.now();
 			loadError = null;
@@ -186,7 +198,10 @@
 		<!-- Who's on the map and when their spot last changed -->
 		<div class="mt-3 flex flex-wrap items-center gap-2 text-xs text-[var(--ink-soft)]">
 			<span class="pill pill-ghost">
-				<span class="inline-block h-2.5 w-2.5 rounded-full border border-[var(--pop-border)] bg-[var(--sky)]"></span>
+				<span
+					class="inline-block h-2.5 w-2.5 rounded-full border border-[var(--pop-border)]"
+					style="background: {myColor};"
+				></span>
 				You ·
 				{#if selfPaused}
 					off
@@ -197,7 +212,10 @@
 				{/if}
 			</span>
 			<span class="pill pill-ghost">
-				<span class="inline-block h-2.5 w-2.5 rounded-full border border-[var(--pop-border)] bg-[var(--coral)]"></span>
+				<span
+					class="inline-block h-2.5 w-2.5 rounded-full border border-[var(--pop-border)]"
+					style="background: {otherColor};"
+				></span>
 				{otherName} ·
 				{#if otherPaused}
 					off

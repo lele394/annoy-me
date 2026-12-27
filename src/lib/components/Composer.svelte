@@ -1,6 +1,12 @@
 <script lang="ts">
 	import type { MeConfig, Message, PhotoLocation } from '#lib/shared/types.ts';
-	import { api, errorMessage } from '#lib/client/api.ts';
+	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
+	import {
+		duplicateHeadline,
+		duplicateUploaderNames,
+		duplicateUploaderSentence,
+		parseDuplicateDetails
+	} from '#lib/shared/duplicates.ts';
 	import { currentDeviceLocation, downscaleImage, readExifGps } from '#lib/client/images.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -65,6 +71,8 @@
 	let error = $state<string | null>(null);
 	let pendingClientId = $state<string | null>(null);
 	let uploadedMediaId = $state<string | null>(null);
+	/** Popup shown when the chosen picture was already uploaded (by either person). */
+	let duplicate = $state<{ headline: string; sentence: string } | null>(null);
 
 	let fileInput = $state<HTMLInputElement | undefined>(undefined);
 	let cameraInput = $state<HTMLInputElement | undefined>(undefined);
@@ -156,6 +164,7 @@
 		exifGps = null;
 		uploadedMediaId = null;
 		pendingClientId = null;
+		duplicate = null;
 		preparing = true;
 		stage = 'preparing';
 		const token = ++fileToken;
@@ -272,6 +281,20 @@
 			}
 		} catch (err) {
 			stage = 'idle';
+			if (err instanceof ApiError && err.code === 'duplicate_media') {
+				// Already uploaded (by either person): the server skipped it — show who uploaded it.
+				const details = parseDuplicateDetails(err.details);
+				const names = details
+					? duplicateUploaderNames(details, session.me?.user.role ?? 'owner')
+					: [];
+				pendingClientId = null;
+				error = null;
+				duplicate = {
+					headline: duplicateHeadline(1),
+					sentence: duplicateUploaderSentence(names)
+				};
+				return;
+			}
 			error = errorMessage(err, 'Could not send that. Try again.');
 		}
 	}
@@ -509,4 +532,27 @@
 		{/if}
 		{sendLabel}
 	</button>
+</Sheet>
+
+<!-- Duplicate picture popup: the same picture was already uploaded (by either person) -->
+<Sheet open={duplicate !== null} title="Duplicate picture" onclose={() => (duplicate = null)}>
+	{#if duplicate}
+		<div class="space-y-3">
+			<div class="flex items-center gap-3">
+				<span
+					class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				>
+					<Icon name="copy" size={20} />
+				</span>
+				<p class="font-display text-[19px] leading-tight">{duplicate.headline}</p>
+			</div>
+			<p class="text-sm font-medium">{duplicate.sentence}</p>
+			<p class="text-xs leading-relaxed text-[var(--ink-soft)]">
+				The same picture is already saved in your shared history or trips, so it was not uploaded again.
+			</p>
+			<button type="button" class="btn btn-primary btn-block" onclick={() => (duplicate = null)}>
+				OK
+			</button>
+		</div>
+	{/if}
 </Sheet>

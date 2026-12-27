@@ -11,6 +11,13 @@
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { update } from '#lib/client/update.svelte.ts';
 	import { formatClock, formatDateTime, timeAgo } from '#lib/client/format.ts';
+	import {
+		ACCENT_PRESETS,
+		DEFAULT_ACCENTS,
+		normalizeAccentColor,
+		resolveAccentColor
+	} from '#lib/shared/accents.ts';
+	import { LIMITS } from '#lib/shared/constants.ts';
 	import { APP_BUILD, formatBuild } from '#lib/shared/version.ts';
 	import Icon from '#lib/components/Icon.svelte';
 	import Pip from '#lib/components/Pip.svelte';
@@ -22,6 +29,8 @@
 		InstallResetResponse,
 		InviteKind,
 		InviteListItem,
+		Me,
+		Role,
 		SharingSettings,
 		StatusResponse,
 		TripPhotoOrder,
@@ -30,10 +39,17 @@
 
 	let me = $derived(session.me);
 	let isOwner = $derived(me?.user.role === 'owner');
+	let myRole = $derived(me?.user.role ?? 'owner');
+	let otherRole = $derived<Role>(myRole === 'owner' ? 'partner' : 'owner');
 	let otherName = $derived(
 		me?.partner && me.partner.claimed ? me.partner.displayName : 'your person'
 	);
 	let partnerClaimed = $derived(me?.partner?.claimed ?? false);
+	// Each person's chosen colour (Settings → Your color); defaults: owner sky, partner coral.
+	let myColor = $derived(resolveAccentColor(myRole, me?.user.accentColor));
+	let otherColor = $derived(
+		me?.partner?.accentColor ?? resolveAccentColor(otherRole, DEFAULT_ACCENTS[otherRole])
+	);
 
 	// ---- shared state (both people get the same screens)
 	let loading = $state(true);
@@ -45,9 +61,18 @@
 	let savingLimit = $state(false);
 	let savingOrder = $state(false);
 	let savingIncludeTrip = $state(false);
+	let savingWindow = $state(false);
+	let savingStep = $state(false);
+	let savingAccent = $state(false);
 	let signingOut = $state(false);
 	let tripPhotoOrder = $derived<TripPhotoOrder>(me?.config.tripPhotoOrder === 'newest' ? 'newest' : 'oldest');
-	let includeTripMedia = $derived(me?.config.includeTripMediaInTimeline ?? false);
+	let includeTripMedia = $derived(me?.config.includeTripMediaInTimeline !== false);
+	let timelineWindowValue = $derived(me?.config.timelineWindow ?? LIMITS.timelineWindowDefault);
+	let timelineStepValue = $derived(me?.config.timelineStep ?? LIMITS.timelineStepDefault);
+	let timelineWindowInput = $state('50');
+	let timelineStepInput = $state('25');
+	/** Colour picker draft ("#rrggbb") — saved when a preset is tapped or the custom form is submitted. */
+	let accentInput = $state('#6b9bff');
 
 	// ---- sharing (own settings, both people)
 	let sharing = $state<SharingSettings | null>(null);
@@ -110,11 +135,14 @@
 			return;
 		}
 		try {
-			const [statusRes, devicesRes, invitesRes] = await Promise.all([
+			const [statusRes, devicesRes, invitesRes, freshMe] = await Promise.all([
 				api.get<StatusResponse>('/api/v1/status'),
 				api.get<{ devices: DeviceListItem[] }>('/api/v1/devices'),
-				api.get<{ invites: InviteListItem[] }>('/api/v1/invites')
+				api.get<{ invites: InviteListItem[] }>('/api/v1/invites'),
+				api.get<Me>('/api/v1/me')
 			]);
+			// Pick up the other person's name / colour (and keep our own config in sync).
+			session.setMe(freshMe);
 			sharing = statusRes.self.sharing;
 			session.setSharing(sharing);
 			telemetry.applyExternalSharing(sharing);
@@ -131,6 +159,9 @@
 	onMount(() => {
 		nameInput = me?.user.displayName ?? '';
 		mapLimitInput = String(me?.config.historyMapLimit ?? 30);
+		timelineWindowInput = String(me?.config.timelineWindow ?? LIMITS.timelineWindowDefault);
+		timelineStepInput = String(me?.config.timelineStep ?? LIMITS.timelineStepDefault);
+		accentInput = resolveAccentColor(myRole, me?.user.accentColor);
 		const ticker = window.setInterval(() => (nowMs = Date.now()), 20_000);
 		void load(true);
 		void loadVersion();
@@ -402,6 +433,100 @@
 		}
 	}
 
+	async function saveTimelineWindow(event: SubmitEvent) {
+		event.preventDefault();
+		if (savingWindow || !me) return;
+		const value = Number(timelineWindowInput);
+		if (
+			!Number.isInteger(value) ||
+			value < LIMITS.timelineWindowMin ||
+			value > LIMITS.timelineWindowMax
+		) {
+			toasts.show(`Pick a number from ${LIMITS.timelineWindowMin} to ${LIMITS.timelineWindowMax}.`, 'error');
+			return;
+		}
+		if (value === me.config.timelineWindow) {
+			toasts.show('Already saved');
+			return;
+		}
+		savingWindow = true;
+		try {
+			const res = await api.patch<{ user: typeof me.user; config: typeof me.config }>('/api/v1/me', {
+				timelineWindow: value
+			});
+			session.setMe({ ...me, user: res.user, config: res.config });
+			timelineWindowInput = String(res.config.timelineWindow);
+			toasts.show(`Timeline shows up to ${res.config.timelineWindow} images at once`, 'success');
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't save that setting."), 'error');
+		} finally {
+			savingWindow = false;
+		}
+	}
+
+	async function saveTimelineStep(event: SubmitEvent) {
+		event.preventDefault();
+		if (savingStep || !me) return;
+		const value = Number(timelineStepInput);
+		if (
+			!Number.isInteger(value) ||
+			value < LIMITS.timelineStepMin ||
+			value > LIMITS.timelineStepMax
+		) {
+			toasts.show(`Pick a number from ${LIMITS.timelineStepMin} to ${LIMITS.timelineStepMax}.`, 'error');
+			return;
+		}
+		if (value === me.config.timelineStep) {
+			toasts.show('Already saved');
+			return;
+		}
+		savingStep = true;
+		try {
+			const res = await api.patch<{ user: typeof me.user; config: typeof me.config }>('/api/v1/me', {
+				timelineStep: value
+			});
+			session.setMe({ ...me, user: res.user, config: res.config });
+			timelineStepInput = String(res.config.timelineStep);
+			toasts.show(`Timeline loads & unloads ${res.config.timelineStep} images per scroll`, 'success');
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't save that setting."), 'error');
+		} finally {
+			savingStep = false;
+		}
+	}
+
+	/** Save the person's accent colour (preset tap or custom form). */
+	async function saveAccent(next: string) {
+		if (savingAccent || !me) return;
+		const normalized = normalizeAccentColor(next);
+		if (!normalized) {
+			toasts.show('Pick a colour like #6b9bff.', 'error');
+			return;
+		}
+		if (normalized === me.user.accentColor) {
+			accentInput = normalized;
+			return;
+		}
+		savingAccent = true;
+		try {
+			const res = await api.patch<{ user: typeof me.user; config: typeof me.config }>('/api/v1/me', {
+				accentColor: normalized
+			});
+			session.setMe({ ...me, user: res.user, config: res.config });
+			accentInput = res.user.accentColor;
+			toasts.show('Your color was saved', 'success');
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't save your color."), 'error');
+		} finally {
+			savingAccent = false;
+		}
+	}
+
+	async function saveCustomAccent(event: SubmitEvent) {
+		event.preventDefault();
+		await saveAccent(accentInput);
+	}
+
 	async function signOut() {
 		if (signingOut) return;
 		if (!window.confirm('Sign out on this device? You will need a device link to come back.')) return;
@@ -430,9 +555,8 @@
 			{const isThis = $derived(device.id === me?.device.id)}
 			<div class="flex items-center gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-3">
 				<span
-					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] {device.userRole === 'owner'
-						? 'bg-[var(--sky)]'
-						: 'bg-[var(--coral)]'} text-[var(--on-accent)]"
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] text-[var(--on-accent)]"
+					style="background: {device.userRole === myRole ? myColor : otherColor};"
 				>
 					<Icon name="smartphone" size={19} />
 				</span>
@@ -733,12 +857,69 @@
 				</button>
 			</div>
 		</div>
+		<div class="grid gap-4 border-t-2 border-dashed border-[var(--hairline)] px-4 pb-4 pt-3 min-[480px]:grid-cols-2">
+			<form onsubmit={saveTimelineWindow}>
+				<label class="field-label" for="timeline-window">Images loaded at once (10–200)</label>
+				<p class="mb-2 text-xs leading-snug text-[var(--ink-soft)]">
+					Most tiles shown at the same time in the History timeline and on trip walls. 50 by default.
+				</p>
+				<div class="flex items-end gap-2">
+					<input
+						id="timeline-window"
+						class="input"
+						type="number"
+						min={LIMITS.timelineWindowMin}
+						max={LIMITS.timelineWindowMax}
+						step="1"
+						inputmode="numeric"
+						value={timelineWindowInput}
+						oninput={(event) => (timelineWindowInput = event.currentTarget.value)}
+						disabled={savingWindow}
+					/>
+					<button
+						type="submit"
+						class="btn"
+						disabled={savingWindow || timelineWindowInput.trim() === String(timelineWindowValue)}
+					>
+						{savingWindow ? 'Saving…' : 'Save'}
+					</button>
+				</div>
+			</form>
+			<form onsubmit={saveTimelineStep}>
+				<label class="field-label" for="timeline-step">Load / unload per scroll (5–100)</label>
+				<p class="mb-2 text-xs leading-snug text-[var(--ink-soft)]">
+					Scrolling to the bottom loads this many more tiles and unloads the same number from the top (and the reverse
+					when scrolling up). 25 by default.
+				</p>
+				<div class="flex items-end gap-2">
+					<input
+						id="timeline-step"
+						class="input"
+						type="number"
+						min={LIMITS.timelineStepMin}
+						max={LIMITS.timelineStepMax}
+						step="1"
+						inputmode="numeric"
+						value={timelineStepInput}
+						oninput={(event) => (timelineStepInput = event.currentTarget.value)}
+						disabled={savingStep}
+					/>
+					<button
+						type="submit"
+						class="btn"
+						disabled={savingStep || timelineStepInput.trim() === String(timelineStepValue)}
+					>
+						{savingStep ? 'Saving…' : 'Save'}
+					</button>
+				</div>
+			</form>
+		</div>
 		<div class="flex items-start justify-between gap-3 border-t-2 border-dashed border-[var(--hairline)] px-4 pb-4 pt-3">
 			<div class="min-w-0">
 				<p class="font-display text-[15px] leading-tight">Include trips in the timeline</p>
 				<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
-					Also show the photos and videos you added to trips in the History timeline, grouped by the month they were
-					taken.
+					Also show the photos and videos you added to trips in the History timeline, grouped by the day they were
+					taken. On by default.
 				</p>
 			</div>
 			<Switch
@@ -774,6 +955,68 @@
 				{savingName ? 'Saving…' : 'Save'}
 			</button>
 		</form>
+	</section>
+
+	<!-- Your color: each person picks the colour that shows up as them everywhere -->
+	<section class="card mt-4 overflow-hidden" aria-labelledby="color-heading">
+		<div class="flex items-center justify-between gap-3 border-b-2 border-dashed border-[var(--hairline)] px-4 py-3.5">
+			<h2 id="color-heading" class="font-display text-[19px]">Your color</h2>
+			<span
+				class="flex h-8 w-8 items-center justify-center rounded-full border-2 border-[var(--pop-border)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				style="background: {accentInput};"
+				aria-hidden="true"
+			>
+				<Icon name="user" size={16} />
+			</span>
+		</div>
+		<div class="px-4 pb-4 pt-3">
+			<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
+				The colour that shows up as you — your status card, your map pin, your messages and trip uploader dots.
+				{otherName} sees it too.
+			</p>
+			<div class="mt-3 grid grid-cols-4 gap-2" role="group" aria-label="Color presets">
+				{#each ACCENT_PRESETS as preset (preset.value)}
+					{const active = $derived(me?.user.accentColor === preset.value)}
+					<button
+						type="button"
+						class="flex min-h-11 items-center justify-center gap-1.5 rounded-[14px] border-2 px-2 font-display text-[13px] font-semibold leading-none transition-transform active:scale-[0.97] disabled:opacity-60 {active
+							? 'border-[var(--pop-border)] shadow-[2px_2px_0_0_var(--pop-shadow)]'
+							: 'border-[var(--hairline)]'}"
+						style="background: {preset.value}; color: var(--on-accent);"
+						aria-pressed={active}
+						aria-label={`Use ${preset.name} (${preset.value})`}
+						disabled={savingAccent}
+						onclick={() => void saveAccent(preset.value)}
+					>
+						{#if active}<Icon name="check" size={15} stroke={2.6} />{/if}
+						{preset.name}
+					</button>
+				{/each}
+			</div>
+			<form class="mt-3 flex items-end gap-2" onsubmit={saveCustomAccent}>
+				<div class="min-w-0 flex-1">
+					<label class="field-label" for="accent-color">Custom color</label>
+					<div class="flex items-center gap-2">
+						<input
+							id="accent-color"
+							class="h-[50px] w-[58px] shrink-0 cursor-pointer rounded-[16px] border-2 border-[var(--field-border)] bg-[var(--card)] p-1 shadow-[2px_2px_0_0_color-mix(in_srgb,var(--pop-shadow)_35%,transparent)]"
+							type="color"
+							value={accentInput}
+							oninput={(event) => (accentInput = event.currentTarget.value)}
+							disabled={savingAccent}
+						/>
+						<span class="font-mono text-sm tabular-nums text-[var(--ink-soft)]">{accentInput}</span>
+					</div>
+				</div>
+				<button
+					type="submit"
+					class="btn"
+					disabled={savingAccent || normalizeAccentColor(accentInput) === me?.user.accentColor}
+				>
+					{savingAccent ? 'Saving…' : 'Save'}
+				</button>
+			</form>
+		</div>
 	</section>
 
 	<!-- Data & backups (same info for both people) -->

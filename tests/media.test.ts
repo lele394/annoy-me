@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import sharp from 'sharp';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { config } from '../src/lib/server/config.ts';
 import { ApiError } from '../src/lib/server/http.ts';
+import { derivativeCacheKey, MS_PER_DAY } from '../src/lib/shared/media-cache.ts';
 import { seedPair } from './helpers.ts';
 
 let media: typeof import('../src/lib/server/services/media.ts');
@@ -11,9 +13,23 @@ beforeAll(async () => {
 	media = await import('../src/lib/server/services/media.ts');
 });
 
-async function jpegWithMetadata(width: number, height: number, withExif = false): Promise<Buffer> {
+function tint(seed: number): { r: number; g: number; b: number } {
+	return {
+		r: (107 + seed * 37) % 256,
+		g: (155 + seed * 61 + Math.floor(seed / 16) * 29) % 256,
+		b: (255)
+	};
+	// Note: b stays 255 so small seeds changing only r/g still differ in pixels.
+}
+
+async function jpegWithMetadata(
+	width: number,
+	height: number,
+	withExif = false,
+	colorSeed = 0
+): Promise<Buffer> {
 	let image = sharp({
-		create: { width, height, channels: 3, background: { r: 107, g: 155, b: 255 } }
+		create: { width, height, channels: 3, background: colorSeed === 0 ? { r: 107, g: 155, b: 255 } : tint(colorSeed) }
 	});
 	if (withExif) {
 		image = image.withExif({
@@ -46,49 +62,61 @@ describe('sniffImage', () => {
 });
 
 describe('createMediaFromUpload', () => {
-	it('re-encodes as WebP, creates a thumbnail and strips metadata', async () => {
-		const input = await jpegWithMetadata(3200, 1600, true);
+	it('normalises to a good-quality JPEG, creates a WebP thumbnail and strips metadata', async () => {
+		const input = await jpegWithMetadata(3200, 1600, true, 1);
 		const created = await media.createMediaFromUpload(input, 'usr_partner');
-		expect(created.mime).toBe('image/webp');
+		expect(created.mime).toBe('image/jpeg');
 		expect(created.width).toBe(2560);
 		expect(created.height).toBe(1280);
 		expect(created.fullUrl).toBe(`/api/v1/media/${created.id}`);
 		expect(created.thumbUrl).toBe(`/api/v1/media/${created.id}?variant=thumb`);
+		expect(created.originalUrl).toBe(`/api/v1/media/${created.id}?variant=original`);
 
 		const row = media.getMediaRow(created.id)!;
 		const fullPath = media.mediaFilePath(row, 'full');
 		const thumbPath = media.mediaFilePath(row, 'thumb');
+		expect(fullPath.endsWith('-full.jpg')).toBe(true);
 		expect(fs.existsSync(fullPath)).toBe(true);
 		expect(fs.existsSync(thumbPath)).toBe(true);
 
-		const fullMeta = await sharp(fullPath).metadata();
-		expect(fullMeta.format).toBe('webp');
+		const fullSource = fs.readFileSync(fullPath);
+		const fullMeta = await sharp(fullSource).metadata();
+		expect(fullMeta.format).toBe('jpeg');
 		expect(fullMeta.width).toBe(2560);
+		expect(fullMeta.height).toBe(1280);
 		expect(fullMeta.exif).toBeUndefined();
 		expect(JSON.stringify(fullMeta)).not.toContain('secret-copyright');
 
-		const thumbMeta = await sharp(thumbPath).metadata();
+		const thumbMeta = await sharp(fs.readFileSync(thumbPath)).metadata();
 		expect(thumbMeta.format).toBe('webp');
 		expect(thumbMeta.width).toBe(480);
 		expect(thumbMeta.height).toBe(240);
 
-		// Thumbnails are much smaller than the full variant.
+		// Thumbnails are much smaller than the stored JPEG.
 		expect(fs.statSync(thumbPath).size).toBeLessThan(fs.statSync(fullPath).size);
+
+		await media.deleteMediaRowAndFiles(row);
 	});
 
 	it('does not upscale small images', async () => {
-		const small = await jpegWithMetadata(120, 90);
+		const small = await jpegWithMetadata(120, 90, false, 2);
 		const created = await media.createMediaFromUpload(small, 'usr_partner');
 		expect(created.width).toBe(120);
 		expect(created.height).toBe(90);
+		expect(created.mime).toBe('image/jpeg');
 	});
 
-	it('accepts PNG and WebP input', async () => {
-		const png = await sharp({ create: { width: 40, height: 40, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } } })
+	it('accepts PNG (flattened onto white) and WebP input and stores JPEG', async () => {
+		const png = await sharp({ create: { width: 40, height: 40, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 0.5 } } })
 			.png()
 			.toBuffer();
-		const created = await media.createMediaFromUpload(png, 'usr_partner');
-		expect(created.mime).toBe('image/webp');
+		const createdPng = await media.createMediaFromUpload(png, 'usr_partner');
+		expect(createdPng.mime).toBe('image/jpeg');
+		const webp = await sharp({ create: { width: 44, height: 40, channels: 4, background: { r: 30, g: 60, b: 90, alpha: 1 } } })
+			.webp()
+			.toBuffer();
+		const createdWebp = await media.createMediaFromUpload(webp, 'usr_partner');
+		expect(createdWebp.mime).toBe('image/jpeg');
 	});
 
 	it('rejects unsupported content types with 415', async () => {
@@ -119,6 +147,80 @@ describe('createMediaFromUpload', () => {
 	});
 });
 
+describe('upload dedup (same normalised picture uploaded twice)', () => {
+	it('skips a duplicate and names who uploaded it first — both directions', async () => {
+		const { db } = await import('../src/lib/server/db/index.ts');
+		const countMedia = () => (db().prepare('SELECT COUNT(*) AS n FROM media').get() as { n: number }).n;
+
+		// A (owner: Alex) uploads a picture; B (partner: Sam) uploads the exact same picture.
+		const pictureA = await jpegWithMetadata(180, 120, false, 50);
+		const before = countMedia();
+		const first = await media.createMediaFromUpload(pictureA, 'usr_owner');
+		expect(countMedia()).toBe(before + 1);
+		let err: unknown;
+		try {
+			await media.createMediaFromUpload(pictureA, 'usr_partner');
+		} catch (caught) {
+			err = caught;
+		}
+		expect(err).toBeInstanceOf(ApiError);
+		expect((err as ApiError).status).toBe(409);
+		expect((err as ApiError).code).toBe('duplicate_media');
+		expect((err as ApiError).details).toMatchObject({
+			mediaId: first.id,
+			uploadedBy: [{ role: 'owner', displayName: 'Alex' }]
+		});
+		// Nothing new was stored for the skipped upload.
+		expect(countMedia()).toBe(before + 1);
+
+		// Re-uploading your own picture also reports the original uploader.
+		err = undefined;
+		try {
+			await media.createMediaFromUpload(pictureA, 'usr_owner');
+		} catch (caught) {
+			err = caught;
+		}
+		expect((err as ApiError).code).toBe('duplicate_media');
+		expect((err as ApiError).details).toMatchObject({
+			uploadedBy: [{ role: 'owner', displayName: 'Alex' }]
+		});
+
+		// Vice-versa: B uploads first, A uploads the same picture → popup names B (Sam).
+		const pictureB = await jpegWithMetadata(180, 120, false, 51);
+		await media.createMediaFromUpload(pictureB, 'usr_partner');
+		err = undefined;
+		try {
+			await media.createMediaFromUpload(pictureB, 'usr_owner');
+		} catch (caught) {
+			err = caught;
+		}
+		expect((err as ApiError).status).toBe(409);
+		expect((err as ApiError).code).toBe('duplicate_media');
+		expect((err as ApiError).details).toMatchObject({
+			uploadedBy: [{ role: 'partner', displayName: 'Sam' }]
+		});
+	});
+
+	it('finds the original uploader even when metadata differs (same pixels → same normalised JPEG)', async () => {
+		const source = sharp({
+			create: { width: 150, height: 100, channels: 3, background: { r: 12, g: 134, b: 200 } }
+		});
+		const plain = await source.clone().jpeg({ quality: 90 }).toBuffer();
+		// Same pixels & quality, only the metadata differs — the normalised JPEG hashes identically.
+		const withExif = await source
+			.clone()
+			.withExif({ IFD0: { ImageDescription: 'different metadata' } })
+			.jpeg({ quality: 90 })
+			.toBuffer();
+		const first = await media.createMediaFromUpload(plain, 'usr_partner');
+		expect(first.mime).toBe('image/jpeg');
+		await expect(media.createMediaFromUpload(withExif, 'usr_owner')).rejects.toMatchObject({
+			status: 409,
+			code: 'duplicate_media'
+		});
+	});
+});
+
 function fakeMp4(extraBytes = 64): Buffer {
 	const header = Buffer.alloc(24);
 	header.writeUInt32BE(24, 0);
@@ -131,10 +233,11 @@ function fakeMp4(extraBytes = 64): Buffer {
 describe('createVideoMediaFromUpload (trip videos)', () => {
 	it('stores the original MP4 bytes plus a WebP poster frame, with video URLs', async () => {
 		const video = fakeMp4(2048);
-		const poster = await jpegWithMetadata(1600, 900);
+		const poster = await jpegWithMetadata(1600, 900, false, 3);
 		const created = await media.createVideoMediaFromUpload(video, poster, 'usr_partner');
 		expect(created.mime).toBe('video/mp4');
 		expect(created.fullUrl).toBe(`/api/v1/media/${created.id}`);
+		expect(created.originalUrl).toBe(`/api/v1/media/${created.id}?variant=original`);
 		expect(created.thumbUrl).toBe(`/api/v1/media/${created.id}?variant=thumb`);
 		expect(created.width).toBe(1280);
 		expect(created.height).toBe(720);
@@ -162,7 +265,7 @@ describe('createVideoMediaFromUpload (trip videos)', () => {
 	});
 
 	it('uses the right file extension for QuickTime and WebM', async () => {
-		const poster = await jpegWithMetadata(64, 48);
+		const poster = await jpegWithMetadata(64, 48, false, 4);
 		const mov = fakeMp4(32);
 		mov.write('qt  ', 8, 'latin1');
 		const createdMov = await media.createVideoMediaFromUpload(mov, poster, 'usr_partner');
@@ -181,9 +284,9 @@ describe('createVideoMediaFromUpload (trip videos)', () => {
 	});
 
 	it('rejects non-videos, bad or oversized posters', async () => {
-		const poster = await jpegWithMetadata(32, 32);
+		const poster = await jpegWithMetadata(32, 32, false, 5);
 		await expect(
-			media.createVideoMediaFromUpload(await jpegWithMetadata(32, 32), poster, 'usr_partner')
+			media.createVideoMediaFromUpload(await jpegWithMetadata(32, 32, false, 6), poster, 'usr_partner')
 		).rejects.toMatchObject({ status: 415, code: 'unsupported_media_type' });
 		await expect(media.createVideoMediaFromUpload(fakeMp4(), Buffer.alloc(0), 'usr_partner')).rejects.toMatchObject({
 			status: 400,
@@ -198,10 +301,109 @@ describe('createVideoMediaFromUpload (trip videos)', () => {
 	});
 });
 
+describe('on-the-fly WebP derivatives + server-side cache', () => {
+	it('serves WebP ≤ 1200 px from the stored JPEG and caches after the 3rd hit of a day for 5 days (sliding)', async () => {
+		const { db } = await import('../src/lib/server/db/index.ts');
+		const created = await media.createMediaFromUpload(
+			await jpegWithMetadata(2400, 1200, false, 200),
+			'usr_partner'
+		);
+		const row = media.getMediaRow(created.id)!;
+		const day1 = Date.UTC(2026, 11, 27, 9, 0, 0);
+		const cachePath = media.mediaCacheFilePath(row, derivativeCacheKey(config.mediaDerivativeMaxEdge));
+		fs.rmSync(cachePath, { force: true });
+
+		// Hit 1 & 2 today: built on the fly, nothing written to the cache.
+		const hit1 = await media.getImageDerivative(row, day1);
+		expect(hit1.fromCache).toBe(false);
+		expect(fs.existsSync(cachePath)).toBe(false);
+		const meta1 = await sharp(hit1.data).metadata();
+		expect(meta1.format).toBe('webp');
+		expect(meta1.width).toBe(config.mediaDerivativeMaxEdge);
+		expect(meta1.height).toBe(Math.round(config.mediaDerivativeMaxEdge / 2));
+		const hit2 = await media.getImageDerivative(row, day1 + 60_000);
+		expect(hit2.fromCache).toBe(false);
+		expect(fs.existsSync(cachePath)).toBe(false);
+		let state = db().prepare('SELECT * FROM media_cache WHERE media_id = ?').get(created.id) as {
+			hits_today: number;
+			cached_until: number;
+			cache_key: string | null;
+		};
+		expect(state.hits_today).toBe(2);
+		expect(state.cached_until).toBe(0);
+
+		// Hit 3 today: "more than twice in a day" → written to the cache and kept for 5 days.
+		const t3 = day1 + 120_000;
+		const hit3 = await media.getImageDerivative(row, t3);
+		expect(hit3.fromCache).toBe(false);
+		expect(fs.existsSync(cachePath)).toBe(true);
+		state = db().prepare('SELECT * FROM media_cache WHERE media_id = ?').get(created.id) as typeof state;
+		expect(state.hits_today).toBe(3);
+		expect(state.cached_until).toBe(t3 + 5 * MS_PER_DAY);
+		expect(state.cache_key).toBe(derivativeCacheKey(config.mediaDerivativeMaxEdge));
+		expect(fs.readFileSync(cachePath).equals(hit3.data)).toBe(true);
+
+		// Hit 4 same day, then once 4 days later: served from the cache and the 5-day timer resets.
+		const t4 = day1 + 180_000;
+		const hit4 = await media.getImageDerivative(row, t4);
+		expect(hit4.fromCache).toBe(true);
+		expect(hit4.data.equals(hit3.data)).toBe(true);
+		state = db().prepare('SELECT * FROM media_cache WHERE media_id = ?').get(created.id) as typeof state;
+		expect(state.cached_until).toBe(t4 + 5 * MS_PER_DAY);
+		const t5 = t4 + 4 * MS_PER_DAY;
+		const hit5 = await media.getImageDerivative(row, t5);
+		expect(hit5.fromCache).toBe(true);
+		state = db().prepare('SELECT * FROM media_cache WHERE media_id = ?').get(created.id) as typeof state;
+		expect(state.cached_until).toBe(t5 + 5 * MS_PER_DAY);
+
+		// Idle for 6 days → cache expired. The next hit of the new day is built on the fly and the
+		// hit counter starts over (2 hits that day don't re-cache; the 3rd does).
+		const tExpired = t5 + 6 * MS_PER_DAY;
+		const hitExpired = await media.getImageDerivative(row, tExpired);
+		expect(hitExpired.fromCache).toBe(false);
+		state = db().prepare('SELECT * FROM media_cache WHERE media_id = ?').get(created.id) as typeof state;
+		expect(state.hits_today).toBe(1);
+		expect(state.cached_until).toBe(0);
+		// The expired cache file is dropped as soon as a request finds it stale.
+		expect(fs.existsSync(cachePath)).toBe(false);
+		expect((await media.getImageDerivative(row, tExpired + 1000)).fromCache).toBe(false);
+		const recached = await media.getImageDerivative(row, tExpired + 2000);
+		expect(recached.fromCache).toBe(false);
+		state = db().prepare('SELECT * FROM media_cache WHERE media_id = ?').get(created.id) as typeof state;
+		expect(state.hits_today).toBe(3);
+		expect(state.cached_until).toBe(tExpired + 2000 + 5 * MS_PER_DAY);
+
+		// Maintenance cleanup removes expired entries + files (and leaves live ones alone).
+		expect(await media.cleanupExpiredMediaCache(tExpired + 2000 + MS_PER_DAY)).toBe(0);
+		expect(await media.cleanupExpiredMediaCache(tExpired + 2000 + 6 * MS_PER_DAY)).toBeGreaterThanOrEqual(1);
+		expect(fs.existsSync(cachePath)).toBe(false);
+		expect(db().prepare('SELECT 1 FROM media_cache WHERE media_id = ?').get(created.id)).toBeUndefined();
+
+		await media.deleteMediaRowAndFiles(row);
+	});
+
+	it('removes cached derivatives when the media row is deleted', async () => {
+		const created = await media.createMediaFromUpload(
+			await jpegWithMetadata(1400, 900, false, 201),
+			'usr_partner'
+		);
+		const row = media.getMediaRow(created.id)!;
+		const cachePath = media.mediaCacheFilePath(row, derivativeCacheKey(config.mediaDerivativeMaxEdge));
+		fs.rmSync(cachePath, { force: true });
+		const day = Date.UTC(2026, 11, 28, 9);
+		await media.getImageDerivative(row, day);
+		await media.getImageDerivative(row, day + 1);
+		await media.getImageDerivative(row, day + 2); // cached
+		expect(fs.existsSync(cachePath)).toBe(true);
+		await media.deleteMediaRowAndFiles(row);
+		expect(fs.existsSync(cachePath)).toBe(false);
+	});
+});
+
 describe('orphan cleanup', () => {
 	it('removes unattached media older than 24 hours, keeps fresh uploads and referenced media', async () => {
-		const old = await media.createMediaFromUpload(await jpegWithMetadata(32, 32), 'usr_partner');
-		const fresh = await media.createMediaFromUpload(await jpegWithMetadata(32, 32), 'usr_partner');
+		const old = await media.createMediaFromUpload(await jpegWithMetadata(32, 32, false, 10), 'usr_partner');
+		const fresh = await media.createMediaFromUpload(await jpegWithMetadata(32, 32, false, 11), 'usr_partner');
 		const oldRow = media.getMediaRow(old.id)!;
 		const oldPath = media.mediaFilePath(oldRow, 'full');
 		const freshPath = media.mediaFilePath(media.getMediaRow(fresh.id)!, 'full');
@@ -220,7 +422,7 @@ describe('orphan cleanup', () => {
 
 	it('keeps media that is referenced by a message', async () => {
 		const { db } = await import('../src/lib/server/db/index.ts');
-		const kept = await media.createMediaFromUpload(await jpegWithMetadata(32, 32), 'usr_partner');
+		const kept = await media.createMediaFromUpload(await jpegWithMetadata(32, 32, false, 12), 'usr_partner');
 		const now = Date.now();
 		db()
 			.prepare(
@@ -234,7 +436,7 @@ describe('orphan cleanup', () => {
 
 	it('cleans up unattached videos — both the video file and its poster frame', async () => {
 		const { db } = await import('../src/lib/server/db/index.ts');
-		const video = await media.createVideoMediaFromUpload(fakeMp4(48), await jpegWithMetadata(32, 32), 'usr_partner');
+		const video = await media.createVideoMediaFromUpload(fakeMp4(48), await jpegWithMetadata(32, 32, false, 13), 'usr_partner');
 		const row = media.getMediaRow(video.id)!;
 		const fullPath = media.mediaFilePath(row, 'full');
 		const thumbPath = media.mediaFilePath(row, 'thumb');

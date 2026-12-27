@@ -705,14 +705,14 @@
 }
 
 .map-pin-body {
-	fill: var(--sky);
+	fill: var(--pin-color, var(--sky));
 	stroke: var(--pop-border);
 	stroke-width: 2.5;
 	stroke-linejoin: round;
 }
 
 .map-pin-wrap.is-coral .map-pin-body {
-	fill: var(--coral);
+	fill: var(--pin-color, var(--coral));
 }
 
 .map-pin-halo {
@@ -722,11 +722,11 @@
 }
 
 .map-pin-dot {
-	fill: var(--sky);
+	fill: var(--pin-color, var(--sky));
 }
 
 .map-pin-wrap.is-coral .map-pin-dot {
-	fill: var(--coral);
+	fill: var(--pin-color, var(--coral));
 }
 
 .map-dot-wrap {
@@ -740,12 +740,12 @@
 	box-sizing: border-box;
 	border-radius: 999px;
 	border: 2px solid var(--pop-border);
-	background: var(--sky);
+	background: var(--pin-color, var(--sky));
 	box-shadow: 1px 1px 0 0 var(--pop-shadow);
 }
 
 .map-dot.is-coral {
-	background: var(--coral);
+	background: var(--pin-color, var(--coral));
 }
 
 /* Photo-history markers: a pin (tip = the picture's coordinate) whose head holds the photo. */

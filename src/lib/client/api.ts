@@ -5,7 +5,8 @@ export class ApiError extends Error {
 		public status: number,
 		public code: string,
 		message: string,
-		public details?: Array<{ path: string; message: string }>,
+		/** Validation issues (array) or endpoint-specific details (e.g. duplicate_media.uploadedBy). */
+		public details?: unknown,
 		public retryAfter?: number
 	) {
 		super(message);

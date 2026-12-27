@@ -19,6 +19,14 @@ export function videoExtension(mime: string | null | undefined): 'mp4' | 'mov' |
 }
 
 /**
+ * File extension of the stored original picture: new uploads are JPEG ("jpg"); older rows are
+ * WebP ("webp"). Used for the "Save image" download filename.
+ */
+export function imageExtension(mime: string | null | undefined): 'jpg' | 'webp' {
+	return (mime ?? '').toLowerCase() === 'image/webp' ? 'webp' : 'jpg';
+}
+
+/**
  * Parse a single `Range: bytes=…` header against a file size.
  * Returns null (no usable range header), `{ start, end }` (inclusive), or `'invalid'` (416).
  */

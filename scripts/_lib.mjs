@@ -93,7 +93,7 @@ export function runMigrations(db) {
 export function seedInstall(db, { ownerName = 'Me', partnerName = 'Partner' } = {}) {
 	const now = Date.now();
 	const insertUser = db.prepare(
-		'INSERT OR IGNORE INTO users (id, role, display_name, created_at) VALUES (?, ?, ?, ?)'
+		'INSERT OR IGNORE INTO users (id, role, display_name, created_at, include_trip_media) VALUES (?, ?, ?, ?, 1)'
 	);
 	insertUser.run('usr_owner', 'owner', String(ownerName ?? '').trim() || 'Me', now);
 	insertUser.run('usr_partner', 'partner', String(partnerName ?? '').trim() || 'Partner', now);

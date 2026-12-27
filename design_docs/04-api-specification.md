@@ -46,16 +46,22 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 |---|---|
 | `silent`/`notify` body | 1–2000 chars after trim |
 | Caption (`picture`/`drawing` body) | ≤ 500 chars |
-| Media upload request | ≤ 12 MB; ≤ 25 MP source; output long edge ≤ 2560 px WebP (thumb 480 px) |
+| Media upload request | ≤ 12 MB image; ≤ 25 MP source; **stored master: JPEG long edge ≤ 2560 px, q85** (EXIF stripped, transparency flattened onto white) + WebP thumb 480 px; duplicate pictures (same normalised-JPEG SHA-256) are skipped with `409 duplicate_media` |
+| Picture derivative served to the app | WebP long edge ≤ `MEDIA_DERIVATIVE_MAX_EDGE` (default **1200** px, 200–2560), built on the fly from the stored JPEG; `?variant=original` serves the stored JPEG |
+| Derivative cache (server-side) | after **more than** `MEDIA_CACHE_HITS_PER_DAY` hits on one UTC day (default **2** → 3rd hit) the derivative is cached in `DATA_DIR/cache/media` for `MEDIA_CACHE_TTL_DAYS` (default **5** days); every cache hit resets the timer; `MEDIA_CACHE_TTL_DAYS=0` disables it |
 | Trip name | 1–80 chars after trim |
-| Trip notes ("What happened") | **No length limit** — any string is stored and returned as-is (line breaks preserved); only the server's HTTP body limit (13 MB) applies |
+| Trip notes ("What happened") | **No length limit** — any string is stored and returned as-is (line breaks preserved); only the server's HTTP body limit (`BODY_SIZE_LIMIT`, 100M by default) applies |
 | Media uploads (`POST /media`) | images: ≤ 12 MB, JPEG/PNG/WebP; trip videos: ≤ 90 MB, MP4/MOV/WebM (sniffed by magic bytes) + a `poster` image field ≤ 4 MB (JPEG/PNG/WebP). Adapter-node needs `BODY_SIZE_LIMIT=100M` (installer/updater set it) — also under Cloudflare's 100 MB request cap |
 | Trip photos & videos | any number per trip (media rate limit applies); location optional and **EXIF GPS only** (`lat`/`lon`/`accuracyM?`/`source: "exif"` — `source: "device"` is rejected with `400 validation_error`; the uploader's current location is never accepted), `takenAt` optional ISO date-time from the image's own date (EXIF/file date; `null` = unknown, never the upload time), only the uploader's own fresh upload, and a media row can be used by at most one message or one trip photo |
 | Telemetry batch | 1–500 samples; request ≤ 256 KB |
 | `GET /messages` limit | default 50, max 100 |
-| `GET /history/photos` limit | default 100, max 200 (returns `photos` + `hasMore`) |
+| `GET /history/photos` limit | default 100, max 200 (returns `photos` + `hasMore`); the timeline requests `timelineWindow` (default 50) first and then `timelineStep` (default 25) per scroll |
+| `GET /history/trips` limit & paging | default **50**, max 200; `before` = keyset cursor from the previous page's `nextCursor`; `favorite=1` keeps only hearted items; returns `{ items, hasMore, nextCursor }` |
 | History map limit (`users.history_map_limit`) | 1–100, default 30 — per-user setting (`Me.config.historyMapLimit`) |
-| Include trips in the timeline (`users.include_trip_media`) | boolean, default `false` — per-user setting (`Me.config.includeTripMediaInTimeline`); client-side only, controls whether `GET /history/trips` items are merged into the timeline |
+| Include trips in the timeline (`users.include_trip_media`) | boolean, default **`true`** (migration 0009 backfills existing users to 1; an explicit opt-out is 0) — per-user setting (`Me.config.includeTripMediaInTimeline`); client-side, controls whether `GET /history/trips` items are merged into the timeline |
+| Timeline window (`users.timeline_window`) | integer 10–200, default **50** — per-user setting (`Me.config.timelineWindow`): max tiles rendered at once in the History timeline and on trip walls |
+| Timeline scroll step (`users.timeline_step`) | integer 5–100, default **25** — per-user setting (`Me.config.timelineStep`): tiles loaded at the bottom and unloaded at the top per scroll (and the reverse when scrolling up) |
+| Accent colour (`users.accent_color`) | `#rrggbb` (stored lowercase) or `null`; defaults owner `#6b9bff` (sky), partner `#ff6b5c` (coral) — `User.accentColor`, `Me.partner.accentColor`, `PATCH /me { accentColor }` |
 | Trip photo order (`users.trip_photo_order`) | `oldest` (default) or `newest` — per-user setting (`Me.config.tripPhotoOrder`) |
 | Interaction retention (`MESSAGE_RETENTION_COUNT`, server) | 0–100 000, default **200** — only the newest N `silent`/`notify` messages are kept; `picture`/`drawing` messages are kept forever and never count; `0` = keep all |
 | First-account onboarding (`POST /auth/first-account`) | allowed only while **both** `users.claimed_at` are `NULL`; creates `owner` + a 24 h `person` invite for `partner` in one transaction; afterwards `409 already_claimed` |
@@ -104,15 +110,16 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 
 ### `User`
 ```json
-{ "id": "usr_partner", "role": "partner", "displayName": "Her" }
+{ "id": "usr_partner", "role": "partner", "displayName": "Her", "accentColor": "#ff6b5c" }
 ```
+`accentColor` is this person's chosen colour (`#rrggbb`, lowercase) or the role default when they never picked one (owner sky `#6b9bff`, partner coral `#ff6b5c`).
 
 ### `Me` — `GET /me`
 ```json
 {
-  "user": { "id": "usr_partner", "role": "partner", "displayName": "Her" },
+  "user": { "id": "usr_partner", "role": "partner", "displayName": "Her", "accentColor": "#b18cff" },
   "device": { "id": "dev_7Qx…", "name": "Her iPhone", "platform": "ios" },
-  "partner": { "displayName": "Me", "claimed": true, "invite": null },
+  "partner": { "displayName": "Me", "accentColor": "#6b9bff", "claimed": true, "invite": null },
   "config": {
     "vapidPublicKey": "BNcRd…",
     "pushEnabled": true,
@@ -120,7 +127,9 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
     "locationIntervalMinutes": 5,
     "historyMapLimit": 30,
     "tripPhotoOrder": "oldest",
-    "includeTripMediaInTimeline": false,
+    "includeTripMediaInTimeline": true,
+    "timelineWindow": 50,
+    "timelineStep": 25,
     "maxTextLength": 2000,
     "maxCaptionLength": 500,
     "maxUploadBytes": 12582912,
@@ -128,7 +137,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
   }
 }
 ```
-`config` is what the PWA needs at boot (push key, limits, polling interval for telemetry, feature flag for the Draw tab, `historyMapLimit` — how many of the newest located pictures the caller's History map shows, 1–100, default 30 — and `tripPhotoOrder` — `"oldest"` or `"newest"` order of the trip photo wall — and `includeTripMediaInTimeline` — whether the History timeline also merges in the photos & videos added to trips, default `false`). `partner.displayName` is the other user's display name; `partner.claimed` = that person has joined at least once (`users.claimed_at IS NOT NULL`), i.e. their account is locked and only device links can be created for it. `partner.invite` = `{ "id": "inv_…", "expiresAt": "2026-12-27T01:13:07.413Z" }` for the current **live** (unused, unexpired) `person` invite while the other account is still unclaimed, otherwise `null` — id + expiry only, never the code. Home compares it with the link it holds to pop "Your invite link expired / was replaced" and to show "A link is already active" after a reload. Heart-rate fields and the `/telemetry/heart-rate` endpoint remain in the API, but the PWA hides the heart-rate UI for now ([13 DR-25](./13-design-review.md)).
+`config` is what the PWA needs at boot (push key, limits, polling interval for telemetry, feature flag for the Draw tab, `historyMapLimit` — how many of the newest located pictures the caller's History map shows, 1–100, default 30 — `tripPhotoOrder` — `"oldest"` or `"newest"` order of the trip photo wall — `includeTripMediaInTimeline` — whether the History timeline also merges in the photos & videos added to trips, **default `true`** — `timelineWindow` — max tiles rendered at once in the timeline / trip walls, 10–200, default 50 — and `timelineStep` — tiles loaded/unloaded per scroll, 5–100, default 25). `partner.displayName` is the other user's display name; `partner.accentColor` is the other person's chosen colour; `partner.claimed` = that person has joined at least once (`users.claimed_at IS NOT NULL`), i.e. their account is locked and only device links can be created for it. `partner.invite` = `{ "id": "inv_…", "expiresAt": "2026-12-27T01:13:07.413Z" }` for the current **live** (unused, unexpired) `person` invite while the other account is still unclaimed, otherwise `null` — id + expiry only, never the code. Home compares it with the link it holds to pop "Your invite link expired / was replaced" and to show "A link is already active" after a reload. Heart-rate fields and the `/telemetry/heart-rate` endpoint remain in the API, but the PWA hides the heart-rate UI for now ([13 DR-25](./13-design-review.md)).
 
 ### `InstallState`, `FirstAccountResponse`, `InstallResetResponse`
 ```json
@@ -155,7 +164,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
   "favorite": false
 }
 ```
-- `kind: "picture"` example: `body` = caption or `null`; `media` = `{ "id": "med_…", "width": 2048, "height": 1536, "mime": "image/webp", "sizeBytes": 412345, "thumbUrl": "/api/v1/media/med_…?variant=thumb", "fullUrl": "/api/v1/media/med_…" }`. Its `location` is `null` when the picture was sent without a location (toggle off, or no EXIF GPS and no device position), otherwise:
+- `kind: "picture"` example: `body` = caption or `null`; `media` = `{ "id": "med_…", "width": 2048, "height": 1536, "mime": "image/jpeg", "sizeBytes": 312345, "thumbUrl": "/api/v1/media/med_…?variant=thumb", "fullUrl": "/api/v1/media/med_…", "originalUrl": "/api/v1/media/med_…?variant=original" }` (`mime` is `image/jpeg` for new uploads, `image/webp` for legacy rows; `fullUrl` serves the WebP derivative ≤ 1200 px for pictures, the video stream for videos; `originalUrl` is the stored JPEG / legacy WebP / original video, used by Save image / Save video). Its `location` is `null` when the picture was sent without a location (toggle off, or no EXIF GPS and no device position), otherwise:
   ```json
   { "lat": 48.85, "lon": 2.35, "accuracyM": null, "source": "exif" }
   { "lat": 51.5, "lon": -0.12, "accuracyM": 22, "source": "device" }
@@ -208,8 +217,9 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
   "notes": "Four days of silence, one very loud frog.\n…",
   "images": [
     { "id": "timg_…", "tripId": "trip_…",
-      "media": { "id": "med_…", "width": 2560, "height": 1920, "mime": "image/webp", "sizeBytes": 412345,
-                 "thumbUrl": "/api/v1/media/med_…?variant=thumb", "fullUrl": "/api/v1/media/med_…" },
+      "media": { "id": "med_…", "width": 2560, "height": 1920, "mime": "image/jpeg", "sizeBytes": 312345,
+                 "thumbUrl": "/api/v1/media/med_…?variant=thumb", "fullUrl": "/api/v1/media/med_…",
+                 "originalUrl": "/api/v1/media/med_…?variant=original" },
       "addedBy": "partner", "takenAt": "2026-07-10T09:00:00.000Z", "createdAt": "2026-12-27T00:01:00.000Z",
       "favorite": false,
       "location": { "lat": 46.2044, "lon": 6.1432, "accuracyM": null, "source": "exif" } }
@@ -234,7 +244,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | POST | `/auth/first-account` | — | — | Fresh install only: create user one (`owner`) with name + device, and return a 24 h `person` invite link for user two |
 | POST | `/auth/logout` | ✓ | any | Revoke current session, clear cookie |
 | GET | `/me` | ✓ | any | Bootstrap payload for the PWA (includes `partner.claimed`) |
-| PATCH | `/me` | ✓ | any | Change own `displayName`, `historyMapLimit`, `tripPhotoOrder` and/or `includeTripMediaInTimeline` |
+| PATCH | `/me` | ✓ | any | Change own `displayName`, `historyMapLimit`, `tripPhotoOrder`, `includeTripMediaInTimeline`, `timelineWindow`, `timelineStep` and/or `accentColor` |
 | GET | `/invites` | ✓ | any | List invites without codes (owner: all; partner: her account's) |
 | POST | `/invites` | ✓ | any | Mint an invite: device link for the caller's own account, or a person invite for the other person while they have never joined |
 | GET | `/devices` | ✓ | any | Devices, push counts, presence, push health (owner: all devices; partner: her own) |
@@ -246,12 +256,12 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | POST | `/messages` | ✓ | any | Create a message (`silent`, `notify`, `picture`, `drawing`; idempotent) |
 | GET | `/messages/{seq}` | ✓ | any | Single message |
 | POST | `/messages/read` | ✓ | any | Mark the other person's messages up to `upTo` as read (high-water mark) |
-| DELETE | `/messages/{seq}` | ✓ | owner or sender | Delete message (+ media if unreferenced) |
+| DELETE | `/messages/{seq}` | ✓ | any | Delete message (+ media if unreferenced) — either person can delete any message |
 | GET | `/history/photos` | ✓ | any | Picture **and drawing** history for the timeline + located pictures for the map (`before`, `limit`, `favorite=1` for hearted items only) |
-| GET | `/history/trips` | ✓ | any | Trip photos & videos for the timeline (all trips, newest taken first, trip title/kind, favorite flag; merged when `includeTripMediaInTimeline` is on) |
+| GET | `/history/trips` | ✓ | any | Trip photos & videos for the timeline (all trips, newest taken first, trip title/kind, favorite flag; keyset `limit` 1–200 default 50, `before` cursor, `favorite=1`; returns `{ items, hasMore, nextCursor }`; merged by day when `includeTripMediaInTimeline` is on — default ON) |
 | PATCH | `/messages/{seq}/favorite` | ✓ | any | Heart / unheart a picture or drawing `{ favorite: boolean }` → `{ message }` (shared pair state; notes/notifications → 400) |
-| POST | `/media` | ✓ | any | Upload an image (`file`) → processed WebP media, or a trip video (`file` + `poster`) → original video bytes + WebP poster media |
-| GET | `/media/{id}` | ✓ | any signed-in member | Fetch `full` (default) or `thumb` variant; videos stream with HTTP Range (`206`/`416`), `thumb` is the WebP poster |
+| POST | `/media` | ✓ | any | Upload an image (`file`) → normalised **JPEG** master + WebP thumb (duplicate → `409 duplicate_media` with `uploadedBy`), or a trip video (`file` + `poster`) → original video bytes + WebP poster media |
+| GET | `/media/{id}` | ✓ | any signed-in member | Fetch `full` (default: WebP derivative ≤ 1200 px for pictures, cached after > 2 hits/day for 5 days sliding; video stream with HTTP Range `206`/`416` for videos), `thumb` (WebP) or `original` (stored JPEG / legacy WebP / original video) |
 | GET | `/status` | ✓ | any | `{ self, other }` status cards + caller's unread count (`self` raw, `other` filtered by their sharing) |
 | PATCH | `/settings/sharing` | ✓ | any (own) | Update the caller's own sharing switches (both people share with each other) |
 | DELETE | `/telemetry/locations` | ✓ | any (own) | Delete the caller's own location history |
@@ -324,7 +334,7 @@ Revokes the current session (`revoked_at = now`), clears the cookie. `204`.
 Returns `Me` (§2). Also updates `devices.last_seen_at` opportunistically (throttled).
 
 ### 4.5 `PATCH /me` (any role)
-Request (any subset, at least one): `{ "displayName": "Alex", "historyMapLimit": 30, "tripPhotoOrder": "newest", "includeTripMediaInTimeline": true }` — `displayName` 1–40 chars trimmed; `historyMapLimit` integer 1–100 (how many of the newest located pictures the caller's History map shows); `tripPhotoOrder` `"oldest"` or `"newest"` (order of days and photos on the trip photo wall); `includeTripMediaInTimeline` boolean (also merge trip photos & videos into the History timeline, default false). `200 { "user": User, "config": MeConfig }`. Only the caller's own profile/config changes.
+Request (any subset, at least one): `{ "displayName": "Alex", "historyMapLimit": 30, "tripPhotoOrder": "newest", "includeTripMediaInTimeline": true, "timelineWindow": 50, "timelineStep": 25, "accentColor": "#b18cff" }` — `displayName` 1–40 chars trimmed; `historyMapLimit` integer 1–100 (how many of the newest located pictures the caller's History map shows); `tripPhotoOrder` `"oldest"` or `"newest"` (order of days and photos on the trip photo wall); `includeTripMediaInTimeline` boolean (also merge trip photos & videos into the History timeline, default true); `timelineWindow` integer 10–200 (max tiles rendered at once in the timeline and trip walls, default 50); `timelineStep` integer 5–100 (tiles loaded/unloaded per scroll, default 25); `accentColor` `#rrggbb` (this person's colour, stored lowercase; invalid → `400 validation_error`). `200 { "user": User, "config": MeConfig }` (`user.accentColor` reflects the new colour). Only the caller's own profile/config changes.
 
 ### 4.6 `GET /invites` (any role)
 ```json
@@ -417,17 +427,19 @@ Any signed-in member — the thread is shared by the pair and both people have t
 ### 4.18 `POST /media`
 `multipart/form-data`. Any signed-in role. The kind is sniffed from the `file` bytes, never trusted from the client's content type.
 
-**Images** — one field `file` (≤ 12 MB). Pipeline: size check → sniff magic bytes (JPEG `FF D8 FF`, PNG `89 50 4E 47`, WebP `RIFF….WEBP`; **no SVG, no GIF, no HEIC**) → `sharp` decode with `limitInputPixels` (25 MP) → auto-rotate from EXIF → strip all metadata (including GPS) → resize long edge ≤ 2560 (`fit: inside`, `withoutEnlargement`) → encode WebP full (quality 82) and thumb 480 px (quality 75) → write files atomically → insert `media` row. The photo's GPS is read on the client from the original file before downscaling (see 05 §7) and, when the location toggle is on, stored on the message row — never as image metadata.
+**Images** — one field `file` (≤ 12 MB). Pipeline: size check → sniff magic bytes (JPEG `FF D8 FF`, PNG `89 50 4E 47`, WebP `RIFF….WEBP`; **no SVG, no GIF, no HEIC**) → `sharp` decode with `limitInputPixels` (25 MP) → auto-rotate from EXIF → strip all metadata (including GPS) → resize long edge ≤ 2560 (`fit: inside`, `withoutEnlargement`) → flatten transparency onto white → encode **JPEG (quality 85)** as the stored master and a **WebP thumb** (480 px, quality 75) → **duplicate check:** `sha256` of the normalised JPEG is looked up among existing image media (pair-wide); if found → `409 duplicate_media` with `details: { mediaId, uploadedBy: [{ role, displayName }] }` and nothing is written → otherwise write `<key>-full.jpg` + `<key>-thumb.webp` atomically and insert the `media` row (`mime: "image/jpeg"`). The photo's GPS is read on the client from the original file before downscaling (see 05 §7) and, when the location toggle is on, stored on the message row — never as image metadata.
 
 **Trip videos** — field `file` (≤ 90 MB) + required field `poster` (a JPEG/PNG/WebP frame ≤ 4 MB generated from the video in the browser). `file` must be MP4 (`ftyp` with a non-audio brand), QuickTime MOV (`ftyp` major brand `qt  `) or WebM (EBML header + `webm` DocType) by magic bytes — M4A audio, Matroska `.mkv`, SVG/HTML and everything else → `415`. The server does **not** transcode or re-mux (no ffmpeg): the original video bytes are stored untouched (`<key>-full.mp4|mov|webm`, `size_bytes` = video length, `sha256` = hash of the video); the poster is re-encoded with `sharp` to WebP ≤ 1280 px (`<key>-thumb.webp`) and is the tile/pin/poster image. `mime` is `video/mp4` | `video/quicktime` | `video/webm`; `width`/`height` are the poster's. H.264/VP8/VP9/AV1 in those containers plays in all modern browsers; HEVC (iPhone `.mov`) only plays where the browser decodes it (Safari yes, many Chrome/Firefox builds no — the browser rejects undecodable videos with a clear message when generating the poster).
 
-`201 { "media": { "id": "med_…", "width": 2048, "height": 1536, "mime": "image/webp", "sizeBytes": 412345, "thumbUrl": "…", "fullUrl": "…" } }` (for a video: `mime: "video/mp4"`, `sizeBytes` = video bytes, `thumbUrl` = `?variant=thumb` poster, `fullUrl` = the video stream).
-Errors: `400 validation_error` (video without poster / no file), `413 payload_too_large` (image > 12 MB, video > 90 MB, poster > 4 MB), `415 unsupported_media_type`, `422 image_unprocessable` (corrupt image or poster), `429 rate_limited`.
+`201 { "media": { "id": "med_…", "width": 2048, "height": 1536, "mime": "image/jpeg", "sizeBytes": 312345, "thumbUrl": "/api/v1/media/med_…?variant=thumb", "fullUrl": "/api/v1/media/med_…", "originalUrl": "/api/v1/media/med_…?variant=original" } }` (for a video: `mime: "video/mp4"`, `sizeBytes` = video bytes, `thumbUrl` = `?variant=thumb` poster, `fullUrl` = the video stream, `originalUrl` = the same stream).
+Errors: `400 validation_error` (video without poster / no file), `409 duplicate_media` (same normalised picture already uploaded — `details.uploadedBy` names who uploaded it before), `413 payload_too_large` (image > 12 MB, video > 90 MB, poster > 4 MB), `415 unsupported_media_type`, `422 image_unprocessable` (corrupt image or poster), `429 rate_limited`.
 
-### 4.19 `GET /media/{id}?variant=full|thumb`
-Auth: any signed-in member of the pair (owner's pictures appear in the partner's History, so media access is pair-wide); anonymous → `401`, unknown id → `404`. `Content-Disposition: inline`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, max-age=86400, immutable`, `ETag: "<sha256-prefix>"`, `304` on `If-None-Match` (full non-range requests). Default `variant=full`.
-- **Images / any `variant=thumb`:** bytes with `Content-Type: image/webp` (thumbs are always WebP, including the poster frame of a video).
-- **Videos (`variant=full` and `mime` is `video/*`):** `Content-Type` = the video mime; supports a single `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix` header → `206 Partial Content` with `Content-Range: bytes start-end/size`, `Content-Length`, `Accept-Ranges: bytes`; no range → `200` with the whole file streamed; an unsatisfiable or malformed/multi-range header → `416` with `Content-Range: bytes */size`. Byte-range streaming is required for Safari to play and seek videos. Bytes are streamed from disk (not buffered whole).
+### 4.19 `GET /media/{id}?variant=full|thumb|original`
+Auth: any signed-in member of the pair (owner's pictures appear in the partner's History, so media access is pair-wide); anonymous → `401`, unknown id → `404`. `Content-Disposition: inline`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, max-age=86400, immutable`, `ETag`, `304` on `If-None-Match`. Default `variant=full`.
+- **Pictures, default `variant=full`:** a **WebP derivative** with long edge ≤ `MEDIA_DERIVATIVE_MAX_EDGE` (default 1200 px) built on the fly from the stored JPEG — `Content-Type: image/webp`, `ETag: "<sha256-prefix>-w<edge>"`, `X-Media-Cache: hit|miss`. Cache policy: the first `MEDIA_CACHE_HITS_PER_DAY` hits (default 2) of one UTC day are built on the fly; the next hit (3rd) writes the derivative to `DATA_DIR/cache/media/<storage_key>-w<edge>.webp` and keeps it for `MEDIA_CACHE_TTL_DAYS` (default 5 days); every hit served from the cache resets the expiry to a full TTL (`X-Media-Cache: hit`); after expiry the stale file is dropped and the hit count starts over. `ETag`/`304` are checked before doing any work.
+- **Pictures, `variant=original`:** the stored master — `Content-Type: image/jpeg` (legacy rows: `image/webp`), used by **Save image** / downloads. Pictures stored on legacy rows (WebP master) also get a WebP derivative from their stored file.
+- **Any `variant=thumb`:** the stored 480 px WebP thumbnail (`Content-Type: image/webp`), including the poster frame of a video.
+- **Videos (`variant=full` or `variant=original` and `mime` is `video/*`):** `Content-Type` = the video mime; supports a single `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix` header → `206 Partial Content` with `Content-Range: bytes start-end/size`, `Content-Length`, `Accept-Ranges: bytes`; no range → `200` with the whole file streamed; an unsatisfiable or malformed/multi-range header → `416` with `Content-Range: bytes */size`. Byte-range streaming is required for Safari to play and seek videos. Bytes are streamed from disk (not buffered whole).
 
 ### 4.20 `GET /status` (any role)
 For either person: `{ "self": PersonStatus (own, unfiltered), "other": PersonStatus (other person, filtered by their sharing settings, see §2), "unreadCount": 2, "serverTime": "…" }`.
@@ -472,10 +484,10 @@ Returns every **picture and drawing** message from both senders (never `silent`/
 ```
 - `hasMore` = more pictures or drawings exist with `seq < photos[last].seq`; the client pages with `?before=<last seq>` (paging spans both kinds). With `favorite=1` both the list and `hasMore`/paging cover only hearted items.
 - Both roles receive the same list. No location is synthesized: pictures sent with the toggle off or without GPS/device position have `location: null` and appear only in the timeline, not on the map. Drawings (`kind: "drawing"`, media + optional caption) are included in `photos` just like pictures and always have `location: null`, so they show up in the timeline tiles but never on the map.
-- The client builds the History timeline (Locket-style tiles by month, pictures **and** drawings) and the History map from this endpoint. The map shows only the newest `Me.config.historyMapLimit` pictures with `location !== null` (pins + photo rail); the timeline lists every picture and drawing. Offline, it falls back to the cached `messages_cache` filtered to `kind === 'picture' || kind === 'drawing'`.
+- The client builds the History timeline (square tiles **grouped by day**, pictures **and** drawings) and the History map from this endpoint. The timeline fetches `limit = timelineWindow` (default 50) first and then `limit = timelineStep` (default 25) per scroll/Show older (keyset `before=<last seq>`); only a window of `timelineWindow` tiles is rendered at a time. The map shows only the newest `Me.config.historyMapLimit` pictures with `location !== null` (pins + photo rail); opening the Map tab tops `photos` up to the newest 100 messages (older `before` pages) like before. Offline, it falls back to the cached `messages_cache` filtered to `kind === 'picture' || kind === 'drawing'`.
 
 ### 4.27a `GET /history/trips` (any role)
-`200 { "items": TripHistoryItem[] }` — every photo and video added to any trip (all trips are visible to both people; personal trips included), newest first by when it was taken (`COALESCE(taken_at, created_at) DESC`), capped at the 500 newest. Each item is a full `TripImage` (media, `location`, `takenAt`, `createdAt`, `favorite`, …) plus `tripTitle` and `tripKind`. The client fetches this only when the caller's `Me.config.includeTripMediaInTimeline` is on and merges the items into the History timeline by month — photos/drawings use their send time (`createdAt`), trip items use `takenAt ?? createdAt`; the timeline's Favorites filter keeps only `favorite: true` trip items. The Map tab is not affected (it still shows located pictures only).
+Query: `limit` (1–200, default **50**) · `before` (optional keyset cursor from a previous page's `nextCursor`, format `<sortMs>:<createdMs>:<timg_id>`; invalid → `400 validation_error`) · `favorite=1` (optional — only hearted trip media). `200 { "items": TripHistoryItem[], "hasMore": boolean, "nextCursor": string | null }` — photos and videos added to any trip (all trips are visible to both people; personal trips included), newest first by `COALESCE(taken_at, created_at) DESC, created_at DESC, id DESC`; `nextCursor` is the cursor of the last returned item when `hasMore` is true, else `null`. Each item is a full `TripImage` (media, `location`, `takenAt`, `createdAt`, `favorite`, …) plus `tripTitle` and `tripKind`. The client fetches this when the caller's `Me.config.includeTripMediaInTimeline` is on (**default true**): `limit = timelineWindow` first, then `limit = timelineStep` with `before=cursor` as the user scrolls; the Favorites filter uses its own `favorite=1` stream/paging. Items are merged into the History timeline and grouped by day — photos/drawings by send time (`createdAt`), trip items by `takenAt ?? createdAt`. The Map tab is not affected (it still shows located pictures only).
 
 ### 4.27b `PATCH /messages/{seq}/favorite` (any role)
 Request: `{ "favorite": true }` or `{ "favorite": false }`. Hearts / unhearts a **picture or drawing** message. Favorites are shared pair state: either signed-in member can heart or unheart any picture/drawing (including the other person's). Re-hearting an already-favorited item keeps the original `favorited_at` timestamp. Quiet notes and notifications cannot be favorited → `400 validation_error`; unknown seq → `404 not_found`. `200 { "message": Message }` (with `favorite`). Rate limit 600 / hour / user (shared `favorite:` bucket).

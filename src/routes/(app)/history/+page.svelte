@@ -1,10 +1,10 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, errorMessage } from '#lib/client/api.ts';
 	import { cachedMessages } from '#lib/client/idb.ts';
-	import { formatClock, formatCoords, monthLabel, timeAgo } from '#lib/client/format.ts';
+	import { formatClock, formatCoords, timeAgo } from '#lib/client/format.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -14,11 +14,17 @@
 	import PhotoMap from '#lib/components/PhotoMap.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
-	import { isVideoMime, mediaCountLabel, mediaNoun, videoExtension } from '#lib/shared/media.ts';
+	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
+	import { groupByDay } from '#lib/shared/day-group.ts';
+	import { imageExtension, isVideoMime, mediaCountLabel, mediaNoun, videoExtension } from '#lib/shared/media.ts';
 	import { tripDayLabel, tripTimeWindow } from '#lib/shared/trip-order.ts';
+	import { clampSlideWindow, slideWindowDown, slideWindowUp } from '#lib/shared/window.ts';
+	import { LIMITS } from '#lib/shared/constants.ts';
 	import type {
+		Me,
 		Message,
 		PhotoHistoryResponse,
+		Role,
 		TripDetail,
 		TripHistoryItem,
 		TripHistoryResponse,
@@ -32,9 +38,18 @@
 
 	let me = $derived(session.me);
 	let myRole = $derived(me?.user.role ?? 'owner');
+	let otherRole = $derived<Role>(myRole === 'owner' ? 'partner' : 'owner');
 	let otherName = $derived(me?.partner?.displayName ?? 'them');
+	// Each person's chosen colour (Settings → Your color); defaults: owner sky, partner coral.
+	let myColor = $derived(resolveAccentColor(myRole, me?.user.accentColor));
+	let otherColor = $derived(
+		me?.partner?.accentColor ?? resolveAccentColor(otherRole, DEFAULT_ACCENTS[otherRole])
+	);
+	function colorFor(role: Role): string {
+		return role === myRole ? myColor : otherColor;
+	}
 
-	let photos = $state<Message[]>([]); // newest first, kind === 'picture'
+	let photos = $state<Message[]>([]); // newest first, pictures + drawings
 	let hasMore = $state(false);
 	let loading = $state(true);
 	let loadingOlder = $state(false);
@@ -46,17 +61,37 @@
 	let deleting = $state(false);
 	let nowMs = $state(Date.now());
 
-	// ---- Favorites filter (timeline only): server-filtered favorites list, separate from `photos`
-	// so the Map tab keeps showing every located picture while favorites are filtered.
+	// ---- Favorites filter (timeline only): server-filtered favorites lists, separate from the
+	// unfiltered `photos`/`tripItems` so the Map tab keeps showing every located picture.
 	let favoritePhotos = $state<Message[]>([]);
 	let favoriteHasMore = $state(false);
 	let favoritesOnly = $state(false);
 	let favoritesLoading = $state(false);
 
-	// ---- Trip photos & videos in the timeline (per-user setting includeTripMediaInTimeline)
+	// ---- Trip photos & videos in the timeline (per-user setting includeTripMediaInTimeline,
+	// ON by default). Both streams are keyset-paged (50 newest per page, 25 per scroll step).
 	let tripItems = $state<TripHistoryItem[]>([]);
+	let tripHasMore = $state(false);
+	let tripCursor = $state<string | null>(null);
+	let favoriteTripItems = $state<TripHistoryItem[]>([]);
+	let favoriteTripHasMore = $state(false);
+	let favoriteTripCursor = $state<string | null>(null);
 	let tripItemDetail = $state<TripHistoryItem | null>(null);
 	let tripFavoriting = $state(false);
+
+	// ---- Sliding window over the merged timeline (newest first). At most `timelineWindow` tiles
+	// (default 50) are rendered; scrolling to the bottom fetches/renders the next `timelineStep`
+	// (default 25) and unloads the top 25; scrolling back to the top does the reverse.
+	let timelineWindow = $derived(me?.config.timelineWindow ?? LIMITS.timelineWindowDefault);
+	let timelineStep = $derived(me?.config.timelineStep ?? LIMITS.timelineStepDefault);
+	let windowStart = $state(0);
+	let sliding = $state(false);
+	let timelineEl = $state<HTMLDivElement | undefined>(undefined);
+	let rafId = 0;
+	let lastScrollY = 0;
+	let armedDown = true;
+	let armedUp = true;
+	let mapLoadingMore = false;
 
 	// ---- Trips tab
 	let trips = $state<TripSummary[]>([]);
@@ -82,6 +117,8 @@
 	function selectView(next: HistoryView) {
 		view = next;
 		if (next === 'trips') void loadTrips(!tripsLoadedOnce);
+		if (next === 'map') void ensureMapPhotos();
+		if (next === 'timeline') lastScrollY = window.scrollY;
 	}
 
 	async function loadTrips(initial = true) {
@@ -147,19 +184,23 @@
 	// Same for both people: either of you can delete any picture in the shared history.
 	let canDeleteDetail = $derived(Boolean(detail));
 
-	/** Per-user setting: also list the photos & videos added to trips in the timeline. */
-	let includeTripItems = $derived(Boolean(me?.config.includeTripMediaInTimeline));
-	/** Messages shown in the timeline: all pictures/drawings, or only favorites when filtered. */
-	let timelinePhotos = $derived(favoritesOnly ? favoritePhotos : photos);
-	let timelineHasMore = $derived(favoritesOnly ? favoriteHasMore : hasMore);
-	let displayedTripItems = $derived(
-		includeTripItems ? (favoritesOnly ? tripItems.filter((item) => item.favorite) : tripItems) : []
+	/** Per-user setting: also list the photos & videos added to trips in the timeline (default ON). */
+	let includeTripItems = $derived(me?.config.includeTripMediaInTimeline !== false);
+	/** Streams shown in the timeline: everything, or only favorites when filtered. */
+	let activePhotos = $derived(favoritesOnly ? favoritePhotos : photos);
+	let activeTripItems = $derived(
+		includeTripItems ? (favoritesOnly ? favoriteTripItems : tripItems) : []
 	);
-	let timelineCount = $derived(timelinePhotos.length + displayedTripItems.length);
+	let activeMessageHasMore = $derived(favoritesOnly ? favoriteHasMore : hasMore);
+	let activeTripHasMore = $derived(
+		includeTripItems && (favoritesOnly ? favoriteTripHasMore : tripHasMore)
+	);
+	let activeHasMore = $derived(activeMessageHasMore || activeTripHasMore);
 
 	interface TimelineTile {
 		key: string;
 		date: string;
+		createdMs: number;
 		message: Message | null;
 		tripItem: TripHistoryItem | null;
 		thumbUrl: string | null;
@@ -172,18 +213,20 @@
 	}
 
 	/**
-	 * Timeline tiles: pictures & drawings (grouped by send time) merged with trip photos/videos
-	 * when the setting is on (grouped by the day they were taken, else when they were added) —
-	 * newest first, then grouped into month sections ("December 2026" → square tiles).
+	 * Merged timeline tiles, newest first: pictures & drawings by send time, plus trip photos and
+	 * videos by the day they were taken (else when they were added) when the setting is on. Only a
+	 * sliding window of `timelineWindow` tiles is rendered, grouped by local calendar day.
 	 */
-	let months = $derived.by(() => {
+	let allTiles = $derived.by(() => {
 		const tiles: TimelineTile[] = [];
-		for (const photo of timelinePhotos) {
+		for (const photo of activePhotos) {
 			const sender = photo.sender === myRole ? 'you' : otherName;
 			const kindWord = photo.kind === 'drawing' ? 'Doodle' : 'Picture';
+			const when = tripDayLabel(Date.parse(photo.createdAt), nowMs);
 			tiles.push({
 				key: `m-${photo.seq}`,
 				date: photo.createdAt,
+				createdMs: Date.parse(photo.createdAt) || 0,
 				message: photo,
 				tripItem: null,
 				thumbUrl: photo.media?.thumbUrl ?? null,
@@ -192,16 +235,16 @@
 				unread: photo.sender !== myRole && !photo.readAt,
 				favorite: photo.favorite === true,
 				hasLocation: photo.location !== null,
-				ariaLabel: `${kindWord} from ${sender} on ${monthLabel(photo.createdAt)} at ${formatClock(photo.createdAt)}${photo.favorite ? ' · favorite' : ''}`
+				ariaLabel: `${kindWord} from ${sender} on ${when} at ${formatClock(photo.createdAt)}${photo.favorite ? ' · favorite' : ''}`
 			});
 		}
-		for (const item of displayedTripItems) {
+		for (const item of activeTripItems) {
 			const isVideo = isVideoMime(item.media.mime);
-			const month = monthLabel(item.takenAt ?? item.createdAt);
 			const when = item.takenAt ? `taken ${tripDayLabel(Date.parse(item.takenAt), nowMs)}` : 'date unknown';
 			tiles.push({
 				key: `t-${item.id}`,
 				date: item.takenAt ?? item.createdAt,
+				createdMs: Date.parse(item.createdAt) || 0,
 				message: null,
 				tripItem: item,
 				thumbUrl: item.media.thumbUrl,
@@ -210,19 +253,24 @@
 				unread: false,
 				favorite: item.favorite,
 				hasLocation: item.location !== null,
-				ariaLabel: `${isVideo ? 'Video' : 'Photo'} from trip ${item.tripTitle}, ${when} (${month})${item.favorite ? ' · favorite' : ''}`
+				ariaLabel: `${isVideo ? 'Video' : 'Photo'} from trip ${item.tripTitle}, ${when}${item.favorite ? ' · favorite' : ''}`
 			});
 		}
-		tiles.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
-		const groups: Array<{ label: string; items: TimelineTile[] }> = [];
-		for (const tile of tiles) {
-			const label = monthLabel(tile.date);
-			const last = groups[groups.length - 1];
-			if (last && last.label === label) last.items.push(tile);
-			else groups.push({ label, items: [tile] });
-		}
-		return groups;
+		tiles.sort((a, b) => {
+			const diff = (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0);
+			if (diff !== 0) return diff;
+			const created = b.createdMs - a.createdMs;
+			if (created !== 0) return created;
+			return b.key.localeCompare(a.key);
+		});
+		return tiles;
 	});
+
+	/** The rendered window over `allTiles` (at most `timelineWindow` tiles) and its day sections. */
+	let win = $derived(clampSlideWindow(windowStart, allTiles.length, timelineWindow));
+	let visibleTiles = $derived(allTiles.slice(win.start, win.end));
+	let days = $derived(groupByDay(visibleTiles, (tile) => tile.date, nowMs));
+	let timelineCount = $derived(allTiles.length);
 
 	function openTile(tile: TimelineTile) {
 		if (tile.message) void openPhoto(tile.message);
@@ -251,18 +299,169 @@
 			?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
 	}
 
-	/** Trip photos & videos for the timeline (all trips, newest taken first). */
-	async function loadTripItems() {
-		if (!navigator.onLine || session.readOnly) return;
-		try {
-			const res = await api.get<TripHistoryResponse>('/api/v1/history/trips');
-			tripItems = res.items;
-			if (tripItemDetail) {
-				tripItemDetail = res.items.find((item) => item.id === tripItemDetail?.id) ?? null;
-			}
-		} catch {
-			// keep what we have; retried on the next sync
+	// ---- stream order + newest-page refresh helpers -----------------------------------------
+	function compareTripDesc(a: TripHistoryItem, b: TripHistoryItem): number {
+		const aMs = Date.parse(a.takenAt ?? a.createdAt) || 0;
+		const bMs = Date.parse(b.takenAt ?? b.createdAt) || 0;
+		if (aMs !== bMs) return bMs - aMs;
+		const created = (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0);
+		if (created !== 0) return created;
+		return b.id.localeCompare(a.id);
+	}
+
+	function tripCursorFor(item: TripHistoryItem): string {
+		const sortMs = Date.parse(item.takenAt ?? item.createdAt);
+		const createdMs = Date.parse(item.createdAt);
+		return `${Number.isFinite(sortMs) ? sortMs : 0}:${Number.isFinite(createdMs) ? createdMs : 0}:${item.id}`;
+	}
+
+	function mergeNewestMessages(
+		existing: Message[],
+		fresh: Message[]
+	): { list: Message[]; keptOlder: number } {
+		const freshSeqs = new Set(fresh.map((photo) => photo.seq));
+		const last = fresh[fresh.length - 1];
+		const keptOlder = last
+			? existing.filter((photo) => !freshSeqs.has(photo.seq) && photo.seq < last.seq)
+			: [];
+		return { list: [...fresh, ...keptOlder], keptOlder: keptOlder.length };
+	}
+
+	function mergeNewestTrips(
+		existing: TripHistoryItem[],
+		fresh: TripHistoryItem[]
+	): { list: TripHistoryItem[]; keptOlder: number } {
+		const freshIds = new Set(fresh.map((item) => item.id));
+		const last = fresh[fresh.length - 1];
+		const keptOlder = last
+			? existing.filter((item) => !freshIds.has(item.id) && compareTripDesc(item, last) > 0)
+			: [];
+		return { list: [...fresh, ...keptOlder].sort(compareTripDesc), keptOlder: keptOlder.length };
+	}
+
+	async function refreshMessagesNewest(limit: number): Promise<void> {
+		const res = await api.get<PhotoHistoryResponse>(`/api/v1/history/photos?limit=${limit}`);
+		const merged = mergeNewestMessages(photos, res.photos);
+		photos = merged.list;
+		hasMore = merged.keptOlder > 0 ? hasMore : res.hasMore;
+	}
+
+	async function refreshFavoritesNewest(limit: number): Promise<void> {
+		if (!favoritesOnly) return;
+		const res = await api.get<PhotoHistoryResponse>(`/api/v1/history/photos?limit=${limit}&favorite=1`);
+		const merged = mergeNewestMessages(favoritePhotos, res.photos);
+		favoritePhotos = merged.list;
+		favoriteHasMore = merged.keptOlder > 0 ? favoriteHasMore : res.hasMore;
+	}
+
+	async function refreshTripItemsNewest(favorites: boolean, limit: number): Promise<void> {
+		const res = await api.get<TripHistoryResponse>(
+			`/api/v1/history/trips?limit=${limit}${favorites ? '&favorite=1' : ''}`
+		);
+		if (favorites) {
+			const merged = mergeNewestTrips(favoriteTripItems, res.items);
+			favoriteTripItems = merged.list;
+			favoriteTripHasMore = merged.keptOlder > 0 ? favoriteTripHasMore : res.hasMore;
+			favoriteTripCursor =
+				favoriteTripHasMore && merged.list.length > 0
+					? tripCursorFor(merged.list[merged.list.length - 1])
+					: null;
+		} else {
+			const merged = mergeNewestTrips(tripItems, res.items);
+			tripItems = merged.list;
+			tripHasMore = merged.keptOlder > 0 ? tripHasMore : res.hasMore;
+			tripCursor =
+				tripHasMore && merged.list.length > 0
+					? tripCursorFor(merged.list[merged.list.length - 1])
+					: null;
 		}
+	}
+
+	/** Load one more page (step tiles) from each active stream that still has older items. */
+	async function fetchOlderForActive(): Promise<void> {
+		if (offlineMode || !navigator.onLine || session.readOnly) return;
+		const limit = Math.max(1, timelineStep);
+		const jobs: Array<Promise<void>> = [];
+
+		if (activeMessageHasMore) {
+			if (favoritesOnly) {
+				const oldest = favoritePhotos[favoritePhotos.length - 1]?.seq;
+				if (oldest !== undefined) {
+					jobs.push(
+						(async () => {
+							const res = await api.get<PhotoHistoryResponse>(
+								`/api/v1/history/photos?before=${oldest}&limit=${limit}&favorite=1`
+							);
+							const have = new Set(favoritePhotos.map((photo) => photo.seq));
+							favoritePhotos = [
+								...favoritePhotos,
+								...res.photos.filter((photo) => !have.has(photo.seq))
+							];
+							favoriteHasMore = res.hasMore;
+						})()
+					);
+				}
+			} else {
+				const oldest = photos[photos.length - 1]?.seq;
+				if (oldest !== undefined) {
+					jobs.push(
+						(async () => {
+							const res = await api.get<PhotoHistoryResponse>(
+								`/api/v1/history/photos?before=${oldest}&limit=${limit}`
+							);
+							const have = new Set(photos.map((photo) => photo.seq));
+							photos = [...photos, ...res.photos.filter((photo) => !have.has(photo.seq))];
+							hasMore = res.hasMore;
+						})()
+					);
+				}
+			}
+		}
+
+		if (activeTripHasMore) {
+			if (favoritesOnly) {
+				const cursor = favoriteTripCursor;
+				if (cursor) {
+					jobs.push(
+						(async () => {
+							const res = await api.get<TripHistoryResponse>(
+								`/api/v1/history/trips?before=${encodeURIComponent(cursor)}&limit=${limit}&favorite=1`
+							);
+							const have = new Set(favoriteTripItems.map((item) => item.id));
+							favoriteTripItems = [
+								...favoriteTripItems,
+								...res.items.filter((item) => !have.has(item.id))
+							];
+							favoriteTripHasMore = res.hasMore;
+							favoriteTripCursor =
+								res.nextCursor ??
+								(favoriteTripItems.length > 0
+									? tripCursorFor(favoriteTripItems[favoriteTripItems.length - 1])
+									: null);
+						})()
+					);
+				}
+			} else {
+				const cursor = tripCursor;
+				if (cursor) {
+					jobs.push(
+						(async () => {
+							const res = await api.get<TripHistoryResponse>(
+								`/api/v1/history/trips?before=${encodeURIComponent(cursor)}&limit=${limit}`
+							);
+							const have = new Set(tripItems.map((item) => item.id));
+							tripItems = [...tripItems, ...res.items.filter((item) => !have.has(item.id))];
+							tripHasMore = res.hasMore;
+							tripCursor =
+								res.nextCursor ??
+								(tripItems.length > 0 ? tripCursorFor(tripItems[tripItems.length - 1]) : null);
+						})()
+					);
+				}
+			}
+		}
+
+		await Promise.all(jobs);
 	}
 
 	async function load(initial = true) {
@@ -274,87 +473,135 @@
 			loading = false;
 			return;
 		}
-		if (includeTripItems) void loadTripItems();
 		try {
-			const res = await api.get<PhotoHistoryResponse>('/api/v1/history/photos?limit=100');
-			photos = res.photos;
-			hasMore = res.hasMore;
+			// First window: at most `timelineWindow` items (default 50) from each stream.
+			const limit = timelineWindow;
+			const [msgRes, tripRes, freshMe] = await Promise.all([
+				api.get<PhotoHistoryResponse>(`/api/v1/history/photos?limit=${limit}`),
+				includeTripItems
+					? api.get<TripHistoryResponse>(`/api/v1/history/trips?limit=${limit}`)
+					: Promise.resolve(null),
+				api.get<Me>('/api/v1/me')
+			]);
+			// Pick up the other person's name / accent colour (and keep our own config in sync).
+			session.setMe(freshMe);
+			photos = msgRes.photos;
+			hasMore = msgRes.hasMore;
+			if (tripRes) {
+				tripItems = tripRes.items;
+				tripHasMore = tripRes.hasMore;
+				tripCursor =
+					tripHasMore && tripItems.length > 0
+						? (tripRes.nextCursor ?? tripCursorFor(tripItems[tripItems.length - 1]))
+						: null;
+			}
+			windowStart = 0;
 			nowMs = Date.now();
 			loadError = null;
+			if (view === 'map') void ensureMapPhotos();
 		} catch (err) {
-			if (initial) loadError = errorMessage(err, "Couldn't load the picture history.");
+			if (initial && photos.length === 0) {
+				loadError = errorMessage(err, "Couldn't load the picture history.");
+			}
 		} finally {
 			loading = false;
 		}
 	}
 
-	/** Refresh the favorites list's newest page (when the timeline is filtered to favorites). */
-	async function syncFavorites() {
-		if (!favoritesOnly || !navigator.onLine || session.readOnly || offlineMode) return;
+	/** When the Map tab is opened: top up the message list to the newest 100 (like before). */
+	async function ensureMapPhotos() {
+		if (offlineMode || !navigator.onLine || session.readOnly || mapLoadingMore) return;
+		if (photos.length >= 100 || !hasMore) return;
+		mapLoadingMore = true;
 		try {
-			const res = await api.get<PhotoHistoryResponse>('/api/v1/history/photos?limit=100&favorite=1');
-			const newestSeqs = new Set(res.photos.map((photo) => photo.seq));
-			const lowerThanPage = res.photos.length > 0 ? res.photos[res.photos.length - 1].seq : null;
-			const keptOlder = favoritePhotos.filter(
-				(photo) => !newestSeqs.has(photo.seq) && (lowerThanPage === null || photo.seq < lowerThanPage)
-			);
-			favoritePhotos = [...res.photos, ...keptOlder];
-			favoriteHasMore = keptOlder.length > 0 ? favoriteHasMore : res.hasMore;
+			const oldest = photos[photos.length - 1]?.seq;
+			if (oldest === undefined) return;
+			const res = await api.get<PhotoHistoryResponse>(`/api/v1/history/photos?before=${oldest}&limit=100`);
+			const have = new Set(photos.map((photo) => photo.seq));
+			photos = [...photos, ...res.photos.filter((photo) => !have.has(photo.seq))];
+			hasMore = res.hasMore;
 		} catch {
-			// retried on the next poll
+			// keep what we have; the next sync retries
+		} finally {
+			mapLoadingMore = false;
 		}
 	}
 
-	/** Refresh the newest page while visible: picks up new pictures and read-state changes. */
+	/** Refresh the newest pages while visible: picks up new pictures, trip items and favorites. */
 	async function sync() {
 		if (!navigator.onLine || session.readOnly || offlineMode) return;
-		if (includeTripItems) void loadTripItems();
-		void syncFavorites();
-		try {
-			const res = await api.get<PhotoHistoryResponse>('/api/v1/history/photos?limit=100');
-			const newestSeqs = new Set(res.photos.map((photo) => photo.seq));
-			const lowerThanPage = res.photos.length > 0 ? res.photos[res.photos.length - 1].seq : null;
-			const keptOlder = photos.filter(
-				(photo) =>
-					!newestSeqs.has(photo.seq) && (lowerThanPage === null || photo.seq < lowerThanPage)
-			);
-			photos = [...res.photos, ...keptOlder];
-			// If older pages were already loaded, keep the existing "hasMore"; otherwise trust the server.
-			hasMore = keptOlder.length > 0 ? hasMore : res.hasMore;
-			nowMs = Date.now();
-			if (selectedSeq !== null && !photos.some((photo) => photo.seq === selectedSeq)) {
-				selectedSeq = null;
-			}
-			if (detail) {
-				const fresh = photos.find((photo) => photo.seq === detail?.seq);
-				if (fresh) detail = fresh;
-			}
-		} catch {
-			// retried on the next poll
+		const anchorKey = windowStart > 0 ? (allTiles[win.start]?.key ?? null) : null;
+		const limit = timelineWindow;
+		const jobs: Array<Promise<unknown>> = [];
+		if (favoritesOnly) jobs.push(refreshFavoritesNewest(limit));
+		else jobs.push(refreshMessagesNewest(limit));
+		if (includeTripItems) jobs.push(refreshTripItemsNewest(favoritesOnly, limit));
+		await Promise.allSettled(jobs);
+		nowMs = Date.now();
+		// Keep the same first visible tile in view when new items arrived above an older window.
+		if (anchorKey) {
+			const idx = allTiles.findIndex((tile) => tile.key === anchorKey);
+			if (idx >= 0) windowStart = idx;
+		}
+		windowStart = clampSlideWindow(windowStart, allTiles.length, timelineWindow).start;
+		if (selectedSeq !== null && !photos.some((photo) => photo.seq === selectedSeq)) {
+			selectedSeq = null;
+		}
+		if (detail) {
+			const fresh =
+				photos.find((photo) => photo.seq === detail?.seq) ??
+				favoritePhotos.find((photo) => photo.seq === detail?.seq);
+			if (fresh) detail = fresh;
+		}
+		if (tripItemDetail) {
+			const fresh = [...tripItems, ...favoriteTripItems].find((item) => item.id === tripItemDetail?.id);
+			if (fresh) tripItemDetail = fresh;
 		}
 	}
 
-	/** Toggle the timeline's Favorites filter (loads hearted pictures/drawings from the server). */
+	/** Toggle the timeline's Favorites filter (loads hearted items from the server, both streams). */
 	async function toggleFavoritesOnly() {
 		if (favoritesLoading) return;
 		if (favoritesOnly) {
 			favoritesOnly = false;
+			windowStart = 0;
 			return;
 		}
 		favoritesOnly = true;
+		windowStart = 0;
 		if (offlineMode || !navigator.onLine) {
 			favoritePhotos = photos.filter((photo) => photo.favorite === true);
 			favoriteHasMore = false;
+			favoriteTripItems = tripItems.filter((item) => item.favorite);
+			favoriteTripHasMore = false;
+			favoriteTripCursor = null;
 			return;
 		}
 		favoritesLoading = true;
 		favoritePhotos = [];
 		favoriteHasMore = false;
+		favoriteTripItems = [];
+		favoriteTripHasMore = false;
+		favoriteTripCursor = null;
+		const limit = timelineWindow;
 		try {
-			const res = await api.get<PhotoHistoryResponse>('/api/v1/history/photos?limit=100&favorite=1');
+			const [msgRes, tripRes] = await Promise.all([
+				api.get<PhotoHistoryResponse>(`/api/v1/history/photos?limit=${limit}&favorite=1`),
+				includeTripItems
+					? api.get<TripHistoryResponse>(`/api/v1/history/trips?limit=${limit}&favorite=1`)
+					: Promise.resolve(null)
+			]);
 			if (!favoritesOnly) return;
-			favoritePhotos = res.photos;
-			favoriteHasMore = res.hasMore;
+			favoritePhotos = msgRes.photos;
+			favoriteHasMore = msgRes.hasMore;
+			if (tripRes) {
+				favoriteTripItems = tripRes.items;
+				favoriteTripHasMore = tripRes.hasMore;
+				favoriteTripCursor =
+					tripRes.hasMore && favoriteTripItems.length > 0
+						? (tripRes.nextCursor ?? tripCursorFor(favoriteTripItems[favoriteTripItems.length - 1]))
+						: null;
+			}
 		} catch (err) {
 			toasts.show(errorMessage(err, "Couldn't load favorites."), 'error');
 			favoritesOnly = false;
@@ -404,6 +651,12 @@
 			);
 			const next: TripHistoryItem = { ...item, ...res.image };
 			tripItems = tripItems.map((entry) => (entry.id === next.id ? next : entry));
+			if (next.favorite) {
+				const without = favoriteTripItems.filter((entry) => entry.id !== next.id);
+				favoriteTripItems = [next, ...without].sort(compareTripDesc);
+			} else {
+				favoriteTripItems = favoriteTripItems.filter((entry) => entry.id !== next.id);
+			}
 			if (tripItemDetail?.id === next.id) tripItemDetail = next;
 		} catch (err) {
 			toasts.show(errorMessage(err, "Couldn't update that favorite."), 'error');
@@ -412,37 +665,98 @@
 		}
 	}
 
-	async function loadOlder() {
-		if (loadingOlder || !timelineHasMore || !navigator.onLine || offlineMode) return;
-		if (favoritesOnly) {
-			const oldest = favoritePhotos[favoritePhotos.length - 1]?.seq;
-			if (!oldest) return;
-			loadingOlder = true;
-			try {
-				const res = await api.get<PhotoHistoryResponse>(
-					`/api/v1/history/photos?before=${oldest}&limit=100&favorite=1`
-				);
-				favoritePhotos = [...favoritePhotos, ...res.photos];
-				favoriteHasMore = res.hasMore;
-			} catch (err) {
-				toasts.show(errorMessage(err, "Couldn't load older favorites."), 'error');
-			} finally {
-				loadingOlder = false;
-			}
-			return;
+	// ---- sliding window over the merged timeline (scroll down = older, scroll up = newer) ------
+
+	function captureAnchor(): { key: string; top: number } | null {
+		if (!timelineEl) return null;
+		for (const el of timelineEl.querySelectorAll<HTMLElement>('[data-timeline-key]')) {
+			const rect = el.getBoundingClientRect();
+			if (rect.bottom > 0) return { key: el.dataset.timelineKey ?? '', top: rect.top };
 		}
-		const oldest = photos[photos.length - 1]?.seq;
-		if (!oldest) return;
+		return null;
+	}
+
+	async function restoreAnchor(anchor: { key: string; top: number } | null): Promise<void> {
+		if (!anchor || !timelineEl) return;
+		await tick();
+		const next = timelineEl.querySelector<HTMLElement>(
+			`[data-timeline-key="${anchor.key.replace(/["\\]/g, '\\$&')}"]`
+		);
+		if (next) window.scrollBy(0, next.getBoundingClientRect().top - anchor.top);
+	}
+
+	function clampTimelineWindow(): void {
+		const clamped = clampSlideWindow(windowStart, allTiles.length, timelineWindow).start;
+		if (clamped !== windowStart) windowStart = clamped;
+	}
+
+	/**
+	 * Scroll down at the bottom: make sure the next `step` older items are loaded (fetching from
+	 * the server when needed), then render them and unload the top `step` — keeping the visible
+	 * tiles anchored so the page doesn't jump.
+	 */
+	async function slideDownTimeline(): Promise<void> {
+		if (sliding || loadingOlder) return;
+		sliding = true;
 		loadingOlder = true;
 		try {
-			const res = await api.get<PhotoHistoryResponse>(`/api/v1/history/photos?before=${oldest}&limit=100`);
-			photos = [...photos, ...res.photos];
-			hasMore = res.hasMore;
+			if (win.end >= allTiles.length && activeHasMore) {
+				await fetchOlderForActive();
+			}
+			const current = clampSlideWindow(windowStart, allTiles.length, timelineWindow);
+			if (current.end >= allTiles.length || current.end - current.start <= 0) return;
+			const anchor = captureAnchor();
+			windowStart = slideWindowDown(current, allTiles.length, timelineStep, timelineWindow).start;
+			await restoreAnchor(anchor);
 		} catch (err) {
-			toasts.show(errorMessage(err, "Couldn't load older pictures."), 'error');
+			toasts.show(errorMessage(err, "Couldn't load older memories."), 'error');
 		} finally {
+			sliding = false;
 			loadingOlder = false;
 		}
+	}
+
+	/** Scroll up at the top: bring back the previous `step` newer tiles and unload the bottom. */
+	async function slideUpTimeline(): Promise<void> {
+		if (sliding || loadingOlder) return;
+		const current = clampSlideWindow(windowStart, allTiles.length, timelineWindow);
+		if (current.start <= 0) return;
+		sliding = true;
+		try {
+			const anchor = captureAnchor();
+			windowStart = slideWindowUp(current, allTiles.length, timelineStep, timelineWindow).start;
+			await restoreAnchor(anchor);
+		} finally {
+			sliding = false;
+		}
+	}
+
+	function onTimelineScroll(): void {
+		if (rafId) return;
+		rafId = requestAnimationFrame(() => {
+			rafId = 0;
+			const y = window.scrollY;
+			const dy = y - lastScrollY;
+			lastScrollY = y;
+			if (dy > 2) {
+				armedDown = true;
+				armedUp = false;
+			} else if (dy < -2) {
+				armedUp = true;
+				armedDown = false;
+			}
+			if (view !== 'timeline' || detail || tripItemDetail || createOpen || loading) return;
+			const doc = document.documentElement;
+			const atBottom = y + window.innerHeight >= doc.scrollHeight - 160;
+			const atTop = y <= 140;
+			if (atBottom && armedDown && !sliding && (win.end < allTiles.length || activeHasMore)) {
+				armedDown = false;
+				void slideDownTimeline();
+			} else if (atTop && armedUp && !sliding && win.start > 0) {
+				armedUp = false;
+				void slideUpTimeline();
+			}
+		});
 	}
 
 	async function openPhoto(photo: Message) {
@@ -478,6 +792,7 @@
 			if (selectedSeq === message.seq) selectedSeq = null;
 			toasts.show('Deleted');
 			detail = null;
+			clampTimelineWindow();
 		} catch (err) {
 			toasts.show(errorMessage(err, "Couldn't delete that picture."), 'error');
 		} finally {
@@ -492,6 +807,8 @@
 			if (view === 'trips') void loadTrips(false);
 		};
 		window.addEventListener('online', onOnline);
+		window.addEventListener('scroll', onTimelineScroll, { passive: true });
+		lastScrollY = window.scrollY;
 		const poller = createVisiblePoller(() => {
 			void sync();
 			if (view === 'trips') void loadTrips(false);
@@ -500,12 +817,15 @@
 		void (async () => {
 			if (view === 'trips') void loadTrips(true);
 			await load(true);
+			lastScrollY = window.scrollY;
 			poller.start();
 		})();
 		return () => {
 			poller.stop();
 			clearInterval(ticker);
+			if (rafId) cancelAnimationFrame(rafId);
 			window.removeEventListener('online', onOnline);
+			window.removeEventListener('scroll', onTimelineScroll);
 		};
 	});
 </script>
@@ -524,7 +844,7 @@
 			{#if view === 'trips'}
 				{trips.length} trip{trips.length === 1 ? '' : 's'}
 			{:else if view === 'timeline'}
-				{timelineCount}{timelineHasMore ? '+' : ''} {timelineCount === 1 ? 'memory' : 'memories'}
+				{timelineCount}{activeHasMore ? '+' : ''} {timelineCount === 1 ? 'memory' : 'memories'}
 			{:else}
 				{photos.length}{hasMore ? '+' : ''} {photos.length === 1 ? 'memory' : 'memories'}
 			{/if}
@@ -534,10 +854,10 @@
 		{#if view === 'trips'}
 			Trips you've taken — on your own or together — each with its own photo &amp; video wall, notes and map.
 		{:else if includeTripItems}
-			Every picture and doodle you send each other — plus the photos and videos from your trips — grouped by month.
+			Every picture and doodle you send each other — plus the photos and videos from your trips — grouped by day.
 			Pictures with a saved location are pinned on a map too.
 		{:else}
-			Every picture and doodle you send each other, grouped by month — pictures with a saved location are
+			Every picture and doodle you send each other, grouped by day — pictures with a saved location are
 			pinned on a map too.
 		{/if}
 	</p>
@@ -735,7 +1055,7 @@
 				{/if}
 			</div>
 		{/if}
-		{#if months.length === 0}
+		{#if allTiles.length === 0 && !loadingOlder}
 			{#if favoritesOnly}
 				<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
 					<Pip size={116} pose="happy" soft />
@@ -762,14 +1082,25 @@
 				</div>
 			{/if}
 		{:else}
-			<div class="mt-3">
-				{#each months as month (month.label)}
-					<section class="mt-6 first:mt-0" aria-label={month.label}>
-						<h3 class="eyebrow mb-2.5 px-1">{month.label}</h3>
+			<div class="mt-3" bind:this={timelineEl}>
+				{#if allTiles.length > timelineWindow}
+					<p
+						class="mt-3 text-center text-[11px] leading-relaxed text-[var(--ink-soft)]"
+						role="status"
+						aria-live="polite"
+					>
+						Showing {win.start + 1}–{win.end} of {allTiles.length}{activeHasMore ? '+' : ''} · scroll for the next
+						{timelineStep} (the top {timelineStep} unload)
+					</p>
+				{/if}
+				{#each days as day (day.key)}
+					<section class="mt-6 first:mt-0" aria-label={day.label}>
+						<h3 class="eyebrow mb-2.5 px-1">{day.label}</h3>
 						<div class="grid grid-cols-3 gap-2 min-[520px]:grid-cols-4">
-							{#each month.items as tile (tile.key)}
+							{#each day.items as tile (tile.key)}
 								<button
 									type="button"
+									data-timeline-key={tile.key}
 									onclick={() => openTile(tile)}
 									class="relative aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
 									aria-label={tile.ariaLabel}
@@ -824,9 +1155,14 @@
 						</div>
 					</section>
 				{/each}
-				{#if timelineHasMore && !offlineMode}
-					<button type="button" class="btn btn-sm btn-block mt-5" disabled={loadingOlder} onclick={loadOlder}>
-						{loadingOlder ? 'Loading…' : 'Load older'}
+				{#if (win.end < allTiles.length || (activeHasMore && !offlineMode)) && !offlineMode}
+					<button
+						type="button"
+						class="btn btn-sm btn-block mt-5"
+						disabled={loadingOlder || sliding}
+						onclick={() => void slideDownTimeline()}
+					>
+						{loadingOlder || sliding ? 'Loading…' : 'Show older'}
 					</button>
 				{/if}
 			</div>
@@ -914,6 +1250,7 @@
 			message={detail}
 			viewerRole={myRole}
 			{otherName}
+			senderColor={colorFor(detail.sender)}
 			canDelete={canDeleteDetail}
 			busy={deleting}
 			ondelete={deleteDetail}
@@ -938,7 +1275,12 @@
 				</span>
 				<div class="min-w-0">
 					<p class="truncate font-display text-lg leading-tight">{tripItemDetail.tripTitle}</p>
-					<p class="text-xs text-[var(--ink-soft)]">
+					<p class="flex items-center gap-1.5 text-xs text-[var(--ink-soft)]">
+						<span
+							class="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--pop-border)]"
+							style="background: {colorFor(tripItemDetail.addedBy)};"
+							aria-hidden="true"
+						></span>
 						from trip · {tripItemDetail.tripKind === 'duo' ? 'Duo' : 'Personal'} · added by {tripItemDetail.addedBy ===
 						myRole
 							? 'you'
@@ -1023,10 +1365,10 @@
 				</button>
 				<a
 					class="btn btn-sm"
-					href={tripItemDetail.media.fullUrl}
+					href={tripItemDetail.media.originalUrl}
 					download={`trip-${tripItemDetail.tripId}-${tripItemDetail.id}.${isVideoMime(tripItemDetail.media.mime)
 						? videoExtension(tripItemDetail.media.mime)
-						: 'webp'}`}
+						: imageExtension(tripItemDetail.media.mime)}`}
 					rel="noopener"
 				>
 					<Icon name="download" size={16} /> Save {mediaNoun(tripItemDetail.media.mime)}

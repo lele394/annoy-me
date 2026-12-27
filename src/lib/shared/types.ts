@@ -11,6 +11,8 @@ export interface User {
 	id: string;
 	role: Role;
 	displayName: string;
+	/** This person's chosen accent colour ("#rrggbb"); defaults to sky (owner) / coral (partner). */
+	accentColor: string;
 }
 
 export interface DeviceInfo {
@@ -28,8 +30,12 @@ export interface MeConfig {
 	historyMapLimit: number;
 	/** Per-user order of the trip photo wall: oldest first (default) or newest first. */
 	tripPhotoOrder: TripPhotoOrder;
-	/** Per-user setting: also list trip photos & videos in the History timeline (default off). */
+	/** Per-user setting: also list trip photos & videos in the History timeline (default ON). */
 	includeTripMediaInTimeline: boolean;
+	/** Per-user windowing: max tiles rendered at once in the timeline / trip walls (10–200, default 50). */
+	timelineWindow: number;
+	/** Per-user windowing: tiles loaded at the bottom and unloaded at the top per scroll (5–100, default 25). */
+	timelineStep: number;
 	maxTextLength: number;
 	maxCaptionLength: number;
 	maxUploadBytes: number;
@@ -47,6 +53,8 @@ export interface Me {
 	 */
 	partner: {
 		displayName: string;
+		/** The other person's accent colour ("#rrggbb"; their role default until they pick one). */
+		accentColor: string;
 		claimed: boolean;
 		invite: { id: string; expiresAt: string } | null;
 	} | null;
@@ -59,8 +67,18 @@ export interface MessageMedia {
 	height: number;
 	mime: string;
 	sizeBytes: number;
+	/** Small WebP tile (480 px long edge) — always WebP, also for videos (poster frame). */
 	thumbUrl: string;
+	/**
+	 * Display URL: pictures → WebP derivative (long edge ≤ 1200 px, built on the fly from the
+	 * stored JPEG); videos → original video stream with Range support.
+	 */
 	fullUrl: string;
+	/**
+	 * Stored original: the good-quality JPEG kept on the server for pictures (legacy rows: WebP),
+	 * or the original video file. Used by "Save image" / "Save video".
+	 */
+	originalUrl: string;
 }
 
 export type PhotoLocationSource = 'exif' | 'device';
@@ -99,9 +117,9 @@ export type TripKind = 'personal' | 'duo';
 export type TripPhotoOrder = 'oldest' | 'newest';
 
 /**
- * One item inside a trip — a photo (`media.mime` image/webp) or a video (`media.mime` video/mp4 |
- * video/quicktime | video/webm), linked to the trip. Videos show their poster frame as the thumb
- * and stream the original file from `fullUrl`.
+ * One item inside a trip — a photo (`media.mime` image/jpeg, or image/webp for older uploads) or a
+ * video (`media.mime` video/mp4 | video/quicktime | video/webm), linked to the trip. Videos show
+ * their poster frame as the thumb and stream the original file from `fullUrl`.
  */
 export interface TripImage {
 	id: string;
@@ -133,6 +151,10 @@ export interface TripHistoryItem extends TripImage {
 
 export interface TripHistoryResponse {
 	items: TripHistoryItem[];
+	/** True when more (older) trip media exists beyond this page. */
+	hasMore: boolean;
+	/** Pass as `before` to fetch the next older page (null when `hasMore` is false). */
+	nextCursor: string | null;
 }
 
 export interface TripSummary {

@@ -96,7 +96,19 @@ describe('install reset (backup + fresh state)', () => {
 			{ id: 'usr_partner', role: 'partner', display_name: 'Partner', claimed_at: null }
 		]);
 		expect(count('sharing_settings')).toBe(2);
-		expect(count('schema_migrations')).toBe(8);
+		expect(count('schema_migrations')).toBe(9);
+		// Fresh installs include trip media in the timeline and start with the 50 / 25 window.
+		const defaults = db()
+			.prepare('SELECT include_trip_media, timeline_window, timeline_step, accent_color FROM users')
+			.all() as Array<{
+			include_trip_media: number;
+			timeline_window: number;
+			timeline_step: number;
+			accent_color: string | null;
+		}>;
+		expect(defaults.every((row) => row.include_trip_media === 1)).toBe(true);
+		expect(defaults.every((row) => row.timeline_window === 50 && row.timeline_step === 25)).toBe(true);
+		expect(defaults.every((row) => row.accent_color === null)).toBe(true);
 		expect(fs.existsSync(config.uploadsDir)).toBe(true);
 		expect(fs.readdirSync(config.uploadsDir)).toEqual([]);
 
@@ -107,12 +119,22 @@ describe('install reset (backup + fresh state)', () => {
 
 		// --- and onboarding works again from scratch
 		const again = auth.registerFirstAccount({ displayName: 'Riley', deviceName: 'New phone' }, null);
-		expect(again.user).toEqual({ id: 'usr_owner', role: 'owner', displayName: 'Riley' });
+		expect(again.user).toEqual({
+			id: 'usr_owner',
+			role: 'owner',
+			displayName: 'Riley',
+			accentColor: '#6b9bff'
+		});
 		expect(again.invite.kind).toBe('person');
 		expect(install.getInstallState().firstAccountAvailable).toBe(false);
 		const againCode = again.invite.url.split('/join/')[1];
 		const joined = auth.redeemInvite({ code: againCode, deviceName: 'Second phone', displayName: 'Jules' }, null);
-		expect(joined.user).toEqual({ id: 'usr_partner', role: 'partner', displayName: 'Jules' });
+		expect(joined.user).toEqual({
+			id: 'usr_partner',
+			role: 'partner',
+			displayName: 'Jules',
+			accentColor: '#ff6b5c'
+		});
 
 		// A second reset never overwrites the first backup.
 		const secondReset = install.resetInstall();

@@ -52,6 +52,11 @@ const EnvSchema = z.object({
 	VAPID_PUBLIC_KEY: z.string().optional(),
 	VAPID_PRIVATE_KEY: z.string().optional(),
 	VAPID_SUBJECT: z.string().optional(),
+	// Media serving: pictures are stored as JPEG and served to the app as WebP derivatives built
+	// on the fly (long edge ≤ this) and cached on disk once an image is hit more than N times a day.
+	MEDIA_DERIVATIVE_MAX_EDGE: z.coerce.number().int().min(200).max(2560).default(1200),
+	MEDIA_CACHE_HITS_PER_DAY: z.coerce.number().int().min(0).max(1000).default(2),
+	MEDIA_CACHE_TTL_DAYS: z.coerce.number().min(0).max(3650).default(5),
 	LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info')
 });
 
@@ -63,9 +68,14 @@ export interface AppConfig {
 	origin: string;
 	dataDir: string;
 	uploadsDir: string;
+	/** On-disk derivative cache (`<DATA_DIR>/cache/media`) — never counted as uploads. */
+	cacheDir: string;
 	backupDir: string;
 	locationRetentionDays: number;
 	messageRetentionCount: number;
+	mediaDerivativeMaxEdge: number;
+	mediaCacheHitsPerDay: number;
+	mediaCacheTtlDays: number;
 	pushEnabled: boolean;
 	vapidPublicKey: string | null;
 	vapidPrivateKey: string | null;
@@ -119,9 +129,13 @@ function buildConfig(): AppConfig {
 		origin,
 		dataDir,
 		uploadsDir: path.join(dataDir, 'uploads'),
+		cacheDir: path.join(dataDir, 'cache', 'media'),
 		backupDir,
 		locationRetentionDays: env.LOCATION_RETENTION_DAYS,
 		messageRetentionCount: env.MESSAGE_RETENTION_COUNT,
+		mediaDerivativeMaxEdge: env.MEDIA_DERIVATIVE_MAX_EDGE,
+		mediaCacheHitsPerDay: env.MEDIA_CACHE_HITS_PER_DAY,
+		mediaCacheTtlDays: env.MEDIA_CACHE_TTL_DAYS,
 		pushEnabled,
 		vapidPublicKey: env.VAPID_PUBLIC_KEY ?? null,
 		vapidPrivateKey: env.VAPID_PRIVATE_KEY ?? null,

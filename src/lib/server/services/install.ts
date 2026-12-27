@@ -24,7 +24,7 @@ export function ensureInstallRows(
 ): void {
 	const now = Date.now();
 	const insertUser = database.prepare(
-		'INSERT OR IGNORE INTO users (id, role, display_name, created_at) VALUES (?, ?, ?, ?)'
+		'INSERT OR IGNORE INTO users (id, role, display_name, created_at, include_trip_media) VALUES (?, ?, ?, ?, 1)'
 	);
 	insertUser.run(
 		USER_IDS.owner,

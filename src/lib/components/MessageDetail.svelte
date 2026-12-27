@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Message, Role } from '#lib/shared/types.ts';
 	import { dayLabel, formatClock, formatCoords, kindLabel } from '#lib/client/format.ts';
+	import { imageExtension } from '#lib/shared/media.ts';
 	import Icon from './Icon.svelte';
 	import KindTile from './KindTile.svelte';
 
@@ -10,6 +11,8 @@
 		otherName: string;
 		canDelete?: boolean;
 		busy?: boolean;
+		/** The sender's chosen accent colour (dot next to their name). */
+		senderColor?: string;
 		ondelete?: (message: Message) => void;
 		/** Heart / unheart a picture or drawing (favorites are shared pair state). */
 		onfavorite?: (message: Message, favorite: boolean) => void | Promise<void>;
@@ -21,6 +24,7 @@
 		otherName,
 		canDelete = false,
 		busy = false,
+		senderColor = 'var(--sky)',
 		ondelete,
 		onfavorite
 	}: Props = $props();
@@ -55,7 +59,12 @@
 		<KindTile kind={message.kind} />
 		<div>
 			<p class="font-display text-lg leading-tight">{kindLabel(message.kind)}</p>
-			<p class="text-xs text-[var(--ink-soft)]">
+			<p class="flex items-center gap-1.5 text-xs text-[var(--ink-soft)]">
+				<span
+					class="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--pop-border)]"
+					style="background: {senderColor};"
+					aria-hidden="true"
+				></span>
 				from {senderName} · {dayLabel(message.createdAt)} · {formatClock(message.createdAt)}
 			</p>
 		</div>
@@ -147,8 +156,8 @@
 			{/if}
 			<a
 				class="btn btn-sm"
-				href={message.media.fullUrl}
-				download={`annoy-${message.seq}.webp`}
+				href={message.media.originalUrl}
+				download={`annoy-${message.seq}.${imageExtension(message.media.mime)}`}
 				rel="noopener"
 			>
 				<Icon name="download" size={16} /> Save image

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
@@ -11,7 +11,18 @@
 		readTripVideoMeta
 	} from '#lib/client/images.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
-	import { isVideoMime, mediaCountLabel, mediaNoun, videoExtension } from '#lib/shared/media.ts';
+	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
+	import {
+		duplicateHeadline,
+		duplicateUploaderNames,
+		parseDuplicateDetails
+	} from '#lib/shared/duplicates.ts';
+	import { imageExtension, isVideoMime, mediaCountLabel, mediaNoun, videoExtension } from '#lib/shared/media.ts';
+	import {
+		clampSlideWindow,
+		slideWindowDown,
+		slideWindowUp
+	} from '#lib/shared/window.ts';
 	import { formatClock, formatCoords } from '#lib/client/format.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
@@ -26,8 +37,14 @@
 
 	let me = $derived(session.me);
 	let myRole = $derived<Role>(me?.user.role ?? 'owner');
+	let otherRole = $derived<Role>(myRole === 'owner' ? 'partner' : 'owner');
 	let otherName = $derived(me?.partner && me.partner.claimed ? me.partner.displayName : 'your person');
 	let tripId = $derived(page.params.id ?? '');
+	// Each person's chosen colour (Settings → Your color); defaults: owner sky, partner coral.
+	let myColor = $derived(resolveAccentColor(myRole, me?.user.accentColor));
+	let otherColor = $derived(
+		me?.partner?.accentColor ?? resolveAccentColor(otherRole, DEFAULT_ACCENTS[otherRole])
+	);
 
 	let trip = $state<TripDetail | null>(null);
 	let loading = $state(true);
@@ -54,6 +71,11 @@
 	let uploading = $state(false);
 	let uploadDone = $state(0);
 	let uploadTotal = $state(0);
+	/** Popup after a batch: duplicate pictures that were skipped, and who already uploaded them. */
+	let duplicatePopup = $state<{
+		count: number;
+		uploaders: Array<{ name: string; count: number }>;
+	} | null>(null);
 
 	let locatedImages = $derived(trip ? trip.images.filter((image) => image.location !== null) : []);
 	/** Photos without GPS info in the file — listed as a count, never pinned on the map. */
@@ -65,9 +87,102 @@
 
 	/** Photos grouped by the day they were taken (from each image's own date), in the chosen order. */
 	let days = $derived(groupTripImagesByDay(trip?.images ?? [], photoOrder, nowMs));
+	/** Same items as a flat list in display order (index 0 = top of the wall). */
+	let orderedImages = $derived(days.flatMap((day) => day.items));
+
+	// ---- sliding window: at most `timelineWindow` tiles in the DOM (50 default); scrolling to the
+	// bottom renders the next `timelineStep` (25) and unloads the top 25 (in the wall's own order).
+	let windowSize = $derived(me?.config.timelineWindow ?? LIMITS.timelineWindowDefault);
+	let stepSize = $derived(me?.config.timelineStep ?? LIMITS.timelineStepDefault);
+	let winStart = $state(0);
+	let win = $derived(clampSlideWindow(winStart, orderedImages.length, windowSize));
+	let visibleImages = $derived(orderedImages.slice(win.start, win.end));
+	let visibleDays = $derived(groupTripImagesByDay(visibleImages, photoOrder, nowMs));
+	let sliding = $state(false);
+	let wallEl = $state<HTMLDivElement | undefined>(undefined);
+	let rafId = 0;
+	let lastScrollY = 0;
+	let armedDown = true;
+	let armedUp = true;
+
+	function colorFor(role: Role): string {
+		return role === myRole ? myColor : otherColor;
+	}
 
 	function isVideo(image: TripImage): boolean {
 		return isVideoMime(image.media.mime);
+	}
+
+	function windowAnchor(): { key: string; top: number } | null {
+		if (!wallEl) return null;
+		const elements = wallEl.querySelectorAll<HTMLElement>('[data-trip-key]');
+		for (const el of elements) {
+			const rect = el.getBoundingClientRect();
+			if (rect.bottom > 0) return { key: el.dataset.tripKey ?? '', top: rect.top };
+		}
+		return null;
+	}
+
+	async function restoreAnchor(anchor: { key: string; top: number } | null): Promise<void> {
+		if (!anchor || !wallEl) return;
+		await tick();
+		const next = wallEl.querySelector<HTMLElement>(
+			`[data-trip-key="${anchor.key.replace(/["\\]/g, '\\$&')}"]`
+		);
+		if (next) window.scrollBy(0, next.getBoundingClientRect().top - anchor.top);
+	}
+
+	async function slideDown(): Promise<void> {
+		if (sliding || win.end >= orderedImages.length) return;
+		sliding = true;
+		try {
+			const anchor = windowAnchor();
+			winStart = slideWindowDown(win, orderedImages.length, stepSize, windowSize).start;
+			await restoreAnchor(anchor);
+		} finally {
+			sliding = false;
+		}
+	}
+
+	async function slideUp(): Promise<void> {
+		if (sliding || win.start <= 0) return;
+		sliding = true;
+		try {
+			const anchor = windowAnchor();
+			winStart = slideWindowUp(win, orderedImages.length, stepSize, windowSize).start;
+			await restoreAnchor(anchor);
+		} finally {
+			sliding = false;
+		}
+	}
+
+	function onWallScroll(): void {
+		if (rafId) return;
+		rafId = requestAnimationFrame(() => {
+			rafId = 0;
+			const y = window.scrollY;
+			const dy = y - lastScrollY;
+			lastScrollY = y;
+			if (dy > 2) {
+				armedDown = true;
+				armedUp = false;
+			} else if (dy < -2) {
+				armedUp = true;
+				armedDown = false;
+			}
+			// Don't shift the wall behind an open sheet or while uploading.
+			if (viewer || clusterImages || editOpen || uploading) return;
+			const doc = document.documentElement;
+			const atBottom = y + window.innerHeight >= doc.scrollHeight - 160;
+			const atTop = y <= 140;
+			if (atBottom && armedDown && !sliding && win.end < orderedImages.length) {
+				armedDown = false;
+				void slideDown();
+			} else if (atTop && armedUp && !sliding && win.start > 0) {
+				armedUp = false;
+				void slideUp();
+			}
+		});
 	}
 
 	function lowerNameOf(role: Role): string {
@@ -115,10 +230,22 @@
 		}
 		try {
 			const res = await api.get<{ trip: TripDetail }>(`/api/v1/trips/${encodeURIComponent(tripId)}`);
+			// Only anchor when the window was scrolled away from the top (at the top, new items should show).
+			const anchorId =
+				trip && trip.id === res.trip.id && win.start > 0 ? (orderedImages[win.start]?.id ?? null) : null;
 			trip = res.trip;
 			notFound = false;
 			loadError = null;
 			nowMs = Date.now();
+			// Keep the visible window on the same first photo when items were added/removed elsewhere.
+			const nextOrdered = groupTripImagesByDay(res.trip.images, photoOrder, nowMs).flatMap(
+				(day) => day.items
+			);
+			if (anchorId) {
+				const idx = nextOrdered.findIndex((image) => image.id === anchorId);
+				if (idx >= 0) winStart = idx;
+			}
+			winStart = clampSlideWindow(winStart, nextOrdered.length, windowSize).start;
 			// Keep an open photo sheet in sync (or close it if the photo was deleted elsewhere).
 			if (viewer) viewer = res.trip.images.find((image) => image.id === viewer?.id) ?? null;
 			if (clusterImages) {
@@ -141,6 +268,8 @@
 	onMount(() => {
 		const onOnline = () => void load(!trip);
 		window.addEventListener('online', onOnline);
+		window.addEventListener('scroll', onWallScroll, { passive: true });
+		lastScrollY = window.scrollY;
 		const poller = createVisiblePoller(() => void load(false), 30_000);
 		const ticker = window.setInterval(() => (nowMs = Date.now()), 15_000);
 		void (async () => {
@@ -150,7 +279,9 @@
 		return () => {
 			poller.stop();
 			clearInterval(ticker);
+			if (rafId) cancelAnimationFrame(rafId);
 			window.removeEventListener('online', onOnline);
+			window.removeEventListener('scroll', onWallScroll);
 		};
 	});
 
@@ -224,6 +355,8 @@
 		let added = 0;
 		let addedVideos = 0;
 		let failed = 0;
+		let duplicates = 0;
+		const duplicateCounts = new Map<string, number>();
 		let firstError = '';
 		try {
 			for (const file of files) {
@@ -275,8 +408,19 @@
 					await api.post<{ image: TripImage }>(`/api/v1/trips/${tripRef}/images`, payload);
 					added += 1;
 				} catch (err) {
-					failed += 1;
-					if (failed === 1) firstError = errorMessage(err, "Couldn't add that file.");
+					if (err instanceof ApiError && err.code === 'duplicate_media') {
+						// Same picture already uploaded (by either person): skip it and remember who did.
+						duplicates += 1;
+						const details = parseDuplicateDetails(err.details);
+						if (details) {
+							for (const name of duplicateUploaderNames(details, myRole)) {
+								duplicateCounts.set(name, (duplicateCounts.get(name) ?? 0) + 1);
+							}
+						}
+					} else {
+						failed += 1;
+						if (failed === 1) firstError = errorMessage(err, "Couldn't add that file.");
+					}
 				} finally {
 					uploadDone += 1;
 				}
@@ -285,6 +429,14 @@
 			uploading = false;
 		}
 		if (added > 0) await load(false);
+		if (duplicates > 0) {
+			duplicatePopup = {
+				count: duplicates,
+				uploaders: [...duplicateCounts.entries()]
+					.map(([name, count]) => ({ name, count }))
+					.sort((a, b) => b.count - a.count)
+			};
+		}
 		const addedPhotos = added - addedVideos;
 		const addedLabel =
 			added === 1
@@ -296,10 +448,15 @@
 					: addedPhotos === 0
 						? `${added} videos added`
 						: `${added} photos & videos added`;
-		if (added > 0 && failed === 0) {
+		if (added > 0 && failed === 0 && duplicates === 0) {
 			toasts.show(addedLabel, 'success');
 		} else if (added > 0 && failed > 0) {
-			toasts.show(`Added ${added} — ${failed} failed`, 'error');
+			toasts.show(
+				`Added ${added} — ${failed} failed${duplicates > 0 ? `, ${duplicates} duplicate${duplicates === 1 ? '' : 's'} skipped` : ''}`,
+				'error'
+			);
+		} else if (added > 0 && duplicates > 0) {
+			toasts.show(`${addedLabel} — ${duplicates} duplicate${duplicates === 1 ? '' : 's'} skipped`, 'success');
 		} else if (failed > 0) {
 			toasts.show(firstError || "Couldn't add those files.", 'error');
 		}
@@ -595,13 +752,25 @@
 					</p>
 				</div>
 			{:else}
-				{#each days as day (day.key)}
+				<div bind:this={wallEl}>
+				{#if orderedImages.length > windowSize}
+					<p
+						class="mt-3 text-center text-[11px] leading-relaxed text-[var(--ink-soft)]"
+						role="status"
+						aria-live="polite"
+					>
+						Showing {win.start + 1}–{win.end} of {orderedImages.length} · scroll for the next {stepSize} (the top
+						{stepSize} unload)
+					</p>
+				{/if}
+				{#each visibleDays as day (day.key)}
 					<section class="mt-5" aria-label={day.label}>
 						<h3 class="eyebrow mb-2.5 px-1">{day.label}</h3>
 						<div class="grid grid-cols-3 gap-2 min-[520px]:grid-cols-4">
 							{#each day.items as image (image.id)}
 								<button
 									type="button"
+									data-trip-key={image.id}
 									onclick={() => (viewer = image)}
 									class="relative aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
 									aria-label={`Open ${mediaNoun(image.media.mime)} taken ${takenLabel(image)} — added by ${lowerNameOf(image.addedBy)}`}
@@ -626,9 +795,8 @@
 									{/if}
 									{#if trip.kind === 'duo'}
 										<span
-											class="absolute right-1.5 top-1.5 h-3 w-3 rounded-full border-2 border-[var(--pop-border)] {image.addedBy === myRole
-												? 'bg-[var(--sky)]'
-												: 'bg-[var(--coral)]'}"
+											class="absolute right-1.5 top-1.5 h-3 w-3 rounded-full border-2 border-[var(--pop-border)]"
+											style="background: {colorFor(image.addedBy)};"
 											title={`Added by ${lowerNameOf(image.addedBy)}`}
 										></span>
 									{/if}
@@ -645,6 +813,7 @@
 						</div>
 					</section>
 				{/each}
+				</div>
 			{/if}
 		</section>
 
@@ -772,7 +941,14 @@
 				</span>
 				<div class="min-w-0">
 					<p class="truncate font-display text-lg leading-tight">{trip.title}</p>
-					<p class="text-xs text-[var(--ink-soft)]">added by {lowerNameOf(viewer.addedBy)}</p>
+					<p class="flex items-center gap-1.5 text-xs text-[var(--ink-soft)]">
+						<span
+							class="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--pop-border)]"
+							style="background: {colorFor(viewer.addedBy)};"
+							aria-hidden="true"
+						></span>
+						added by {lowerNameOf(viewer.addedBy)}
+					</p>
 					<p class="text-xs text-[var(--ink-soft)]">
 						{#if viewer.takenAt}
 							Taken {takenFull(viewer)}
@@ -855,8 +1031,8 @@
 				</button>
 				<a
 					class="btn btn-sm"
-					href={viewer.media.fullUrl}
-					download={`trip-${trip.id}-${viewer.id}.${isVideo(viewer) ? videoExtension(viewer.media.mime) : 'webp'}`}
+					href={viewer.media.originalUrl}
+					download={`trip-${trip.id}-${viewer.id}.${isVideo(viewer) ? videoExtension(viewer.media.mime) : imageExtension(viewer.media.mime)}`}
 					rel="noopener"
 				>
 					<Icon name="download" size={16} /> Save {mediaNoun(viewer.media.mime)}
@@ -878,6 +1054,43 @@
 					</button>
 				</div>
 			{/if}
+		</div>
+	{/if}
+</Sheet>
+
+<!-- Duplicate images found during an upload batch -->
+<Sheet
+	open={duplicatePopup !== null}
+	title={duplicatePopup?.count === 1 ? 'Duplicate image skipped' : 'Duplicate images skipped'}
+	onclose={() => (duplicatePopup = null)}
+>
+	{#if duplicatePopup}
+		<div class="space-y-3">
+			<div class="flex items-center gap-3">
+				<span
+					class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				>
+					<Icon name="copy" size={20} />
+				</span>
+				<p class="font-display text-[19px] leading-tight">{duplicateHeadline(duplicatePopup.count)}</p>
+			</div>
+			{#if duplicatePopup.uploaders.length > 0}
+				<ul class="space-y-1.5">
+					{#each duplicatePopup.uploaders as uploader (uploader.name)}
+						<li
+							class="flex items-center justify-between gap-3 rounded-[14px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-2.5 text-sm"
+						>
+							<span>Already uploaded by <span class="font-semibold">{uploader.name}</span></span>
+							<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">{uploader.count}</span>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+			<p class="text-xs leading-relaxed text-[var(--ink-soft)]">
+				The same picture{duplicatePopup.count === 1 ? ' is' : 's are'} already saved in your shared history or trips, so
+				{duplicatePopup.count === 1 ? 'it was' : 'they were'} not uploaded again.
+			</p>
+			<button type="button" class="btn btn-primary btn-block" onclick={() => (duplicatePopup = null)}>OK</button>
 		</div>
 	{/if}
 </Sheet>

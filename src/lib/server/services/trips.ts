@@ -394,13 +394,62 @@ interface TripHistoryRow extends TripImageRow {
 	trip_kind: TripKind;
 }
 
+export interface TripHistoryQuery {
+	/** Page size (1–200; default 50). */
+	limit?: number;
+	/** Cursor from the previous page's `nextCursor` (older items only). */
+	before?: string | null;
+	/** Only hearted trip media (the timeline's Favorites filter). */
+	favoritesOnly?: boolean;
+}
+
+export interface TripHistoryPage {
+	items: TripHistoryItem[];
+	hasMore: boolean;
+	/** Pass as `before` for the next older page; null when there are no more items. */
+	nextCursor: string | null;
+}
+
+/** Keyset cursor for the history list order: (taken_at ?? created_at) DESC, created_at DESC, id DESC. */
+export function tripHistoryCursor(item: Pick<TripImage, 'takenAt' | 'createdAt' | 'id'>): string {
+	const sortMs = Date.parse(item.takenAt ?? item.createdAt);
+	const createdMs = Date.parse(item.createdAt);
+	return `${Number.isFinite(sortMs) ? sortMs : 0}:${Number.isFinite(createdMs) ? createdMs : 0}:${item.id}`;
+}
+
+export function parseTripHistoryCursor(
+	raw: string
+): { sortMs: number; createdMs: number; id: string } | null {
+	const match = /^(\d{1,16}):(\d{1,16}):(timg_[A-Za-z0-9_-]{4,64})$/.exec(raw.trim());
+	if (!match) return null;
+	const sortMs = Number(match[1]);
+	const createdMs = Number(match[2]);
+	if (!Number.isSafeInteger(sortMs) || !Number.isSafeInteger(createdMs)) return null;
+	return { sortMs, createdMs, id: match[3] };
+}
+
 /**
- * Every photo and video added to any trip (both people's; all trips are visible to both), newest
- * first by the date it was taken (undated items fall back to when they were added), with the trip
- * title/kind and its favorite flag. Feeds the History timeline when the user's
- * `includeTripMediaInTimeline` setting is on. Capped at `limit` (default 500) newest items.
+ * One page of every photo and video added to any trip (all trips are visible to both people),
+ * newest first by the date it was taken (undated items fall back to when they were added), with
+ * the trip title/kind and its favorite flag. Feeds the History timeline when the user's
+ * `includeTripMediaInTimeline` setting is on. Keyset-paged with `before` (50 per page by default)
+ * so a huge trip archive never has to be sent in one response.
  */
-export function listTripMediaForHistory(limit = 500): TripHistoryItem[] {
+export function listTripMediaForHistoryPage(query: TripHistoryQuery = {}): TripHistoryPage {
+	const limit = Math.min(200, Math.max(1, Math.round(query.limit ?? 50)));
+	const favoritesOnly = query.favoritesOnly === true;
+	const favClause = favoritesOnly ? ' AND ti.favorited_at IS NOT NULL' : '';
+	let cursorClause = '';
+	let cursorParams: Array<number | string> = [];
+	if (query.before) {
+		const cursor = parseTripHistoryCursor(query.before);
+		if (!cursor) {
+			throw new ApiError(400, 'validation_error', 'before must be a cursor returned by this endpoint.');
+		}
+		cursorClause = ` AND (COALESCE(ti.taken_at, ti.created_at) < ?
+			OR (COALESCE(ti.taken_at, ti.created_at) = ? AND (ti.created_at < ? OR (ti.created_at = ? AND ti.id < ?))))`;
+		cursorParams = [cursor.sortMs, cursor.sortMs, cursor.createdMs, cursor.createdMs, cursor.id];
+	}
 	const rows = db()
 		.prepare(
 			`SELECT ti.id, ti.trip_id, ti.media_id, ti.added_by, u.role AS added_by_role,
@@ -409,15 +458,30 @@ export function listTripMediaForHistory(limit = 500): TripHistoryItem[] {
 			 FROM trip_images ti
 			 JOIN trips t ON t.id = ti.trip_id
 			 JOIN users u ON u.id = ti.added_by
-			 ORDER BY COALESCE(ti.taken_at, ti.created_at) DESC, ti.created_at DESC, ti.rowid DESC
+			 WHERE 1 = 1${favClause}${cursorClause}
+			 ORDER BY COALESCE(ti.taken_at, ti.created_at) DESC, ti.created_at DESC, ti.id DESC
 			 LIMIT ?`
 		)
-		.all(Math.min(2000, Math.max(1, Math.round(limit)))) as unknown as TripHistoryRow[];
-	return rows.map((row) => ({
+		.all(...cursorParams, limit + 1) as unknown as TripHistoryRow[];
+	const hasMore = rows.length > limit;
+	const items = rows.slice(0, limit).map((row) => ({
 		...rowToImage(row),
 		tripTitle: row.trip_title,
 		tripKind: row.trip_kind
 	}));
+	return {
+		items,
+		hasMore,
+		nextCursor: hasMore && items.length > 0 ? tripHistoryCursor(items[items.length - 1]) : null
+	};
+}
+
+/**
+ * Every photo and video added to any trip, newest taken first (capped at `limit`, default 500).
+ * Convenience wrapper around `listTripMediaForHistoryPage` for callers that want a plain list.
+ */
+export function listTripMediaForHistory(limit = 500): TripHistoryItem[] {
+	return listTripMediaForHistoryPage({ limit: Math.min(200, Math.max(1, Math.round(limit))) }).items;
 }
 
 /** Remove one photo from a trip (owner(s) only) and delete the file when nothing else uses it. */

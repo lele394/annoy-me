@@ -21,9 +21,17 @@ beforeAll(async () => {
 	partner = authFor('partner');
 });
 
+let pngSeed = 0;
+/** A fresh, unique PNG per call (upload dedup skips identical pictures). */
 async function tinyPng(): Promise<Buffer> {
+	pngSeed += 1;
 	return sharp({
-		create: { width: 64, height: 48, channels: 4, background: { r: 107, g: 155, b: 255, alpha: 1 } }
+		create: {
+			width: 64,
+			height: 48,
+			channels: 4,
+			background: { r: (pngSeed * 47 + 20) % 256, g: (pngSeed * 83 + 60) % 256, b: (pngSeed * 29 + 100) % 256, alpha: 1 }
+		}
 	})
 		.png()
 		.toBuffer();
@@ -455,7 +463,7 @@ describe('trips', () => {
 			tripTitle: 'Fav trip',
 			tripKind: 'personal',
 			favorite: true,
-			media: { mime: 'image/webp' },
+			media: { mime: 'image/jpeg' },
 			location: { lat: 48.85, lon: 2.35, accuracyM: null, source: 'exif' }
 		});
 		expect(b).toMatchObject({
@@ -474,6 +482,112 @@ describe('trips', () => {
 		// Unknown trip / image in another trip → 404.
 		expectApiError(() => trips.setTripImageFavorite(owner, 'trip_missing', img1.id, true), 404, 'not_found');
 		expectApiError(() => trips.setTripImageFavorite(owner, otherTrip.id, img1.id, true), 404, 'not_found');
+	});
+
+	it('pages trip media for the timeline with a keyset cursor and filters favorites', async () => {
+		const trip = trips.createTrip(owner, { title: 'Paged trip', kind: 'duo' });
+		const added: Array<{ id: string; takenAt: string }> = [];
+		// Six dated items with distinct taken dates, added in a shuffled order.
+		const dates = [
+			'2026-03-03T10:00:00.000Z',
+			'2026-03-01T10:00:00.000Z',
+			'2026-03-06T10:00:00.000Z',
+			'2026-03-02T10:00:00.000Z',
+			'2026-03-05T10:00:00.000Z',
+			'2026-03-04T10:00:00.000Z'
+		];
+		for (const takenAt of dates) {
+			const image = trips.addTripImage(owner, trip.id, { mediaId: await upload(OWNER), takenAt });
+			added.push({ id: image.id, takenAt });
+		}
+		// Heart two of them: March 2 and March 5.
+		const fav1 = added.find((item) => item.takenAt.startsWith('2026-03-02'))!;
+		const fav2 = added.find((item) => item.takenAt.startsWith('2026-03-05'))!;
+		trips.setTripImageFavorite(partner, trip.id, fav1.id, true);
+		trips.setTripImageFavorite(owner, trip.id, fav2.id, true);
+
+		// Walk every page (4 per page) using the keyset cursor: no overlaps, no gaps, newest first.
+		const walked: Array<{ id: string; takenAt: string | null; createdAt: string; fav: boolean }> = [];
+		let cursor: string | null = null;
+		let pages = 0;
+		let sawHasMore = false;
+		do {
+			const page = trips.listTripMediaForHistoryPage({ limit: 4, before: cursor });
+			pages += 1;
+			expect(page.items.length).toBeLessThanOrEqual(4);
+			if (page.nextCursor !== null) {
+				expect(page.hasMore).toBe(true);
+				expect(page.nextCursor).toBe(trips.tripHistoryCursor(page.items[page.items.length - 1]));
+				sawHasMore = true;
+			} else {
+				expect(page.hasMore).toBe(false);
+			}
+			walked.push(
+				...page.items.map((item) => ({
+					id: item.id,
+					takenAt: item.takenAt,
+					createdAt: item.createdAt,
+					fav: item.favorite
+				}))
+			);
+			cursor = page.nextCursor;
+		} while (cursor !== null && pages < 50);
+		expect(sawHasMore).toBe(true);
+		expect(cursor).toBeNull();
+		// Global order: newest (takenAt ?? createdAt) first, createdAt desc, id desc.
+		const keyOf = (item: { takenAt: string | null; createdAt: string; id: string }) => ({
+			sort: Date.parse(item.takenAt ?? item.createdAt),
+			created: Date.parse(item.createdAt),
+			id: item.id
+		});
+		for (let i = 1; i < walked.length; i += 1) {
+			const a = keyOf(walked[i - 1]);
+			const b = keyOf(walked[i]);
+			const ordered =
+				a.sort > b.sort ||
+				(a.sort === b.sort && a.created > b.created) ||
+				(a.sort === b.sort && a.created === b.created && a.id > b.id);
+			expect(ordered, `${i}: ${walked[i - 1].id} before ${walked[i].id}`).toBe(true);
+		}
+		expect(new Set(walked.map((item) => item.id)).size).toBe(walked.length);
+		// Our six items all appear, in descending taken order.
+		const ours = walked.filter((item) => added.some((entry) => entry.id === item.id));
+		expect(ours.map((item) => item.takenAt)).toEqual([
+			'2026-03-06T10:00:00.000Z',
+			'2026-03-05T10:00:00.000Z',
+			'2026-03-04T10:00:00.000Z',
+			'2026-03-03T10:00:00.000Z',
+			'2026-03-02T10:00:00.000Z',
+			'2026-03-01T10:00:00.000Z'
+		]);
+		expect(ours.filter((item) => item.fav).map((item) => item.id).sort()).toEqual(
+			[fav1.id, fav2.id].sort()
+		);
+
+		// Favorites filter: only the two hearted items, newest first, paged the same way.
+		const favPage1 = trips.listTripMediaForHistoryPage({ limit: 1, favoritesOnly: true });
+		expect(favPage1.items).toHaveLength(1);
+		expect(favPage1.items[0].id).toBe(fav2.id);
+		expect(favPage1.hasMore).toBe(true);
+		expect(favPage1.nextCursor).toBe(trips.tripHistoryCursor(favPage1.items[0]));
+		const favPage2 = trips.listTripMediaForHistoryPage({
+			limit: 1,
+			before: favPage1.nextCursor,
+			favoritesOnly: true
+		});
+		expect(favPage2.items.map((item) => item.id)).toEqual([fav1.id]);
+		expect(favPage2.hasMore).toBe(false);
+		expect(favPage2.nextCursor).toBeNull();
+		expect(favPage2.items[0].favorite).toBe(true);
+
+		// Wrapper still returns a plain newest-first list (default 50, cap 200).
+		expect(trips.listTripMediaForHistory(3)).toHaveLength(3);
+		// Invalid cursors are rejected with 400 validation_error.
+		expectApiError(
+			() => trips.listTripMediaForHistoryPage({ before: 'not-a-cursor' }),
+			400,
+			'validation_error'
+		);
 	});
 
 	it('rejects photos from other uploaders and photos already used in a message or another trip', async () => {

@@ -2,6 +2,8 @@
 	export interface MapLayer {
 		marker: LocationInfo | null;
 		theme: 'sky' | 'coral';
+		/** The person's chosen accent colour ("#rrggbb"); falls back to the theme colour. */
+		color?: string;
 		/** Marker title / accessibility label (e.g. "You" or the other person's name). */
 		label?: string;
 	}
@@ -94,7 +96,9 @@
 			if (spot.accuracyM && spot.accuracyM > 0 && spot.accuracyM < 25_000) {
 				features.push({
 					type: 'Feature',
-					properties: { color: kit?.LIVE_COLORS[layer.theme] ?? '#6b9bff' },
+					properties: {
+						color: layer.color ?? kit?.LIVE_COLORS[layer.theme] ?? '#6b9bff'
+					},
 					geometry: {
 						type: 'Polygon',
 						coordinates: [kit ? kit.circleRing(spot.lat, spot.lon, spot.accuracyM) : []]
@@ -125,12 +129,13 @@
 			themes.push(layer.theme);
 			const label = layer.label ?? (layer.theme === 'sky' ? 'You' : 'Other person');
 			const lngLat: [number, number] = [spot.lon, spot.lat];
+			const color = layer.color ?? kit.LIVE_COLORS[layer.theme];
 
 			// Small dot exactly on the coordinate, then the pin whose tip lands on that dot.
-			const dotEl = kit.createGroundDot(layer.theme);
+			const dotEl = kit.createGroundDot(color);
 			dotEl.style.pointerEvents = 'none';
 			const dot = new kit.Marker({ element: dotEl, anchor: 'center' }).setLngLat(lngLat).addTo(map);
-			const pin = new kit.Marker({ element: kit.createLivePin(layer.theme, label), anchor: 'bottom' })
+			const pin = new kit.Marker({ element: kit.createLivePin(color, label), anchor: 'bottom' })
 				.setLngLat(lngLat)
 				.addTo(map);
 			markers.push(dot, pin);

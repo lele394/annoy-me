@@ -60,12 +60,12 @@ flowchart LR
 | **HTTP API** (`src/routes/api/v1/**/+server.ts`) | Auth, validation (Zod), role guards, status codes, cookies; delegates to services | Node |
 | **Auth service** | Invite codes with kind (`person` once-ever claim / own-account `device` link), pair lock (`users.claimed_at`), never-expiring sessions, token hashing, device records | Node |
 | **Message service** | Idempotent shared-thread insert (both senders, all kinds), per-user unread, high-water read receipts, picture location validation/storage, photo history paging, deletion by either person, enqueue push jobs for the recipient | Node |
-| **Media service** | Validate magic bytes, decode/re-encode with `sharp` (WebP full + thumb, strip metadata), private storage | Node |
+| **Media service** | Validate magic bytes, normalise with `sharp` (JPEG master ≤ 2560 q85 + WebP thumb 480, strip metadata), duplicate check by normalised-JPEG SHA-256 (409 `duplicate_media`), on-the-fly WebP derivative ≤ 1200 with parameterised disk cache, private storage | Node |
 | **Telemetry service** | **Symmetric:** per-person sharing rows, batch insert with dedupe/epoch per user (only the latest spot is exposed), retention purge, `getStatus(auth)` → `{ self, other, unreadCount }` (`other` always filtered by that person's switches); no track listing (removed) | Node |
 | **Push providers** (`webpush` default; `ntfy` optional) | Turn a message into a hint and deliver it; record results | Node |
 | **Job runner** | Poll `push_jobs`, send with retry/backoff, disable dead subscriptions; hourly retention | Node (in-process `setInterval`, no external queue) |
 | **SQLite** (`node:sqlite`, WAL) | All relational state | Node (file in `DATA_DIR`) |
-| **Media storage** | `DATA_DIR/uploads/YYYY/MM/<mediaId>-full.webp` + `-thumb.webp` | Disk on server |
+| **Media storage** | `DATA_DIR/uploads/YYYY/MM/<mediaId>-full.{jpg,webp,mp4,mov,webm}` + `-thumb.webp`; cached derivatives in `DATA_DIR/cache/media/` | Disk on server |
 | **Scripts** | `setup`, `invite`, `backup`, `purge` | Node CLI |
 
 ## 3. Key flows
@@ -115,20 +115,21 @@ sequenceDiagram
     participant F as DATA_DIR/uploads
     participant D as SQLite
 
-    H->>H: pick/capture image → read EXIF GPS with exifr (original file) → canvas downscale to ≤2560px → upload Blob
+    H->>H: pick/capture image → read EXIF GPS with exifr (original file) → canvas downscale to ≤2560px JPEG → upload Blob
     H->>S: POST /api/v1/media (multipart, ≤12MB, cookie)
     S->>M: sniff magic bytes, dimension limits
-    M->>M: sharp → WebP full (≤2560px) + thumb (480px), EXIF stripped
-    M->>F: write <id>-full.webp, <id>-thumb.webp
+    M->>M: sharp → rotate, resize ≤2560px, flatten white, JPEG q85 (metadata stripped) + WebP thumb 480px
+    M->>M: sha256(normalised JPEG) → duplicate check (pair-wide)? → 409 duplicate_media {uploadedBy} (no files written)
+    M->>F: write <id>-full.jpg, <id>-thumb.webp
     M->>D: INSERT media row (id, dims, bytes, sha256, storage keys)
-    S-->>H: 201 {media:{id,width,height,mime,sizeBytes}}
+    S-->>H: 201 {media:{id,width,height,mime:"image/jpeg",sizeBytes,thumbUrl,fullUrl,originalUrl}}
     opt location toggle ON
         H->>H: use EXIF GPS if present, else getCurrentPosition(); if neither → no location
     end
     H->>S: POST /api/v1/messages {clientId, kind:"picture", mediaId, body?, preview?, location?}
     S->>D: INSERT message (+ photo_lat/lon/accuracy/source), enqueue recipient push jobs (hint only)
     S-->>H: 201 {message}
-    Note over H,S: Either person opens the message / History → GET /api/v1/media/<id>?variant=thumb|full (cookie; any signed-in pair member)
+    Note over H,S: Either person opens the message / History → GET /api/v1/media/<id>?variant=thumb|full|original (cookie; any signed-in pair member). Pictures: full = WebP ≤1200px built on the fly from the stored JPEG (3rd+ hit/day → cached on disk for 5 days, timer reset on every cache hit); original = stored JPEG. Videos: full/original stream with Range.
 ```
 
 ### 3.4 Foreground telemetry — symmetric (both people share with each other)
@@ -202,18 +203,18 @@ Chosen in [ADR-0002](./adr/0002-node-sveltekit-sqlite-stack.md). Majors as of De
 | Display font | **Fredoka Variable** via `@fontsource-variable/fredoka` (self-hosted, bundled) | Rounded cartoony headings without any third-party font request |
 | Validation | **Zod 4** (shared between client forms and server handlers) | One schema source in `src/lib/shared/schemas.ts` |
 | Database | **`node:sqlite`** (`DatabaseSync`) with WAL, foreign keys, numbered SQL migrations | Zero native build step (important on Windows/Node 26); sync API is fine for a 2-user app; `backup()` built in |
-| Media | **`sharp`** 0.35 (WebP full/thumb, metadata strip) + `crypto.randomBytes` IDs; **`exifr`** 7.1 (client-side EXIF GPS read, dynamic `import('exifr')` in the Composer); `piexifjs` (dev-only, builds GPS JPEG fixtures in tests/verification) | Verified prebuilt binary on Windows; no extra ID dependency; EXIF is read before the canvas strips it |
+| Media | **`sharp`** 0.35 (JPEG normalise ≤ 2560 q85, WebP derivative ≤ 1200, thumb 480; metadata strip) + `crypto.randomBytes` IDs; **`exifr`** 7.1 (client-side EXIF GPS read, dynamic `import('exifr')` in the Composer); `piexifjs` (dev-only, builds GPS JPEG fixtures in tests/verification) | Verified prebuilt binary on Windows; no extra ID dependency; EXIF is read before the canvas strips it |
 | Push | **`web-push`** 4 (ESM named exports; VAPID, aes128gcm) | Battle-tested Web Push sender; only needed on server |
 | ntfy envelope (future) | **WebCrypto AES-256-GCM** (`crypto.subtle`) | No dependency; same code path in Node and browsers |
 | Map | **MapLibre GL JS 6.23** loaded via dynamic `import` of `#lib/client/map/mapkit.ts` only when a map mounts; **OpenFreeMap vector tiles** (`https://tiles.openfreemap.org/planet`, OpenMapTiles schema, no API key) + glyphs, with the app's own **"Sticker & Ink" style JSON** (`src/lib/client/map/style-light.json` / `style-dark.json`, 91 layers, generated by `scripts/build-map-style.mjs` / `npm run map:style` from OpenFreeMap Liberty and recoloured to the app tokens, no sprite/POI icons). Follows `prefers-color-scheme` via `setStyle`. CSP: `connect-src https://tiles.openfreemap.org`, `worker-src 'self'`; worker emitted as a same-origin asset and wired with `setWorkerUrl` ([ADR-0008](./adr/0008-vector-map-openfreemap.md)) |
-| Media & videos | `services/media.ts`: image pipeline (sharp → WebP full + thumb) and trip-video pipeline (`sniffVideo`: MP4/MOV/WebM by magic bytes; `createVideoMediaFromUpload`: original video bytes ≤ 90 MB + client poster re-encoded to WebP ≤ 1280 px; no server transcode, no ffmpeg); `GET /media/{id}` serves images/thumbs as before and **streams videos with HTTP Range** (`206` / `416`, `Accept-Ranges: bytes`); `shared/media.ts` (`isVideoMime`, `mediaNoun`, `videoExtension`, `mediaCountLabel`, `parseByteRange`); `shared/video-meta.ts` (`parseMp4CreationTime` — MP4/QuickTime `moov/mvhd`); client `images.ts` (`isVideoFile`, `createVideoPoster` via canvas + `<video>`, `readTripVideoMeta`). Videos live **only in Trips** — `POST /messages` rejects video media |
-| Trips | `trips` + `trip_images` tables (migration `0006`; `0007` adds per-photo `taken_at` from EXIF/file date, clears old device-fallback spots and adds `users.trip_photo_order`), service `services/trips.ts` (EXIF-only locations, capture dates, taken-ordered photos/cover), pure helpers `src/lib/shared/trip-cluster.ts` (40 m radius, centroid pins) + `src/lib/shared/trip-order.ts` (day grouping + oldest/newest order + Unknown date), `TripMap.svelte` on the same MapLibre + OpenFreeMap map. Personal trip → creator only owns it; duo trip → both people. Photos reuse the `media` pipeline and the shared client photo helpers (`client/images.ts`) | Keeps albums out of the message thread; grouping keeps the map readable when many photos were taken at one spot; no length limit for notes | See [03 §3.13–3.14](./03-data-model.md), [04 §4.30–4.36](./04-api-specification.md), [05 §2.7a](./05-pwa-client.md) |
+| Media & videos | `services/media.ts`: image pipeline (sharp → **JPEG master** ≤ 2560 q85 + WebP thumb 480; **dedup** by normalised-JPEG SHA-256 pair-wide → `409 duplicate_media` with `uploadedBy`; **on-the-fly WebP derivative** ≤ `MEDIA_DERIVATIVE_MAX_EDGE` (default 1200) with **parameterised cache** in `DATA_DIR/cache/media` — cache after >`MEDIA_CACHE_HITS_PER_DAY` (default 2) hits on one UTC day, TTL `MEDIA_CACHE_TTL_DAYS` (default 5 days) sliding on every hit, hourly sweep; pure policy in `shared/media-cache.ts`) and trip-video pipeline (`sniffVideo`: MP4/MOV/WebM by magic bytes; `createVideoMediaFromUpload`: original video bytes ≤ 90 MB + client poster re-encoded to WebP ≤ 1280 px; no server transcode, no ffmpeg); `GET /media/{id}` serves images/thumbs as before and **streams videos with HTTP Range** (`206` / `416`, `Accept-Ranges: bytes`); `shared/media.ts` (`isVideoMime`, `mediaNoun`, `videoExtension`, `mediaCountLabel`, `parseByteRange`); `shared/video-meta.ts` (`parseMp4CreationTime` — MP4/QuickTime `moov/mvhd`); client `images.ts` (`isVideoFile`, `createVideoPoster` via canvas + `<video>`, `readTripVideoMeta`). Videos live **only in Trips** — `POST /messages` rejects video media |
+| Trips | `trips` + `trip_images` tables (migration `0006`; `0007` adds per-photo `taken_at` from EXIF/file date, clears old device-fallback spots and adds `users.trip_photo_order`; `0008` favorites + include-trip flag; `0009` timeline window, accent colours, cache), service `services/trips.ts` (EXIF-only locations, capture dates, taken-ordered photos/cover, keyset-paged history media), pure helpers `src/lib/shared/trip-cluster.ts` (40 m radius, centroid pins) + `src/lib/shared/trip-order.ts` (day grouping + oldest/newest order + Unknown date) + `src/lib/shared/window.ts` (sliding window for the timeline and trip walls), `TripMap.svelte` on the same MapLibre + OpenFreeMap map. Personal trip → creator only owns it; duo trip → both people. Photos reuse the `media` pipeline and the shared client photo helpers (`client/images.ts`) | Keeps albums out of the message thread; grouping keeps the map readable when many photos were taken at one spot; no length limit for notes | See [03 §3.13–3.14](./03-data-model.md), [04 §4.30–4.36](./04-api-specification.md), [05 §2.7a](./05-pwa-client.md) |
 | Client storage | **`idb`** wrapper over IndexedDB (`kv`, `telemetry_outbox`, `messages_cache`) | Telemetry outbox, cached session/sharing, last-sync cursor, 200-message read cache |
 | Logging | **Built-in JSON logger** (`src/lib/server/logger.ts`) | ~30 lines, no dependency; callers only pass safe fields, so tokens/coordinates/bodies never reach logs |
-| Testing | **Vitest 5** (service-level tests on a temp SQLite DB + installer/updater helper tests + trip clustering/ordering + video container/meta helpers + favorites + version info, 143 tests) — **Playwright planned for M6** (not installed yet) | See [09 §4](./09-roadmap.md) |
+| Testing | **Vitest 5** (service-level tests on a temp SQLite DB + installer/updater helper tests + trip clustering/ordering + video container/meta helpers + favorites + version info + media cache/dedup + sliding window/day grouping/accents, **172 tests in 16 files**) — **Playwright planned for M6** (not installed yet) | See [09 §4](./09-roadmap.md) |
 | Service worker | Hand-written `src/service-worker.ts`; `$app/manifest` (`immutable`, `assets`) for precache; registered **only in production builds** (`serviceWorker.register` false in dev) | Full control of push/cache; avoids a PWA plugin lagging SvelteKit 3 |
 | Deploy | `adapter-node` build (`node build`) as a systemd unit or Docker container behind Cloudflare Tunnel or Nginx/Caddy | Single small process |
-| Config | Env vars read in `src/lib/server/config.ts` (simple `.env` loader; existing env wins); SvelteKit options in `vite.config.ts`; `#lib/*` subpath imports with explicit `.ts` for server/shared modules | SvelteKit 3 conventions (verified against installed 3.7.0) |
+| Config | Env vars read in `src/lib/server/config.ts` (simple `.env` loader; existing env wins; media knobs `MEDIA_DERIVATIVE_MAX_EDGE` 1200, `MEDIA_CACHE_HITS_PER_DAY` 2, `MEDIA_CACHE_TTL_DAYS` 5); SvelteKit options in `vite.config.ts`; `#lib/*` subpath imports with explicit `.ts` for server/shared modules | SvelteKit 3 conventions (verified against installed 3.7.0) |
 
 **Deliberately not used:** FastAPI/Python (superseded), separate Express/Fastify server, WebSockets/SSE, Redis/queue service, Postgres, ORM (raw SQL + small repo modules are clearer at this size), `vite-plugin-pwa`/Workbox (optional; the hand-written worker is ~100 lines and we need custom push behaviour), CSS frameworks with runtime JS, icon fonts, Google Fonts, analytics.
 
@@ -235,12 +236,12 @@ gem-annoy-me/
 │  │  │  ├─ config.ts  logger.ts  ids.ts  http.ts  guards.ts  rate-limit.ts  jobs.ts
 │  │  │  ├─ db/
 │  │  │  │  ├─ index.ts             # DatabaseSync singleton, pragmas, migration runner, tx()
-│  │  │  │  └─ migrations/0001_init.sql  0002_photo_location.sql  0003_pair_lock.sql  0004_symmetric_sharing.sql  0005_history_map_limit.sql
+│  │  │  │  └─ migrations/0001_init.sql … 0008_favorites_timeline_trips.sql  0009_media_timeline_colors.sql
 │  │  │  └─ services/
 │  │  │     ├─ auth.ts              # invites, sessions, devices, me (partner = the other user), display names
 │  │  │     ├─ messages.ts          # shared-thread create/list/get/read/delete, photo location, photo history, push enqueue, interaction retention (pruneOldInteractions)
 │  │  │     ├─ push.ts              # hint builder (/?m=<seq>), subscriptions, recipient fan-out, job worker, Web Push, test, reset
-│  │  │     ├─ media.ts             # sniff, sharp → WebP full/thumb, atomic files, orphan cleanup
+│  │  │     ├─ media.ts             # sniff, sharp → JPEG master + WebP thumb, dedup, WebP derivative + cache, atomic files, orphan/cache cleanup
 │  │  │     └─ telemetry.ts         # sharing, epoch, heartbeat, batches, latest-spot status (per-caller unread), HR, retention
 │  │  ├─ client/                    # browser-only
 │  │  │  ├─ api.ts  idb.ts  format.ts  poller.ts  push.ts  install.svelte.ts  uuid.ts
@@ -273,8 +274,8 @@ gem-annoy-me/
 ├─ install.sh                       # one-command production installer wrapper (Node >= 26 check; if node is missing/older and nvm is available: nvm install --lts + nvm alias default 'lts/*', sudo-aware; then scripts/install.mjs)
 ├─ deploy/cloudflared-config.yml.example   # Cloudflare Tunnel ingress sample (hostname → http://127.0.0.1:3000)
 ├─ .github/workflows/ci.yml         # CI: npm ci → check → test → build on Node 26
-├─ tests/    setup.ts  helpers.ts  auth.test.ts  messages.test.ts  telemetry.test.ts  media.test.ts  push-hints.test.ts  rate-limit.test.ts  install.test.ts  install-script.test.ts  trips.test.ts  trip-cluster.test.ts  trip-order.test.ts  video.test.ts  version.test.ts  update.test.ts  (143 tests)
-├─ data/                            # gitignored: app.db (+wal/shm), uploads/YYYY/MM/med_*-{full,thumb}.webp
+├─ tests/    setup.ts  helpers.ts  auth.test.ts  messages.test.ts  telemetry.test.ts  media.test.ts  media-cache.test.ts  push-hints.test.ts  rate-limit.test.ts  install.test.ts  install-script.test.ts  trips.test.ts  trip-cluster.test.ts  trip-order.test.ts  window.test.ts  video.test.ts  version.test.ts  update.test.ts  (172 tests in 16 files)
+├─ data/                            # gitignored: app.db (+wal/shm), uploads/YYYY/MM/med_*-full.{jpg,webp,mp4,mov,webm} + -thumb.webp, cache/media/ (hot WebP derivatives)
 ├─ backups/                         # gitignored: backup-<stamp>/{app.db, uploads/, manifest.json} + reset-<stamp>/{data/, manifest.json}
 ├─ logs/                            # gitignored: launchd stdout/stderr logs
 ├─ .env  .env.example  .gitignore  .gitattributes

@@ -1,6 +1,6 @@
 import { logger } from './logger';
 import { db } from './db';
-import { cleanupOrphanMedia } from './services/media';
+import { cleanupExpiredMediaCache, cleanupOrphanMedia } from './services/media';
 import { pruneOldInteractions } from './services/messages';
 import { processPushJobs } from './services/push';
 import { purgeLocationRetention } from './services/telemetry';
@@ -26,6 +26,7 @@ async function maintenanceTick(): Promise<void> {
 		const purgedLocations = purgeLocationRetention(now);
 		const prunedInteractions = pruneOldInteractions();
 		const purgedMedia = await cleanupOrphanMedia(now);
+		const expiredMediaCache = await cleanupExpiredMediaCache(now);
 		const prunedJobs = database
 			.prepare(
 				"DELETE FROM push_jobs WHERE status IN ('sent', 'failed', 'cancelled') AND created_at < ?"
@@ -36,11 +37,18 @@ async function maintenanceTick(): Promise<void> {
 		database
 			.prepare('DELETE FROM sessions WHERE revoked_at IS NOT NULL AND revoked_at < ?')
 			.run(now - 30 * ONE_DAY);
-		if (purgedLocations || prunedInteractions > 0 || purgedMedia || Number(prunedJobs.changes) > 0) {
+		if (
+			purgedLocations ||
+			prunedInteractions > 0 ||
+			purgedMedia ||
+			expiredMediaCache > 0 ||
+			Number(prunedJobs.changes) > 0
+		) {
 			logger.info('maintenance', {
 				purgedLocations,
 				prunedInteractions,
 				purgedMedia,
+				expiredMediaCache,
 				prunedJobs: Number(prunedJobs.changes)
 			});
 		}

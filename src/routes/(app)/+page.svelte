@@ -12,6 +12,7 @@
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import { dayLabel, timeAgo } from '#lib/client/format.ts';
+	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import Composer from '#lib/components/Composer.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import MessageDetail from '#lib/components/MessageDetail.svelte';
@@ -25,6 +26,7 @@
 		Message,
 		MessagesResponse,
 		PersonStatus,
+		Role,
 		StatusResponse
 	} from '#lib/shared/types.ts';
 
@@ -46,9 +48,18 @@
 	let me = $derived(session.me);
 	let config = $derived(me?.config);
 	let myRole = $derived(me?.user.role ?? 'owner');
+	let otherRole = $derived<Role>(myRole === 'owner' ? 'partner' : 'owner');
 	let otherName = $derived(
 		me?.partner && me.partner.claimed ? me.partner.displayName : 'your person'
 	);
+	// Each person's chosen colour (Settings → Your color); defaults: owner sky, partner coral.
+	let myColor = $derived(resolveAccentColor(myRole, me?.user.accentColor));
+	let otherColor = $derived(
+		me?.partner?.accentColor ?? resolveAccentColor(otherRole, DEFAULT_ACCENTS[otherRole])
+	);
+	function colorFor(role: Role): string {
+		return role === myRole ? myColor : otherColor;
+	}
 	/** True until user two has joined via the 24-hour invite link — Home shows the invite card. */
 	let waitingForPerson = $derived(Boolean(me?.partner && !me.partner.claimed));
 	let sendTiles = $derived(SEND_TILES.filter((tile) => tile.id !== 'drawing' || config?.drawingEnabled));
@@ -160,30 +171,27 @@
 	async function refreshStatus() {
 		if (!navigator.onLine || session.readOnly) return;
 		try {
-			const s = await api.get<StatusResponse>('/api/v1/status');
+			// Re-check /me on every poll too: picks up the other person's name / accent colour, and
+			// notices as soon as user two joins from the invite link (so the invite card disappears).
+			const [s, fresh] = await Promise.all([
+				api.get<StatusResponse>('/api/v1/status'),
+				api.get<Me>('/api/v1/me')
+			]);
 			status = s.other;
 			nowMs = Date.now();
+			const wasWaiting = Boolean(session.me?.partner && !session.me.partner.claimed);
+			const joined = Boolean(fresh.partner?.claimed);
+			session.setMe(fresh);
+			if (wasWaiting && joined) {
+				if (freshInvites.fresh?.kind === 'person') freshInvites.clear();
+				lastActiveInvite = null;
+				invitePopup = null;
+				toasts.show(`${fresh.partner?.displayName ?? 'Your person'} joined! 🎉`, 'success');
+			} else if (!joined) {
+				reconcileInvite(fresh);
+			}
 		} catch {
 			// keep the previous status; the next poll retries
-		}
-		// While user two hasn't joined yet, re-check /me so the invite card disappears (and a toast
-		// says hello) as soon as they join from the invite link.
-		if (session.me?.partner && !session.me.partner.claimed) {
-			try {
-				const fresh = await api.get<Me>('/api/v1/me');
-				const joined = Boolean(fresh.partner?.claimed);
-				session.setMe(fresh);
-				if (joined) {
-					if (freshInvites.fresh?.kind === 'person') freshInvites.clear();
-					lastActiveInvite = null;
-					invitePopup = null;
-					toasts.show(`${fresh.partner?.displayName ?? 'Your person'} joined! 🎉`, 'success');
-				} else {
-					reconcileInvite(fresh);
-				}
-			} catch {
-				// next poll retries; a 401 is handled globally by the app shell
-			}
 		}
 	}
 
@@ -515,7 +523,7 @@
 		<div>
 			<p class="eyebrow">hey there</p>
 			<h1 class="mt-1 text-[30px] leading-none">
-				annoy <span class="text-[var(--coral)]">{otherName}</span>
+				annoy <span style="color: {otherColor};">{otherName}</span>
 			</h1>
 		</div>
 		<a href="/settings" class="icon-btn card-pop-sm !h-11 !w-11 shrink-0" aria-label="Settings">
@@ -605,7 +613,13 @@
 			</div>
 			<div class="mt-3 space-y-2.5">
 				{#each latest as message (message.seq)}
-					<MessageListItem {message} viewerRole={myRole} {otherName} onopen={openMessage} />
+					<MessageListItem
+						{message}
+						viewerRole={myRole}
+						{otherName}
+						senderColor={colorFor(message.sender)}
+						onopen={openMessage}
+					/>
 				{/each}
 			</div>
 		</section>
@@ -655,7 +669,7 @@
 	<!-- The other person's status card + live-map preview (same for both people) -->
 	<section class="mt-5" aria-label="Their status">
 		{#if status}
-			<StatusCard {status} {nowMs} />
+			<StatusCard {status} {nowMs} color={otherColor} />
 		{:else if initialLoading}
 			<div class="card-pop space-y-3 p-5">
 				<div class="skeleton h-5 w-28"></div>
@@ -691,12 +705,12 @@
 			<svg width="64" height="56" viewBox="0 0 64 56" fill="none">
 				<path
 					d="M8 44 C 18 44 16 28 26 28 C 36 28 34 14 50 14"
-					stroke="var(--sky)"
+					stroke={myColor}
 					stroke-width="4"
 					stroke-linecap="round"
 					stroke-dasharray="0.5 8"
 				/>
-				<circle cx="50" cy="14" r="7" fill="var(--coral)" stroke="var(--pop-border)" stroke-width="2.5" />
+				<circle cx="50" cy="14" r="7" fill={otherColor} stroke="var(--pop-border)" stroke-width="2.5" />
 				<circle cx="8" cy="44" r="4" fill="var(--butter)" stroke="var(--pop-border)" stroke-width="2.5" />
 			</svg>
 		</span>
@@ -786,7 +800,13 @@
 						<p class="eyebrow mb-2 mt-5 px-1 first:mt-0">{label}</p>
 					{/if}
 					<div class="mb-2.5">
-						<MessageListItem {message} viewerRole={myRole} {otherName} onopen={openMessage} />
+						<MessageListItem
+							{message}
+							viewerRole={myRole}
+							{otherName}
+							senderColor={colorFor(message.sender)}
+							onopen={openMessage}
+						/>
 					</div>
 				{/each}
 				{#if hasMoreOlder && !offlineMode}
@@ -807,6 +827,7 @@
 			message={detail}
 			viewerRole={myRole}
 			{otherName}
+			senderColor={colorFor(detail.sender)}
 			canDelete={canDeleteDetail}
 			busy={deleting}
 			ondelete={deleteDetail}

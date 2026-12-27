@@ -66,7 +66,12 @@ describe('invites', () => {
 			{ code: invite.code, deviceName: 'Sam iPhone', platform: 'ios', displayName: 'Sammy' },
 			'TestAgent/1.0'
 		);
-		expect(result.user).toEqual({ id: 'usr_partner', role: 'partner', displayName: 'Sammy' });
+		expect(result.user).toEqual({
+			id: 'usr_partner',
+			role: 'partner',
+			displayName: 'Sammy',
+			accentColor: '#ff6b5c'
+		});
 		expect(result.device.platform).toBe('ios');
 		expect(result.kind).toBe('person');
 		expect(claimedAt('partner')).not.toBeNull();
@@ -326,7 +331,12 @@ describe('first-account onboarding (fresh install)', () => {
 			{ displayName: 'Alex', deviceName: 'Pixel 9', platform: 'android' },
 			'TestAgent/1.0'
 		);
-		expect(first.user).toEqual({ id: 'usr_owner', role: 'owner', displayName: 'Alex' });
+		expect(first.user).toEqual({
+			id: 'usr_owner',
+			role: 'owner',
+			displayName: 'Alex',
+			accentColor: '#6b9bff'
+		});
 		expect(first.device.platform).toBe('android');
 		expect(first.invite.role).toBe('partner');
 		expect(first.invite.kind).toBe('person');
@@ -350,7 +360,12 @@ describe('first-account onboarding (fresh install)', () => {
 			{ code, deviceName: 'iPhone', platform: 'ios', displayName: 'Sam' },
 			null
 		);
-		expect(second.user).toEqual({ id: 'usr_partner', role: 'partner', displayName: 'Sam' });
+		expect(second.user).toEqual({
+			id: 'usr_partner',
+			role: 'partner',
+			displayName: 'Sam',
+			accentColor: '#ff6b5c'
+		});
 		expect(claimedAt('partner')).not.toBeNull();
 
 		// No more first accounts, ever — and the link cannot be reused.
@@ -443,7 +458,12 @@ describe('first-account onboarding (fresh install)', () => {
 			{ code: ownerInvite.code, deviceName: 'Owner phone', displayName: 'Alex' },
 			null
 		);
-		expect(owner.user).toEqual({ id: 'usr_owner', role: 'owner', displayName: 'Alex' });
+		expect(owner.user).toEqual({
+			id: 'usr_owner',
+			role: 'owner',
+			displayName: 'Alex',
+			accentColor: '#6b9bff'
+		});
 	});
 });
 
@@ -551,18 +571,63 @@ describe('profile', () => {
 		expect(auth.getMe({ ...ctx, user: updated }).config.tripPhotoOrder).toBe('newest');
 		auth.updateTripPhotoOrder('usr_partner', 'oldest');
 
-		// Include-trips-in-the-timeline is per user and off by default.
-		expect(me.config.includeTripMediaInTimeline).toBe(false);
-		expect(auth.updateIncludeTripMedia('usr_partner', true)).toBe(true);
-		expect(auth.getMe({ ...ctx, user: updated }).config.includeTripMediaInTimeline).toBe(true);
+		// Include-trips-in-the-timeline is per user and ON by default; either person can opt out.
+		expect(me.config.includeTripMediaInTimeline).toBe(true);
+		expect(auth.updateIncludeTripMedia('usr_partner', false)).toBe(false);
+		expect(auth.getMe({ ...ctx, user: updated }).config.includeTripMediaInTimeline).toBe(false);
 		expect(auth.getMe({
 			user: { id: 'usr_owner', role: 'owner', displayName: 'Alex' },
 			device: ctx.device,
 			sessionId: ctx.sessionId,
 			token: ctx.token
-		}).config.includeTripMediaInTimeline).toBe(false);
-		expect(auth.updateIncludeTripMedia('usr_partner', false)).toBe(false);
-		expect(auth.getMe({ ...ctx, user: updated }).config.includeTripMediaInTimeline).toBe(false);
+		}).config.includeTripMediaInTimeline).toBe(true);
+		expect(auth.updateIncludeTripMedia('usr_partner', true)).toBe(true);
+		expect(auth.getMe({ ...ctx, user: updated }).config.includeTripMediaInTimeline).toBe(true);
+
+		// Timeline windowing is per user: 50 rendered tiles and 25 per scroll by default (clamped).
+		expect(me.config.timelineWindow).toBe(50);
+		expect(me.config.timelineStep).toBe(25);
+		expect(auth.updateTimelineWindow('usr_partner', 80)).toBe(80);
+		expect(auth.getMe({ ...ctx, user: updated }).config.timelineWindow).toBe(80);
+		expect(auth.updateTimelineWindow('usr_partner', 1)).toBe(10);
+		expect(auth.updateTimelineWindow('usr_partner', 500)).toBe(200);
+		expect(auth.updateTimelineWindow('usr_partner', 50)).toBe(50);
+		expect(auth.updateTimelineStep('usr_partner', 12)).toBe(12);
+		expect(auth.getMe({ ...ctx, user: updated }).config.timelineStep).toBe(12);
+		expect(auth.updateTimelineStep('usr_partner', 1)).toBe(5);
+		expect(auth.updateTimelineStep('usr_partner', 500)).toBe(100);
+		expect(auth.updateTimelineStep('usr_partner', 25)).toBe(25);
+		expect(auth.getMe({
+			user: { id: 'usr_owner', role: 'owner', displayName: 'Alex' },
+			device: ctx.device,
+			sessionId: ctx.sessionId,
+			token: ctx.token
+		}).config).toMatchObject({ timelineWindow: 50, timelineStep: 25 });
+
+		// Accent colours: defaults are sky (owner) / coral (partner); each person picks their own.
+		const ownerCtx = {
+			user: { id: 'usr_owner', role: 'owner' as const, displayName: 'Alex', accentColor: '#6b9bff' },
+			device: ctx.device,
+			sessionId: ctx.sessionId,
+			token: ctx.token
+		};
+		expect(me.user.accentColor).toBe('#ff6b5c');
+		expect(me.partner?.accentColor).toBe('#6b9bff');
+		expect(auth.updateAccentColor('usr_partner', '#B18CFF')).toBe('#b18cff');
+		const partnerMe = auth.getMe({ ...ctx, user: { ...updated, accentColor: '#b18cff' } });
+		expect(partnerMe.user.accentColor).toBe('#b18cff');
+		expect(partnerMe.partner?.accentColor).toBe('#6b9bff');
+		expect(auth.getMe(ownerCtx).partner?.accentColor).toBe('#b18cff');
+		expect(auth.updateAccentColor('usr_owner', '#5bd69b')).toBe('#5bd69b');
+		expect(auth.getMe({ ...ownerCtx, user: { ...ownerCtx.user, accentColor: '#5bd69b' } }).user.accentColor).toBe(
+			'#5bd69b'
+		);
+		expect(auth.getMe({ ...ctx, user: updated }).partner?.accentColor).toBe('#5bd69b');
+		expect(() => auth.updateAccentColor('usr_owner', 'blue')).toThrow(/hex/);
+		expect(() => auth.updateAccentColor('usr_owner', '#12345')).toThrow(/hex/);
+		// Restore defaults for later reads.
+		auth.updateAccentColor('usr_owner', '#6b9bff');
+		auth.updateAccentColor('usr_partner', '#ff6b5c');
 
 		// While the partner hasn't joined, the owner sees claimed: false.
 		db().prepare("UPDATE users SET claimed_at = NULL WHERE role = 'partner'").run();
