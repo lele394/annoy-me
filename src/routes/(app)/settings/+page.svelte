@@ -24,6 +24,7 @@
 		InviteListItem,
 		SharingSettings,
 		StatusResponse,
+		TripPhotoOrder,
 		VersionResponse
 	} from '#lib/shared/types.ts';
 
@@ -42,7 +43,9 @@
 	let savingName = $state(false);
 	let mapLimitInput = $state('30');
 	let savingLimit = $state(false);
+	let savingOrder = $state(false);
 	let signingOut = $state(false);
+	let tripPhotoOrder = $derived<TripPhotoOrder>(me?.config.tripPhotoOrder === 'newest' ? 'newest' : 'oldest');
 
 	// ---- sharing (own settings, both people)
 	let sharing = $state<SharingSettings | null>(null);
@@ -361,6 +364,23 @@
 		}
 	}
 
+	async function saveTripOrder(order: TripPhotoOrder) {
+		if (savingOrder || !me) return;
+		if (order === me.config.tripPhotoOrder) return;
+		savingOrder = true;
+		try {
+			const res = await api.patch<{ user: typeof me.user; config: typeof me.config }>('/api/v1/me', {
+				tripPhotoOrder: order
+			});
+			session.setMe({ ...me, user: res.user, config: res.config });
+			toasts.show(order === 'newest' ? 'Trip photos: newest first' : 'Trip photos: oldest first', 'success');
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't save that setting."), 'error');
+		} finally {
+			savingOrder = false;
+		}
+	}
+
 	async function signOut() {
 		if (signingOut) return;
 		if (!window.confirm('Sign out on this device? You will need a device link to come back.')) return;
@@ -665,6 +685,33 @@
 				{savingLimit ? 'Saving…' : 'Save'}
 			</button>
 		</form>
+		<div class="border-t-2 border-dashed border-[var(--hairline)] px-4 pb-4 pt-3">
+			<p class="field-label" id="trip-order-label">Order photos in trips</p>
+			<p class="mb-2 text-xs leading-snug text-[var(--ink-soft)]">
+				Days on a trip's photo wall, and the photos inside each day. Photos are grouped by the day they were taken
+				(from each image's own date).
+			</p>
+			<div class="flex gap-2" role="group" aria-labelledby="trip-order-label">
+				<button
+					type="button"
+					class="btn btn-sm flex-1 {tripPhotoOrder === 'oldest' ? 'btn-primary' : ''}"
+					aria-pressed={tripPhotoOrder === 'oldest'}
+					disabled={savingOrder}
+					onclick={() => saveTripOrder('oldest')}
+				>
+					Oldest first
+				</button>
+				<button
+					type="button"
+					class="btn btn-sm flex-1 {tripPhotoOrder === 'newest' ? 'btn-primary' : ''}"
+					aria-pressed={tripPhotoOrder === 'newest'}
+					disabled={savingOrder}
+					onclick={() => saveTripOrder('newest')}
+				>
+					Newest first
+				</button>
+			</div>
+		</div>
 	</section>
 
 	<!-- Your name -->

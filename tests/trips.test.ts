@@ -107,10 +107,11 @@ describe('trips', () => {
 		const m1 = await upload(OWNER);
 		trips.addTripImage(owner, newer.id, {
 			mediaId: m1,
-			location: { lat: 48.8584, lon: 2.2945, accuracyM: 12, source: 'device' }
+			location: { lat: 48.8584, lon: 2.2945, accuracyM: 12, source: 'exif' },
+			takenAt: '2026-07-10T09:00:00.000Z'
 		});
 		const m2 = await upload(OWNER);
-		trips.addTripImage(owner, newer.id, { mediaId: m2 });
+		trips.addTripImage(owner, newer.id, { mediaId: m2, takenAt: '2026-07-12T18:00:00.000Z' });
 
 		const summary = trips.listTrips(owner).find((trip) => trip.id === newer.id)!;
 		expect(summary.imageCount).toBe(2);
@@ -140,16 +141,18 @@ describe('trips', () => {
 		await expectApiErrorAsync(() => trips.deleteTrip(partner, trip.id), 403, 'forbidden');
 		expect(trips.getTrip(partner, trip.id)).toMatchObject({ title: 'Personal one', notes: '', canEdit: false });
 
-		// Owner adds a photo with EXIF location.
+		// Owner adds a photo with its own EXIF location and capture date.
 		const m1 = await upload(OWNER);
 		const image = trips.addTripImage(owner, trip.id, {
 			mediaId: m1,
-			location: { lat: 45.764, lon: 4.8357, accuracyM: null, source: 'exif' }
+			location: { lat: 45.764, lon: 4.8357, accuracyM: null, source: 'exif' },
+			takenAt: '2026-08-01T10:15:00.000Z'
 		});
 		expect(image).toMatchObject({
 			tripId: trip.id,
 			addedBy: 'owner',
-			location: { lat: 45.764, lon: 4.8357, accuracyM: null, source: 'exif' }
+			location: { lat: 45.764, lon: 4.8357, accuracyM: null, source: 'exif' },
+			takenAt: '2026-08-01T10:15:00.000Z'
 		});
 		expect(image.media).toMatchObject({ id: m1, thumbUrl: `/api/v1/media/${m1}?variant=thumb` });
 
@@ -184,20 +187,25 @@ describe('trips', () => {
 		const trip = trips.createTrip(owner, { title: 'Together', kind: 'duo' });
 
 		const partnerMedia = await upload(PARTNER);
-		const partnerImage = trips.addTripImage(partner, trip.id, { mediaId: partnerMedia });
-		expect(partnerImage).toMatchObject({ addedBy: 'partner', location: null });
+		const partnerImage = trips.addTripImage(partner, trip.id, {
+			mediaId: partnerMedia,
+			takenAt: '2026-09-01T09:00:00.000Z'
+		});
+		expect(partnerImage).toMatchObject({ addedBy: 'partner', location: null, takenAt: '2026-09-01T09:00:00.000Z' });
 
 		const ownerMedia = await upload(OWNER);
 		const ownerImage = trips.addTripImage(owner, trip.id, {
 			mediaId: ownerMedia,
-			location: { lat: 38.7223, lon: -9.1393, accuracyM: 25, source: 'device' }
+			location: { lat: 38.7223, lon: -9.1393, accuracyM: 25, source: 'exif' },
+			takenAt: '2026-09-02T18:00:00.000Z'
 		});
 		expect(ownerImage).toMatchObject({
 			addedBy: 'owner',
-			location: { lat: 38.7223, lon: -9.1393, accuracyM: 25, source: 'device' }
+			location: { lat: 38.7223, lon: -9.1393, accuracyM: 25, source: 'exif' },
+			takenAt: '2026-09-02T18:00:00.000Z'
 		});
 
-		// Story order: oldest first.
+		// Story order: oldest taken first.
 		expect(trips.getTrip(owner, trip.id).images.map((i) => i.id)).toEqual([partnerImage.id, ownerImage.id]);
 		expect(trips.getTrip(partner, trip.id)).toMatchObject({ imageCount: 2, locatedCount: 1 });
 
@@ -220,6 +228,75 @@ describe('trips', () => {
 		expectApiError(() => trips.getTrip(owner, trip.id), 404, 'not_found');
 		expect(media.getMediaRow(partnerMedia)).toBeUndefined();
 		expect(fs.existsSync(partnerFilePath)).toBe(false);
+	});
+
+	it('stores each photo’s own capture date, orders photos by it (unknown last) and uses the newest taken as cover', async () => {
+		const trip = trips.createTrip(owner, { title: 'Dates', kind: 'duo' });
+		const undatedMedia = await upload(OWNER);
+		const undated = trips.addTripImage(owner, trip.id, { mediaId: undatedMedia });
+		expect(undated.takenAt).toBeNull();
+		const laterMedia = await upload(OWNER);
+		const later = trips.addTripImage(owner, trip.id, {
+			mediaId: laterMedia,
+			takenAt: '2026-05-02T15:30:00.000Z'
+		});
+		const earlierMedia = await upload(PARTNER);
+		const earlier = trips.addTripImage(partner, trip.id, {
+			mediaId: earlierMedia,
+			takenAt: '2026-05-01T08:00:00.000Z'
+		});
+
+		// Sorted by when the photo was taken, oldest first; an unknown date goes last even though it was added first.
+		const detail = trips.getTrip(owner, trip.id);
+		expect(detail.images.map((i) => i.id)).toEqual([earlier.id, later.id, undated.id]);
+		// The cover is the latest taken photo — an undated photo (added most recently) never outranks a dated one.
+		expect(detail.coverThumbUrl).toBe(`/api/v1/media/${laterMedia}?variant=thumb`);
+		const summary = trips.listTrips(owner).find((t) => t.id === trip.id)!;
+		expect(summary.coverThumbUrl).toBe(`/api/v1/media/${laterMedia}?variant=thumb`);
+		expect(summary.locatedCount).toBe(0);
+
+		// Dated photos come before undated ones even when the undated photo was added later;
+		// a timezone offset in takenAt is normalised to UTC.
+		const offsetTrip = trips.createTrip(owner, { title: 'Offsets', kind: 'personal' });
+		const a = await upload(OWNER);
+		const first = trips.addTripImage(owner, offsetTrip.id, { mediaId: a });
+		const b = await upload(OWNER);
+		const second = trips.addTripImage(owner, offsetTrip.id, {
+			mediaId: b,
+			takenAt: '2026-05-03T10:00:00+02:00'
+		});
+		expect(second.takenAt).toBe('2026-05-03T08:00:00.000Z');
+		expect(trips.getTrip(owner, offsetTrip.id).images.map((i) => i.id)).toEqual([second.id, first.id]);
+		expect(trips.getTrip(owner, offsetTrip.id).coverThumbUrl).toBe(`/api/v1/media/${b}?variant=thumb`);
+
+		// When no photo has a taken date, the cover falls back to the photo added last.
+		const fallbackTrip = trips.createTrip(owner, { title: 'No dates', kind: 'personal' });
+		const c = await upload(OWNER);
+		trips.addTripImage(owner, fallbackTrip.id, { mediaId: c });
+		const d = await upload(OWNER);
+		trips.addTripImage(owner, fallbackTrip.id, { mediaId: d });
+		expect(trips.getTrip(owner, fallbackTrip.id).coverThumbUrl).toBe(`/api/v1/media/${d}?variant=thumb`);
+	});
+
+	it('rejects device locations and bad capture dates for trip photos', async () => {
+		const trip = trips.createTrip(owner, { title: 'No device location', kind: 'personal' });
+		const m1 = await upload(OWNER);
+		expectApiError(
+			() =>
+				trips.addTripImage(owner, trip.id, {
+					mediaId: m1,
+					location: { lat: 48.85, lon: 2.35, source: 'device' as never }
+				}),
+			400,
+			'validation_error'
+		);
+		expectApiError(
+			() => trips.addTripImage(owner, trip.id, { mediaId: m1, takenAt: 'not-a-date' }),
+			400,
+			'validation_error'
+		);
+		// Nothing was inserted by the rejected calls.
+		expect(trips.getTrip(owner, trip.id).images).toEqual([]);
 	});
 
 	it('stores trip notes with no length limit', () => {

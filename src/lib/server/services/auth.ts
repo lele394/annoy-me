@@ -5,7 +5,7 @@ import { newId, newToken, sha256hex } from '../ids';
 import { ApiError } from '../http';
 import { ensureInstallRows } from './install';
 import { LIMITS, USER_IDS } from '#lib/shared/constants.ts';
-import type { InviteKind, Me, Platform, Role, User } from '#lib/shared/types.ts';
+import type { InviteKind, Me, Platform, Role, TripPhotoOrder, User } from '#lib/shared/types.ts';
 
 export interface AuthContext {
 	user: User;
@@ -20,6 +20,7 @@ interface UserRow {
 	display_name: string;
 	claimed_at: number | null;
 	history_map_limit: number;
+	trip_photo_order: TripPhotoOrder;
 }
 
 export function sessionCookieName(): string {
@@ -54,13 +55,17 @@ export function userToApi(row: Pick<UserRow, 'id' | 'role' | 'display_name'>): U
 
 function getUserByRole(role: Role): UserRow | undefined {
 	return db()
-		.prepare('SELECT id, role, display_name, claimed_at, history_map_limit FROM users WHERE role = ?')
+		.prepare(
+			'SELECT id, role, display_name, claimed_at, history_map_limit, trip_photo_order FROM users WHERE role = ?'
+		)
 		.get(role) as UserRow | undefined;
 }
 
 export function getUserById(id: string): UserRow | undefined {
 	return db()
-		.prepare('SELECT id, role, display_name, claimed_at, history_map_limit FROM users WHERE id = ?')
+		.prepare(
+			'SELECT id, role, display_name, claimed_at, history_map_limit, trip_photo_order FROM users WHERE id = ?'
+		)
 		.get(id) as UserRow | undefined;
 }
 
@@ -530,6 +535,15 @@ export function updateHistoryMapLimit(userId: string, limit: number): number {
 	return value;
 }
 
+/** Per-user order of the trip photo wall: 'oldest' first (default) or 'newest' first. */
+export function updateTripPhotoOrder(userId: string, order: TripPhotoOrder): TripPhotoOrder {
+	if (order !== 'oldest' && order !== 'newest') {
+		throw new ApiError(400, 'validation_error', 'Trip photo order must be "oldest" or "newest".');
+	}
+	db().prepare('UPDATE users SET trip_photo_order = ? WHERE id = ?').run(order, userId);
+	return order;
+}
+
 /**
  * The live (unused, unexpired) person invite for a role, if any: id + expiry only, never the code.
  * A newer person invite replaces older unused ones, so this is always the only link that works.
@@ -553,6 +567,7 @@ export function getMe(auth: AuthContext): Me {
 		LIMITS.historyMapLimitMax,
 		Math.max(LIMITS.historyMapLimitMin, self?.history_map_limit ?? LIMITS.historyMapLimitDefault)
 	);
+	const tripPhotoOrder: TripPhotoOrder = self?.trip_photo_order === 'newest' ? 'newest' : 'oldest';
 	const partnerInvite =
 		other && other.claimed_at === null ? getLivePersonInvite(otherRole) : null;
 	return {
@@ -567,6 +582,7 @@ export function getMe(auth: AuthContext): Me {
 			drawingEnabled: true,
 			locationIntervalMinutes: LIMITS.locationIntervalMinutes,
 			historyMapLimit,
+			tripPhotoOrder,
 			maxTextLength: LIMITS.maxTextLength,
 			maxCaptionLength: LIMITS.maxCaptionLength,
 			maxUploadBytes: LIMITS.maxUploadBytes,

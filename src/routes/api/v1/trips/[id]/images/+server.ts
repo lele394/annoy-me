@@ -5,8 +5,10 @@ import { addTripImage } from '#lib/server/services/trips.ts';
 import { TripImageCreateSchema } from '#lib/shared/schemas.ts';
 
 /**
- * Add a photo to a trip: `{ mediaId, location? }` where `mediaId` comes from `POST /media`.
- * Personal trip → only its creator; duo trip → both people.
+ * Add a photo to a trip: `{ mediaId, location?, takenAt? }` where `mediaId` comes from `POST /media`.
+ * `location` must come from the image's own EXIF GPS (`source: "exif"`; device locations are
+ * rejected) and `takenAt` is when the photo was taken (EXIF/file date). Personal trip → only its
+ * creator; duo trip → both people.
  */
 export const POST = api(async (event) => {
 	const auth = requireAuth(event);

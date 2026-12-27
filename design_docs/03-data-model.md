@@ -38,7 +38,7 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 | Enumerations | `TEXT` with `CHECK (col IN (...))` (SQLite has no enum type). |
 | JSON | API payloads are built in repo/service code (camelCase); DB columns are snake_case. No JSON columns needed in v1. |
 | Deletes | Hard deletes. Dependent rows use `ON DELETE CASCADE`; media rows/files are cleaned when unreferenced (see §6). |
-| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
+| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
 
 **Migration `0002_photo_location.sql`** (reciprocal messaging + picture history): adds the nullable `photo_lat`, `photo_lon`, `photo_accuracy_m`, `photo_location_source` columns to `messages` and the composite index `messages_kind_seq` on `messages(kind, seq)` (History queries: `WHERE kind = 'picture' AND seq < ? ORDER BY seq DESC`). No existing column changes — `sender_id`/`read_at` already supported both senders and one recipient per message.
 
@@ -49,6 +49,8 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 **Migration `0005_history_map_limit.sql`** (History map limit, 2026-12-26): adds `users.history_map_limit INTEGER NOT NULL DEFAULT 30 CHECK (history_map_limit BETWEEN 1 AND 100)` — how many of the newest located pictures the caller's History map shows (configurable in Settings → History; exposed as `Me.config.historyMapLimit`). No data migration needed.
 
 **Migration `0006_trips.sql`** (Trips, 2026-12-27): adds `trips` (title, kind `personal`|`duo`, `created_by`, free-form `notes`, timestamps) and `trip_images` (a trip's photos: `trip_id`, `media_id`, `added_by`, optional location `lat`/`lon`/`accuracy_m`/`location_source`, `created_at`). Photos still go through the normal `media` pipeline (WebP re-encode, thumbnails, EXIF stripped from the file); `trip_images` links them to a trip. Additive only — existing data untouched.
+
+**Migration `0007_trip_metadata.sql`** (trip photo metadata, 2026-12-27): adds `trip_images.taken_at INTEGER` — when the photo was taken, in ms, read from the image's own EXIF date (DateTimeOriginal → CreateDate → DateTimeDigitized → ModifyDate) or the file date, `NULL` = unknown; legacy rows are backfilled with `created_at` because older rows never stored a capture date. Clears any trip photo saved through the old `device` fallback (`lat`/`lon`/`accuracy_m`/`location_source` set to `NULL` where `location_source = 'device'`), so trip photos only ever keep the image's own GPS tags. Adds `users.trip_photo_order TEXT NOT NULL DEFAULT 'oldest' CHECK (trip_photo_order IN ('oldest','newest'))` — the per-user order of the trip photo wall (`Me.config.tripPhotoOrder`, edited in Settings → History).
 
 Connection pragmas (set on open):
 
@@ -74,6 +76,7 @@ PRAGMA trusted_schema = OFF;
 | `created_at` | INTEGER | NOT NULL | |
 | `claimed_at` | INTEGER | NULL (added by 0003) | When this person first joined (first redeemed person invite). `NULL` = never joined yet. Once set it is never cleared: **person invites for this role are refused** (`409 already_claimed`); later links can only be `device` links, which never modify `display_name`. Existing users were backfilled from their earliest device/session. |
 | `history_map_limit` | INTEGER | NOT NULL DEFAULT 30 CHECK BETWEEN 1 AND 100 (added by 0005) | How many of the newest located pictures this person's History map shows (pins + photo rail); edited in Settings → History (`PATCH /me`). |
+| `trip_photo_order` | TEXT | NOT NULL DEFAULT `oldest` CHECK IN (`oldest`,`newest`) (added by 0007) | Per-user order of days and photos on the trip photo wall; edited in Settings → History (`PATCH /me { tripPhotoOrder }`). |
 
 ### 3.2 `devices`
 
@@ -285,10 +288,11 @@ Enqueue rule: for each non-`silent` message, insert one `pending` job per subscr
 | `trip_id` | TEXT | NOT NULL REFERENCES `trips`(id) ON DELETE CASCADE | Deleting a trip removes its image rows |
 | `media_id` | TEXT | NOT NULL REFERENCES `media`(id) ON DELETE CASCADE | One media row per trip photo; a media row can be used by at most one message **or** one trip photo (enforced in the services) |
 | `added_by` | TEXT | NOT NULL REFERENCES `users`(id) ON DELETE CASCADE | Who added the photo (on a personal trip always the creator) |
-| `lat` / `lon` | REAL | NULL, CHECK ranges | Saved location (EXIF GPS or device location), NULL when added without one |
-| `accuracy_m` | REAL | NULL, ≥ 0 | Only for `device` locations |
-| `location_source` | TEXT | NULL or CHECK IN (`exif`,`device`) | Where the location came from |
-| `created_at` | INTEGER | NOT NULL | Server time; photos are shown oldest first (story order); newest = cover |
+| `lat` / `lon` | REAL | NULL, CHECK ranges | Location from the photo's own EXIF GPS tags only, NULL when the file has no geo-tag or location saving was off. The uploader's current (device) location is never stored |
+| `accuracy_m` | REAL | NULL, ≥ 0 | Reserved: EXIF GPS has no accuracy — always NULL for new rows |
+| `location_source` | TEXT | NULL or CHECK IN (`exif`,`device`) | `exif` for every new row (the API rejects `device`); `device` only on legacy rows, cleared by migration 0007 |
+| `taken_at` | INTEGER | NULL (added by 0007) | When the photo was taken, in ms — from its EXIF date or file date; NULL = unknown. Photos are ordered by it (oldest first, unknown last); the newest dated photo is the cover |
+| `created_at` | INTEGER | NOT NULL | Server time when the photo was added to the trip; never used as the photo's date when `taken_at` exists (cover/order fallback only if no photo has a date) |
 
 Indexes: `trips_created(created_at DESC)`, `trip_images_trip(trip_id, created_at)`, `trip_images_media(media_id)`.
 

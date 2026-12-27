@@ -537,6 +537,20 @@ describe('profile', () => {
 		expect(auth.updateHistoryMapLimit('usr_partner', 0)).toBe(1);
 		auth.updateHistoryMapLimit('usr_partner', 30);
 
+		// Trip photo order is per user too: 'oldest' (default) or 'newest'; anything else is rejected.
+		expect(me.config.tripPhotoOrder).toBe('oldest');
+		expect(auth.updateTripPhotoOrder('usr_partner', 'newest')).toBe('newest');
+		expect(auth.getMe({ ...ctx, user: updated }).config.tripPhotoOrder).toBe('newest');
+		expect(auth.getMe({
+			user: { id: 'usr_owner', role: 'owner', displayName: 'Alex' },
+			device: ctx.device,
+			sessionId: ctx.sessionId,
+			token: ctx.token
+		}).config.tripPhotoOrder).toBe('oldest');
+		expect(() => auth.updateTripPhotoOrder('usr_partner', 'sideways' as never)).toThrow(/oldest.*newest/);
+		expect(auth.getMe({ ...ctx, user: updated }).config.tripPhotoOrder).toBe('newest');
+		auth.updateTripPhotoOrder('usr_partner', 'oldest');
+
 		// While the partner hasn't joined, the owner sees claimed: false.
 		db().prepare("UPDATE users SET claimed_at = NULL WHERE role = 'partner'").run();
 		const ownerAuth = {

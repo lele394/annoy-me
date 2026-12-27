@@ -35,6 +35,7 @@ interface TripImageRow {
 	lon: number | null;
 	accuracy_m: number | null;
 	location_source: 'exif' | 'device' | null;
+	taken_at: number | null;
 	created_at: number;
 }
 
@@ -78,14 +79,10 @@ function previewOf(notes: string): string {
 function rowToImage(row: TripImageRow): TripImage {
 	const mediaRow = getMediaRow(row.media_id);
 	if (!mediaRow) throw new ApiError(404, 'not_found', 'That photo could not be found.');
+	// Trip photos only ever carry the location from the image's own GPS tags (EXIF).
 	let location: PhotoLocation | null = null;
-	if (row.lat !== null && row.lon !== null) {
-		location = {
-			lat: row.lat,
-			lon: row.lon,
-			accuracyM: row.accuracy_m,
-			source: row.location_source === 'exif' ? 'exif' : 'device'
-		};
+	if (row.lat !== null && row.lon !== null && row.location_source === 'exif') {
+		location = { lat: row.lat, lon: row.lon, accuracyM: row.accuracy_m, source: 'exif' };
 	}
 	return {
 		id: row.id,
@@ -93,18 +90,20 @@ function rowToImage(row: TripImageRow): TripImage {
 		media: mediaApiFromRow(mediaRow),
 		addedBy: row.added_by_role,
 		location,
+		takenAt: row.taken_at !== null ? iso(row.taken_at) : null,
 		createdAt: iso(row.created_at)
 	};
 }
 
+/** Photos in taken order, oldest first; photos with an unknown taken date come last. */
 function listTripImages(tripId: string): TripImage[] {
 	const rows = db()
 		.prepare(
 			`SELECT ti.id, ti.trip_id, ti.media_id, ti.added_by, u.role AS added_by_role,
-			        ti.lat, ti.lon, ti.accuracy_m, ti.location_source, ti.created_at
+			        ti.lat, ti.lon, ti.accuracy_m, ti.location_source, ti.taken_at, ti.created_at
 			 FROM trip_images ti JOIN users u ON u.id = ti.added_by
 			 WHERE ti.trip_id = ?
-			 ORDER BY ti.created_at ASC, ti.rowid ASC`
+			 ORDER BY (ti.taken_at IS NULL) ASC, ti.taken_at ASC, ti.created_at ASC, ti.rowid ASC`
 		)
 		.all(tripId) as unknown as TripImageRow[];
 	return rows.map(rowToImage);
@@ -131,7 +130,8 @@ export function listTrips(auth: AuthContext): TripSummary[] {
 			        (SELECT COUNT(*) FROM trip_images ti WHERE ti.trip_id = t.id) AS image_count,
 			        (SELECT COUNT(*) FROM trip_images ti WHERE ti.trip_id = t.id AND ti.lat IS NOT NULL) AS located_count,
 			        (SELECT ti.media_id FROM trip_images ti WHERE ti.trip_id = t.id
-			          ORDER BY ti.created_at DESC, ti.rowid DESC LIMIT 1) AS cover_media_id
+			          ORDER BY (ti.taken_at IS NULL) ASC, ti.taken_at DESC, ti.created_at DESC, ti.rowid DESC
+			          LIMIT 1) AS cover_media_id
 			 FROM trips t JOIN users u ON u.id = t.created_by
 			 ORDER BY t.created_at DESC, t.rowid DESC`
 		)
@@ -149,11 +149,20 @@ export function listTrips(auth: AuthContext): TripSummary[] {
 	});
 }
 
-/** One trip with its photos (oldest first). Any signed-in member of the pair may view it. */
+/** One trip with its photos (oldest taken first, unknown dates last). Any signed-in member may view it. */
 export function getTrip(auth: AuthContext, id: string): TripDetail {
 	const row = requireTrip(id);
 	const images = listTripImages(id);
-	const newest = images.length > 0 ? images[images.length - 1] : null;
+	// Cover = the photo taken latest (images without a taken date never outrank dated ones;
+	// if none has a date, fall back to the one added last).
+	let newest: TripImage | null = null;
+	for (let i = images.length - 1; i >= 0; i -= 1) {
+		if (images[i].takenAt !== null) {
+			newest = images[i];
+			break;
+		}
+	}
+	if (!newest && images.length > 0) newest = images[images.length - 1];
 	let locatedCount = 0;
 	for (const image of images) if (image.location) locatedCount += 1;
 	return {
@@ -229,18 +238,24 @@ export async function deleteTrip(auth: AuthContext, id: string): Promise<void> {
 
 export interface AddTripImageInput {
 	mediaId: string;
+	/** Location from the image's own GPS tags only (never the uploader's current location). */
 	location?: {
 		lat: number;
 		lon: number;
 		accuracyM?: number | null;
-		source: 'exif' | 'device';
+		source: 'exif';
 	} | null;
+	/** When the photo was taken (ISO date-time, from the image's own date); null/omitted = unknown. */
+	takenAt?: string | null;
 }
 
 /**
  * Attach a freshly uploaded media item to a trip. Only the trip's owner(s) may add photos:
  * the creator of a personal trip, or either person on a duo trip. The photo must be the
  * uploader's own upload and not already used by a message or another trip.
+ *
+ * Metadata comes from the image itself: EXIF GPS for the location (a 'device' source is rejected
+ * — the uploader's current location/time are never used) and the image's capture date for takenAt.
  */
 export function addTripImage(auth: AuthContext, tripId: string, input: AddTripImageInput): TripImage {
 	const trip = requireTrip(tripId);
@@ -259,14 +274,30 @@ export function addTripImage(auth: AuthContext, tripId: string, input: AddTripIm
 	if (inTrip) throw new ApiError(409, 'conflict', 'That photo is already in a trip.');
 
 	const location = input.location ?? null;
+	if (location && location.source !== 'exif') {
+		throw new ApiError(
+			400,
+			'validation_error',
+			'Trip photos only keep the location from the image’s own GPS tags — the uploader’s current location is never used.'
+		);
+	}
+	let takenAt: number | null = null;
+	if (input.takenAt !== undefined && input.takenAt !== null) {
+		const parsed = Date.parse(input.takenAt);
+		if (!Number.isFinite(parsed)) {
+			throw new ApiError(400, 'validation_error', 'takenAt must be an ISO date-time (when the photo was taken).');
+		}
+		takenAt = Math.round(parsed);
+	}
+
 	const id = newId('timg', 12);
 	const now = Date.now();
 	tx((database) => {
 		database
 			.prepare(
 				`INSERT INTO trip_images
-				   (id, trip_id, media_id, added_by, lat, lon, accuracy_m, location_source, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+				   (id, trip_id, media_id, added_by, lat, lon, accuracy_m, location_source, taken_at, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 			)
 			.run(
 				id,
@@ -276,7 +307,8 @@ export function addTripImage(auth: AuthContext, tripId: string, input: AddTripIm
 				location?.lat ?? null,
 				location?.lon ?? null,
 				location?.accuracyM ?? null,
-				location?.source ?? null,
+				location ? 'exif' : null,
+				takenAt,
 				now
 			);
 		database.prepare('UPDATE trips SET updated_at = ? WHERE id = ?').run(now, tripId);
@@ -284,7 +316,7 @@ export function addTripImage(auth: AuthContext, tripId: string, input: AddTripIm
 	const row = db()
 		.prepare(
 			`SELECT ti.id, ti.trip_id, ti.media_id, ti.added_by, u.role AS added_by_role,
-			        ti.lat, ti.lon, ti.accuracy_m, ti.location_source, ti.created_at
+			        ti.lat, ti.lon, ti.accuracy_m, ti.location_source, ti.taken_at, ti.created_at
 			 FROM trip_images ti JOIN users u ON u.id = ti.added_by WHERE ti.id = ?`
 		)
 		.get(id) as unknown as TripImageRow;

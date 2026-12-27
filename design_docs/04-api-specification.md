@@ -49,11 +49,12 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | Media upload request | ≤ 12 MB; ≤ 25 MP source; output long edge ≤ 2560 px WebP (thumb 480 px) |
 | Trip name | 1–80 chars after trim |
 | Trip notes ("What happened") | **No length limit** — any string is stored and returned as-is (line breaks preserved); only the server's HTTP body limit (13 MB) applies |
-| Trip photos | any number per trip (media rate limit applies); location optional, same shape/rules as picture location (`lat`/`lon`/`accuracyM`/`source`), only the uploader's own fresh upload, and a media row can be used by at most one message or one trip photo |
+| Trip photos | any number per trip (media rate limit applies); location optional and **EXIF GPS only** (`lat`/`lon`/`accuracyM?`/`source: "exif"` — `source: "device"` is rejected with `400 validation_error`; the uploader's current location is never accepted), `takenAt` optional ISO date-time from the image's own date (EXIF/file date; `null` = unknown, never the upload time), only the uploader's own fresh upload, and a media row can be used by at most one message or one trip photo |
 | Telemetry batch | 1–500 samples; request ≤ 256 KB |
 | `GET /messages` limit | default 50, max 100 |
 | `GET /history/photos` limit | default 100, max 200 (returns `photos` + `hasMore`) |
 | History map limit (`users.history_map_limit`) | 1–100, default 30 — per-user setting (`Me.config.historyMapLimit`) |
+| Trip photo order (`users.trip_photo_order`) | `oldest` (default) or `newest` — per-user setting (`Me.config.tripPhotoOrder`) |
 | Interaction retention (`MESSAGE_RETENTION_COUNT`, server) | 0–100 000, default **200** — only the newest N `silent`/`notify` messages are kept; `picture`/`drawing` messages are kept forever and never count; `0` = keep all |
 | First-account onboarding (`POST /auth/first-account`) | allowed only while **both** `users.claimed_at` are `NULL`; creates `owner` + a 24 h `person` invite for `partner` in one transaction; afterwards `409 already_claimed` |
 | Install reset (`POST /admin/reset` / `npm run reset`) | moves the whole `DATA_DIR` into `${BACKUP_DIR}/reset-<stamp>/data` (never deleted), then a fresh install (2 unclaimed accounts, 0 rows); `.env` untouched |
@@ -114,6 +115,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
     "drawingEnabled": true,
     "locationIntervalMinutes": 5,
     "historyMapLimit": 30,
+    "tripPhotoOrder": "oldest",
     "maxTextLength": 2000,
     "maxCaptionLength": 500,
     "maxUploadBytes": 12582912,
@@ -121,7 +123,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
   }
 }
 ```
-`config` is what the PWA needs at boot (push key, limits, polling interval for telemetry, feature flag for the Draw tab, and `historyMapLimit` — how many of the newest located pictures the caller's History map shows, 1–100, default 30). `partner.displayName` is the other user's display name; `partner.claimed` = that person has joined at least once (`users.claimed_at IS NOT NULL`), i.e. their account is locked and only device links can be created for it. `partner.invite` = `{ "id": "inv_…", "expiresAt": "2026-12-27T01:13:07.413Z" }` for the current **live** (unused, unexpired) `person` invite while the other account is still unclaimed, otherwise `null` — id + expiry only, never the code. Home compares it with the link it holds to pop "Your invite link expired / was replaced" and to show "A link is already active" after a reload. Heart-rate fields and the `/telemetry/heart-rate` endpoint remain in the API, but the PWA hides the heart-rate UI for now ([13 DR-25](./13-design-review.md)).
+`config` is what the PWA needs at boot (push key, limits, polling interval for telemetry, feature flag for the Draw tab, `historyMapLimit` — how many of the newest located pictures the caller's History map shows, 1–100, default 30 — and `tripPhotoOrder` — `"oldest"` or `"newest"` order of the trip photo wall). `partner.displayName` is the other user's display name; `partner.claimed` = that person has joined at least once (`users.claimed_at IS NOT NULL`), i.e. their account is locked and only device links can be created for it. `partner.invite` = `{ "id": "inv_…", "expiresAt": "2026-12-27T01:13:07.413Z" }` for the current **live** (unused, unexpired) `person` invite while the other account is still unclaimed, otherwise `null` — id + expiry only, never the code. Home compares it with the link it holds to pop "Your invite link expired / was replaced" and to show "A link is already active" after a reload. Heart-rate fields and the `/telemetry/heart-rate` endpoint remain in the API, but the PWA hides the heart-rate UI for now ([13 DR-25](./13-design-review.md)).
 
 ### `InstallState`, `FirstAccountResponse`, `InstallResetResponse`
 ```json
@@ -189,7 +191,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
   "createdAt": "2026-12-26T23:58:00.000Z", "updatedAt": "2026-12-27T00:02:11.000Z",
   "canEdit": true }
 
-// TripDetail (GET/POST/PATCH /trips…): the summary + the full notes + images oldest-first
+// TripDetail (GET/POST/PATCH /trips…): the summary + the full notes + images oldest taken first (unknown dates last)
 { "id": "trip_…", "title": "…", "kind": "personal", "createdBy": "partner", "imageCount": 1, "locatedCount": 1,
   "coverThumbUrl": "…", "coverFullUrl": "…", "notesPreview": "…", "createdAt": "…", "updatedAt": "…",
   "canEdit": false,
@@ -198,8 +200,9 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
     { "id": "timg_…", "tripId": "trip_…",
       "media": { "id": "med_…", "width": 2560, "height": 1920, "mime": "image/webp", "sizeBytes": 412345,
                  "thumbUrl": "/api/v1/media/med_…?variant=thumb", "fullUrl": "/api/v1/media/med_…" },
-      "addedBy": "partner", "createdAt": "2026-12-27T00:01:00.000Z",
-      "location": { "lat": 46.2044, "lon": 6.1432, "accuracyM": 15, "source": "device" } }
+      "addedBy": "partner", "takenAt": "2026-07-10T09:00:00.000Z", "createdAt": "2026-12-27T00:01:00.000Z",
+      "location": { "lat": 46.2044, "lon": 6.1432, "accuracyM": null, "source": "exif" } }
+    // location is null when the photo has no EXIF GPS (or location saving was off); takenAt is null when the image has no date
   ] }
 ```
 - `kind`: `"personal"` (owned by its creator only) or `"duo"` (owned by both people). `canEdit` = the caller owns the trip: personal → `createdBy` is the caller; duo → always true for signed-in members. Owners can edit name + notes, add/remove photos and delete the trip; the other person can view everything but every write returns `403 forbidden`.
@@ -220,7 +223,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | POST | `/auth/first-account` | — | — | Fresh install only: create user one (`owner`) with name + device, and return a 24 h `person` invite link for user two |
 | POST | `/auth/logout` | ✓ | any | Revoke current session, clear cookie |
 | GET | `/me` | ✓ | any | Bootstrap payload for the PWA (includes `partner.claimed`) |
-| PATCH | `/me` | ✓ | any | Change own `displayName` and/or `historyMapLimit` |
+| PATCH | `/me` | ✓ | any | Change own `displayName`, `historyMapLimit` and/or `tripPhotoOrder` |
 | GET | `/invites` | ✓ | any | List invites without codes (owner: all; partner: her account's) |
 | POST | `/invites` | ✓ | any | Mint an invite: device link for the caller's own account, or a person invite for the other person while they have never joined |
 | GET | `/devices` | ✓ | any | Devices, push counts, presence, push health (owner: all devices; partner: her own) |
@@ -246,10 +249,10 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | POST | `/admin/reset` | ✓ | owner | Move the data directory into a backup set, then bootstrap a fresh install (all sessions end, cookie cleared) |
 | GET | `/trips` | ✓ | any | List every trip (newest first): summary + counts + cover + `notesPreview` + `canEdit` |
 | POST | `/trips` | ✓ | any | Create a trip `{ title, kind: "personal"\|"duo", notes? }` → `{ trip }` (caller becomes creator/owner) |
-| GET | `/trips/{id}` | ✓ | any | One trip with `notes` (full, unlimited) and `images` oldest-first + `canEdit` |
+| GET | `/trips/{id}` | ✓ | any | One trip with `notes` (full, unlimited) and `images` oldest taken first (unknown dates last) + `canEdit` |
 | PATCH | `/trips/{id}` | ✓ | owner(s) | Edit `title` and/or `notes` (no length limit); `403` for the non-creator on a personal trip |
 | DELETE | `/trips/{id}` | ✓ | owner(s) | Delete the trip, its photos + unreferenced media files |
-| POST | `/trips/{id}/images` | ✓ | owner(s) | Add a photo to a trip `{ mediaId, location? }` (personal → creator only; duo → both) |
+| POST | `/trips/{id}/images` | ✓ | owner(s) | Add a photo to a trip `{ mediaId, location?, takenAt? }` — location EXIF-only (`source: "exif"`), `takenAt` from the image (personal → creator only; duo → both) |
 | DELETE | `/trips/{id}/images/{imageId}` | ✓ | owner(s) | Remove one photo from a trip (+ media files when unreferenced) |
 
 ---
@@ -307,7 +310,7 @@ Revokes the current session (`revoked_at = now`), clears the cookie. `204`.
 Returns `Me` (§2). Also updates `devices.last_seen_at` opportunistically (throttled).
 
 ### 4.5 `PATCH /me` (any role)
-Request (any subset, at least one): `{ "displayName": "Alex", "historyMapLimit": 30 }` — `displayName` 1–40 chars trimmed; `historyMapLimit` integer 1–100 (how many of the newest located pictures the caller's History map shows). `200 { "user": User, "config": MeConfig }`. Only the caller's own profile/config changes.
+Request (any subset, at least one): `{ "displayName": "Alex", "historyMapLimit": 30, "tripPhotoOrder": "newest" }` — `displayName` 1–40 chars trimmed; `historyMapLimit` integer 1–100 (how many of the newest located pictures the caller's History map shows); `tripPhotoOrder` `"oldest"` or `"newest"` (order of days and photos on the trip photo wall). `200 { "user": User, "config": MeConfig }`. Only the caller's own profile/config changes.
 
 ### 4.6 `GET /invites` (any role)
 ```json
@@ -466,7 +469,7 @@ Request: `{ "confirm": "RESET" }` (exact string, else `400 validation_error`). O
 Request: `{ "title": "Lisbon weekend", "kind": "personal" | "duo", "notes": "…" }` (`title` 1–80 trimmed; `kind` required; `notes` optional string, **no length limit**). Inserts the trip with `created_by = caller` and returns `201 { "trip": TripDetail }` (with `canEdit: true`). Errors: `400 validation_error`. Rate limit 30 / hour / user.
 
 ### 4.32 `GET /trips/{id}` (any role)
-`200 { "trip": TripDetail }` — full notes and photos oldest-first. `404 not_found` for unknown ids. Viewing is allowed for both people, whatever the kind.
+`200 { "trip": TripDetail }` — full notes and photos oldest taken first (`takenAt` asc, photos with an unknown date last, ties by upload time). The cover is the latest-taken dated photo (falling back to the photo added last only when no photo has a date). `404 not_found` for unknown ids. Viewing is allowed for both people, whatever the kind.
 
 ### 4.33 `PATCH /trips/{id}` (owner(s) only)
 Request (any subset, at least one): `{ "title"?: string, "notes"?: string }` — `notes` has **no length limit** and is stored verbatim (line breaks kept). Owner check: `kind = 'duo'` → either signed-in member; `personal` → only `created_by` (`403 forbidden` otherwise — "Only the creator of a personal trip can add photos or edit it."). `200 { "trip": TripDetail }`. Bumps `updated_at`. Errors: `400 validation_error`, `403 forbidden`, `404 not_found`. Rate limit 300 / hour / user.
@@ -475,7 +478,7 @@ Request (any subset, at least one): `{ "title"?: string, "notes"?: string }` —
 Deletes the trip (cascades `trip_images`) and then deletes each photo's media files when nothing else references them. `204`. `403 forbidden` for the non-creator on a personal trip, `404 not_found` if unknown. Rate limit 300 / hour / user.
 
 ### 4.35 `POST /trips/{id}/images` (owner(s) only)
-Request: `{ "mediaId": "med_…", "location"?: { lat, lon, accuracyM?, source: "exif"|"device" } | null }`. The media must be the caller's own upload from `POST /media` and not already attached to a message (`409 conflict` "already sent in a message") or to any trip (`409 conflict` "already in a trip"); another user's upload → `400 validation_error`. Personal trip → only the creator (`403 forbidden`); duo trip → both people. `201 { "image": TripImage }`; bumps the trip's `updated_at`. Rate limit 300 / hour / user.
+Request: `{ "mediaId": "med_…", "location"?: { lat, lon, accuracyM?, source: "exif" } | null, "takenAt"?: ISO-8601 date-time | null }`. **Metadata comes from the image itself:** `location` must have `source: "exif"` (a `"device"` location — the uploader's current position — is rejected with `400 validation_error`), and `takenAt` is when the photo was taken (the client reads the file's EXIF date, falling back to the file date; `null`/omitted = unknown). The media must be the caller's own upload from `POST /media` and not already attached to a message (`409 conflict` "already sent in a message") or to any trip (`409 conflict` "already in a trip"); another user's upload → `400 validation_error`; an unparseable `takenAt` → `400 validation_error`. Personal trip → only the creator (`403 forbidden`); duo trip → both people. `201 { "image": TripImage }`; bumps the trip's `updated_at`. Rate limit 300 / hour / user.
 
 ### 4.36 `DELETE /trips/{id}/images/{imageId}` (owner(s) only)
 Removes the photo from the trip (owner(s): creator on a personal trip, either person on a duo trip), bumps `updated_at`, deletes the media row + files when no message or trip photo references them anymore. `204`. `403 forbidden` / `404 not_found`. Rate limit 300 / hour / user.

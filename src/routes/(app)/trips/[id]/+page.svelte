@@ -3,8 +3,8 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
-	import { currentDeviceLocation, downscaleImage, readExifGps } from '#lib/client/images.ts';
-	import { dayLabel, formatClock, formatCoords, timeAgo } from '#lib/client/format.ts';
+	import { downscaleImage, readTripImageMeta } from '#lib/client/images.ts';
+	import { formatClock, formatCoords } from '#lib/client/format.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -13,7 +13,8 @@
 	import Sheet from '#lib/components/Sheet.svelte';
 	import Switch from '#lib/components/Switch.svelte';
 	import TripMap from '#lib/components/TripMap.svelte';
-	import type { PhotoLocation, Role, TripDetail, TripImage } from '#lib/shared/types.ts';
+	import { groupTripImagesByDay, tripDayLabel } from '#lib/shared/trip-order.ts';
+	import type { PhotoLocation, Role, TripDetail, TripImage, TripPhotoOrder } from '#lib/shared/types.ts';
 
 	let me = $derived(session.me);
 	let myRole = $derived<Role>(me?.user.role ?? 'owner');
@@ -46,21 +47,13 @@
 	let uploadTotal = $state(0);
 
 	let locatedImages = $derived(trip ? trip.images.filter((image) => image.location !== null) : []);
+	/** Photos without GPS info in the file — listed as a count, never pinned on the map. */
+	let untaggedCount = $derived(trip ? trip.images.length - locatedImages.length : 0);
+	/** Per-user setting (Settings → History): oldest first (default) or newest first. */
+	let photoOrder = $derived<TripPhotoOrder>(me?.config.tripPhotoOrder === 'newest' ? 'newest' : 'oldest');
 
-	/** Photos grouped by day (oldest first — story order). */
-	let days = $derived.by(() => {
-		const groups: Array<{ label: string; items: TripImage[] }> = [];
-		for (const image of trip?.images ?? []) {
-			const label = dayLabel(image.createdAt, nowMs);
-			const last = groups[groups.length - 1];
-			if (last && last.label === label && image.createdAt.slice(0, 10) === last.items[0].createdAt.slice(0, 10)) {
-				last.items.push(image);
-			} else {
-				groups.push({ label, items: [image] });
-			}
-		}
-		return groups;
-	});
+	/** Photos grouped by the day they were taken (from each image's own date), in the chosen order. */
+	let days = $derived(groupTripImagesByDay(trip?.images ?? [], photoOrder, nowMs));
 
 	function lowerNameOf(role: Role): string {
 		return role === myRole ? 'you' : otherName;
@@ -74,6 +67,22 @@
 		const date = new Date(iso);
 		if (Number.isNaN(date.getTime())) return '';
 		return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+	}
+
+	/** "Today" / "Sat, Dec 27" from the photo's own date; "date unknown" when it has none. */
+	function takenLabel(image: TripImage): string {
+		if (!image.takenAt) return 'date unknown';
+		const ms = Date.parse(image.takenAt);
+		return Number.isFinite(ms) ? tripDayLabel(ms, nowMs) : 'date unknown';
+	}
+
+	/** "Sat, Dec 27, 2026 · 2:30 PM" from the photo's own date; "Date unknown" when it has none. */
+	function takenFull(image: TripImage): string {
+		if (!image.takenAt) return 'Date unknown';
+		const date = new Date(image.takenAt);
+		if (Number.isNaN(date.getTime())) return 'Date unknown';
+		const day = date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+		return `${day} · ${formatClock(image.takenAt)}`;
 	}
 
 	function mapUrlFor(location: PhotoLocation): string {
@@ -180,7 +189,8 @@
 		}
 	}
 
-	// ---- photos: add a batch (EXIF GPS first, device location fallback; toggle off = no location)
+	// ---- photos: add a batch (each photo's own EXIF GPS + capture date; never the device's
+	// current location or time; toggle off = no location saved)
 	async function onFilesChosen(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
 		const files = Array.from(input.files ?? []);
@@ -199,27 +209,24 @@
 		let added = 0;
 		let failed = 0;
 		let firstError = '';
-		let missingLocation = false;
-		let deviceLocation: PhotoLocation | null | undefined;
 		try {
 			for (const file of files) {
 				try {
-					const exif = keepLocation ? await readExifGps(file) : null;
+					// Read the image's own metadata first (the canvas downscale strips it).
+					const meta = await readTripImageMeta(file);
 					const blob = await downscaleImage(file, { maxBytes });
 					let location: PhotoLocation | null = null;
-					if (keepLocation) {
-						if (exif) {
-							location = { lat: exif.lat, lon: exif.lon, accuracyM: null, source: 'exif' };
-						} else {
-							if (deviceLocation === undefined) deviceLocation = await currentDeviceLocation();
-							location = deviceLocation;
-							if (!location) missingLocation = true;
-						}
+					if (keepLocation && meta.gps) {
+						location = { lat: meta.gps.lat, lon: meta.gps.lon, accuracyM: null, source: 'exif' };
 					}
 					const form = new FormData();
 					form.append('file', new File([blob], 'upload.jpg', { type: 'image/jpeg' }));
 					const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
-					const payload: Record<string, unknown> = { mediaId: uploaded.media.id };
+					const payload: Record<string, unknown> = {
+						mediaId: uploaded.media.id,
+						// The photo's own capture date (EXIF, else the file's date); null when unknown.
+						takenAt: meta.takenAt !== null ? new Date(meta.takenAt).toISOString() : null
+					};
 					if (location) payload.location = location;
 					await api.post<{ image: TripImage }>(`/api/v1/trips/${tripRef}/images`, payload);
 					added += 1;
@@ -240,9 +247,6 @@
 			toasts.show(`Added ${added} photo${added === 1 ? '' : 's'} — ${failed} failed`, 'error');
 		} else if (failed > 0) {
 			toasts.show(firstError || "Couldn't add those photos.", 'error');
-		}
-		if (missingLocation && added > 0) {
-			toasts.show("Couldn't get your location — those photos were added without it.", 'default');
 		}
 	}
 
@@ -351,12 +355,27 @@
 				<p class="mt-1 text-center text-xs text-[var(--ink-soft)]">
 					Tap a pin to see its photo — pins with a number hold several photos taken at the same spot.
 				</p>
+				{#if untaggedCount > 0}
+					<p
+						class="mx-auto mt-2.5 flex w-fit items-center gap-1.5 rounded-full border-2 border-dashed border-[var(--hairline)] px-3 py-1 text-xs font-medium text-[var(--ink-soft)]"
+					>
+						<Icon name="image" size={13} />
+						{untaggedCount} image{untaggedCount === 1 ? '' : 's'} with no geo-tag
+					</p>
+				{/if}
 			</section>
 		{:else if trip.images.length > 0}
-			<p class="mt-5 rounded-[18px] border-2 border-dashed border-[var(--hairline)] px-4 py-3 text-center text-xs leading-relaxed text-[var(--ink-soft)]">
-				None of these photos have a saved location yet, so there's nothing on the map — photos added with location on
-				show up here as pins.
-			</p>
+			<div
+				class="mt-5 rounded-[18px] border-2 border-dashed border-[var(--hairline)] px-4 py-3.5 text-center"
+			>
+				<p class="font-display text-[15px] leading-tight">
+					{trip.images.length} image{trip.images.length === 1 ? '' : 's'} with no geo-tag
+				</p>
+				<p class="mt-1 text-xs leading-relaxed text-[var(--ink-soft)]">
+					Pins come only from each photo's own GPS info, never from where you are when uploading — so there's nothing
+					on the map.
+				</p>
+			</div>
 		{/if}
 
 		<!-- Notes -->
@@ -458,7 +477,7 @@
 					<div class="min-w-0">
 						<p class="font-display text-[15px] leading-tight">Save location with these photos</p>
 						<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
-							Uses each photo's own GPS tags when it has them, otherwise your current location. Off = no location
+							From each photo's own GPS tags when the file has them — never your current location. Off = no location
 							saved.
 						</p>
 					</div>
@@ -483,12 +502,12 @@
 					<h3 class="mt-2 text-[21px] leading-tight">No photos in this trip yet</h3>
 					<p class="mt-1 max-w-[270px] text-sm leading-relaxed text-[var(--ink-soft)]">
 						{trip.canEdit
-							? 'Add the first one — photos with a location show up as pins on the map.'
+							? 'Add the first one — photos with GPS info in the file show up as pins on the map.'
 							: 'Nothing here yet. Check back later.'}
 					</p>
 				</div>
 			{:else}
-				{#each days as day (day.label + day.items[0].id)}
+				{#each days as day (day.key)}
 					<section class="mt-5" aria-label={day.label}>
 						<h3 class="eyebrow mb-2.5 px-1">{day.label}</h3>
 						<div class="grid grid-cols-3 gap-2 min-[520px]:grid-cols-4">
@@ -497,7 +516,7 @@
 									type="button"
 									onclick={() => (viewer = image)}
 									class="relative aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
-									aria-label={`Open photo added by ${lowerNameOf(image.addedBy)} ${timeAgo(image.createdAt, nowMs)}`}
+									aria-label={`Open photo taken ${takenLabel(image)} — added by ${lowerNameOf(image.addedBy)}`}
 								>
 									<img src={image.media.thumbUrl} alt="" class="h-full w-full object-cover" loading="lazy" />
 									{#if trip.kind === 'duo'}
@@ -639,8 +658,13 @@
 				</span>
 				<div class="min-w-0">
 					<p class="truncate font-display text-lg leading-tight">{trip.title}</p>
+					<p class="text-xs text-[var(--ink-soft)]">added by {lowerNameOf(viewer.addedBy)}</p>
 					<p class="text-xs text-[var(--ink-soft)]">
-						added by {lowerNameOf(viewer.addedBy)} · {dayLabel(viewer.createdAt, nowMs)} · {formatClock(viewer.createdAt)}
+						{#if viewer.takenAt}
+							Taken {takenFull(viewer)}
+						{:else}
+							Date unknown
+						{/if}
 					</p>
 				</div>
 			</div>
@@ -667,13 +691,7 @@
 						<p class="font-display text-[16px] leading-tight">
 							{formatCoords(viewer.location.lat, viewer.location.lon)}
 						</p>
-						<p class="text-xs text-[var(--ink-soft)]">
-							{viewer.location.source === 'exif'
-								? "From the photo's own GPS tags"
-								: viewer.addedBy === myRole
-									? 'From your device location'
-									: `From ${otherName}’s device location`}{#if viewer.location.source === 'device' && viewer.location.accuracyM}{' '}· ± {Math.round(viewer.location.accuracyM)} m{/if}
-						</p>
+						<p class="text-xs text-[var(--ink-soft)]">From the photo's own GPS tags</p>
 					</div>
 					<a
 						class="btn btn-sm btn-sky shrink-0"
@@ -686,7 +704,7 @@
 					</a>
 				</div>
 			{:else}
-				<p class="text-xs text-[var(--ink-soft)]">No location saved for this photo.</p>
+				<p class="text-xs text-[var(--ink-soft)]">This photo has no geo-tag — it stays off the map.</p>
 			{/if}
 
 			<a

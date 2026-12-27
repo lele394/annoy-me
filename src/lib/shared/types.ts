@@ -26,6 +26,8 @@ export interface MeConfig {
 	locationIntervalMinutes: number;
 	/** How many of the newest located pictures the History map shows (1–100, default 30). */
 	historyMapLimit: number;
+	/** Per-user order of the trip photo wall: oldest first (default) or newest first. */
+	tripPhotoOrder: TripPhotoOrder;
 	maxTextLength: number;
 	maxCaptionLength: number;
 	maxUploadBytes: number;
@@ -89,6 +91,8 @@ export interface PhotoHistoryResponse {
 }
 
 export type TripKind = 'personal' | 'duo';
+/** Order of days and photos on the trip photo wall (per-user setting). */
+export type TripPhotoOrder = 'oldest' | 'newest';
 
 /** One photo inside a trip (stored through the normal media pipeline, linked to the trip). */
 export interface TripImage {
@@ -97,8 +101,17 @@ export interface TripImage {
 	media: MessageMedia;
 	/** Who added it to the trip. */
 	addedBy: Role;
-	/** Saved location of the photo (EXIF GPS or device location at upload), or null. */
+	/**
+	 * Location from the photo's own EXIF GPS tags only (never the uploader's current location),
+	 * or null when the image has no geo-tag / location saving was off.
+	 */
 	location: PhotoLocation | null;
+	/**
+	 * When the photo was taken, from its own EXIF date (DateTimeOriginal → CreateDate →
+	 * ModifyDate), falling back to the image file's date — never the upload time. Null = unknown.
+	 */
+	takenAt: string | null;
+	/** When the photo was added to the trip. */
 	createdAt: string;
 }
 
@@ -128,7 +141,7 @@ export interface TripSummary {
 export interface TripDetail extends TripSummary {
 	/** Free-form notes — no length limit. */
 	notes: string;
-	/** Oldest first (story order). */
+	/** Oldest taken first (unknown dates last); the client orders days per `config.tripPhotoOrder`. */
 	images: TripImage[];
 }
 

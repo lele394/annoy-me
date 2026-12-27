@@ -93,7 +93,7 @@ For real deployments set `ORIGIN` to your HTTPS origin, set `BODY_SIZE_LIMIT=13M
 | `npm run dev` | Vite dev server on `http://localhost:5173` (no service worker) |
 | `npm run build` / `npm start` | Build with adapter-node → `build/`; `npm start` runs `node --env-file-if-exists=.env build` (loads `.env` before adapter-node reads `PORT` / `HOST` / `BODY_SIZE_LIMIT`) |
 | `npm run check` | `svelte-kit sync` + `svelte-check` (expects 0 errors / 0 warnings) |
-| `npm test` | Vitest service + installer + trips + version + updater tests (temp SQLite per file; 117 tests) |
+| `npm test` | Vitest service + installer + trips + version + updater tests (temp SQLite per file; 124 tests) |
 | `npm run hooks:install` | Point git's `core.hooksPath` at `.githooks` so commits bump the patch version (already done by `npm install` via `prepare`) |
 | `npm run version:bump` | Bump the patch version in `package.json` + `package-lock.json` yourself (the pre-commit hook does this on every commit) |
 | `npm run setup` | Create `.env` (+ VAPID keys), data dir, DB, seed the two accounts (unclaimed, neutral placeholders "Me" / "Partner") and default sharing. Safe to re-run |
@@ -161,7 +161,7 @@ src/routes/          (app) Home / History / Live map (page) / Settings (+ legacy
 src/service-worker.ts
 scripts/             install, install-lib, update, update-lib, ensure-node, setup, invite, backup, reset, reset-push, make-icons, build-map-style, build-info, bump-version, install-hooks  ·  .githooks/pre-commit  ·  root: install.sh, update.sh
 deploy/              cloudflared-config.yml.example  ·  .github/workflows/ci.yml
-tests/               12 Vitest files (117 tests)
+tests/               13 Vitest files (124 tests)
 design_docs/         00–13 + adr/
 ```
 

@@ -32,14 +32,23 @@ export const InstallResetSchema = z.object({
 		.refine((value) => value === 'RESET', { message: 'Type RESET to confirm the reset.' })
 });
 
+export const TripPhotoOrderSchema = z.enum(['oldest', 'newest']);
+
 export const ProfilePatchSchema = z
 	.object({
 		displayName: trimmed(1, 40).optional(),
-		historyMapLimit: z.number().int().min(1).max(100).optional()
+		historyMapLimit: z.number().int().min(1).max(100).optional(),
+		tripPhotoOrder: TripPhotoOrderSchema.optional()
 	})
-	.refine((value) => value.displayName !== undefined || value.historyMapLimit !== undefined, {
-		message: 'Provide a displayName or historyMapLimit to update'
-	});
+	.refine(
+		(value) =>
+			value.displayName !== undefined ||
+			value.historyMapLimit !== undefined ||
+			value.tripPhotoOrder !== undefined,
+		{
+			message: 'Provide a displayName, historyMapLimit or tripPhotoOrder to update'
+		}
+	);
 
 export const InviteKindSchema = z.enum(['person', 'device']);
 
@@ -100,11 +109,24 @@ export const TripPatchSchema = z
 		message: 'Provide a title or notes to update'
 	});
 
+/**
+ * Trip photos only keep the location that lives in the image itself (EXIF GPS) — the uploader's
+ * current device location is never accepted (`source` must be 'exif').
+ */
+export const TripPhotoLocationSchema = z.object({
+	lat: z.number().min(-90).max(90),
+	lon: z.number().min(-180).max(180),
+	accuracyM: z.number().min(0).max(1_000_000).nullish(),
+	source: z.literal('exif')
+});
+
 export const TripImageCreateSchema = z.object({
 	mediaId: z
 		.string()
 		.regex(/^med_[A-Za-z0-9_-]{10,64}$/),
-	location: PhotoLocationSchema.nullish()
+	location: TripPhotoLocationSchema.nullish(),
+	/** When the photo was taken (ISO date-time, from the image's own EXIF/file date); null = unknown. */
+	takenAt: z.iso.datetime({ offset: true }).nullish()
 });
 
 export const MessageCreateSchema = z.object({

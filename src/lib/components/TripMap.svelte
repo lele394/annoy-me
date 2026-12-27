@@ -97,8 +97,12 @@
 					onselect(only);
 				});
 			} else {
-				// Story order: the cluster's centre is the anchor; the newest photo is the cover.
-				const newest = members[members.length - 1];
+				// The cluster's centre is the anchor; the newest photo (by when it was taken) is the cover.
+				const timeOf = (image: TripImage) => {
+					const ms = Date.parse(image.takenAt ?? image.createdAt);
+					return Number.isFinite(ms) ? ms : 0;
+				};
+				const newest = members.reduce((best, image) => (timeOf(image) >= timeOf(best) ? image : best), members[0]);
 				element = kit.createTripClusterPin({
 					count: members.length,
 					thumbUrl: newest.media.thumbUrl,

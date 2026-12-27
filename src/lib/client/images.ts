@@ -1,11 +1,25 @@
 // Client-side photo helpers shared by the composer (pictures) and Trips (trip photos):
-// EXIF GPS reading, canvas downscale (strips metadata), and the device-location fallback.
+// EXIF GPS + capture-date reading, canvas downscale (strips metadata), and the device-location
+// fallback. Trips use only the image's own metadata (GPS tags + date), never the device.
 
 import type { PhotoLocation } from '#lib/shared/types.ts';
 
 export interface ExifGps {
 	lat: number;
 	lon: number;
+}
+
+/** Metadata read from the image file itself (before the canvas downscale strips it). */
+export interface ExifMeta {
+	gps: ExifGps | null;
+	/** Capture time in ms (EXIF DateTimeOriginal → CreateDate → DateTimeDigitized → ModifyDate), or null. */
+	takenAt: number | null;
+}
+
+/** What a trip photo keeps from its file: GPS tags + capture date (never the device's). */
+export interface TripImageMeta {
+	gps: ExifGps | null;
+	takenAt: number | null;
 }
 
 const DEFAULT_MAX_EDGE = 2560;
@@ -45,6 +59,73 @@ export async function readExifGps(file: File): Promise<ExifGps | null> {
 		// No EXIF / no GPS tags / unsupported file — the device location fallback covers it.
 	}
 	return null;
+}
+
+type ExifrParse = (input: File) => Promise<Record<string, unknown> | undefined>;
+
+function plausibleDate(value: unknown): number | null {
+	if (value instanceof Date) {
+		const ms = value.getTime();
+		return Number.isFinite(ms) ? ms : null;
+	}
+	if (typeof value === 'string' || typeof value === 'number') {
+		const ms = new Date(value).getTime();
+		return Number.isFinite(ms) ? ms : null;
+	}
+	return null;
+}
+
+/**
+ * Read the image's own metadata: GPS coordinates + capture date (EXIF blocks). Returns nulls for
+ * whatever the file does not carry (or when it isn't a supported image).
+ */
+export async function readExifMeta(file: File): Promise<ExifMeta> {
+	try {
+		const mod = (await import('exifr')) as unknown as {
+			parse?: ExifrParse;
+			default?: { parse?: ExifrParse };
+		};
+		const parse = mod.parse ?? mod.default?.parse;
+		if (!parse) return { gps: null, takenAt: null };
+		const data = await parse(file);
+		if (!data) return { gps: null, takenAt: null };
+		const lat = data.latitude;
+		const lon = data.longitude;
+		const gps =
+			typeof lat === 'number' &&
+			typeof lon === 'number' &&
+			Number.isFinite(lat) &&
+			Number.isFinite(lon) &&
+			Math.abs(lat) <= 90 &&
+			Math.abs(lon) <= 180
+				? { lat, lon }
+				: null;
+		const takenAt =
+			plausibleDate(data.DateTimeOriginal) ??
+			plausibleDate(data.CreateDate) ??
+			plausibleDate(data.DateTimeDigitized) ??
+			plausibleDate(data.ModifyDate);
+		return { gps, takenAt };
+	} catch {
+		return { gps: null, takenAt: null };
+	}
+}
+
+/** Earliest file date we trust as a capture date (2000-01-01 UTC); anything older = unknown. */
+const EARLIEST_FILE_DATE = Date.UTC(2000, 0, 1);
+
+/**
+ * Metadata for a trip photo, taken from the image itself: GPS tags + capture date. If the file
+ * has no EXIF date, its own `lastModified` date is used; when that is missing too the date stays
+ * unknown. The user's current time and current location are never used for trip photos.
+ */
+export async function readTripImageMeta(file: File): Promise<TripImageMeta> {
+	const meta = await readExifMeta(file);
+	let takenAt = meta.takenAt;
+	if (takenAt === null && typeof file.lastModified === 'number' && file.lastModified >= EARLIEST_FILE_DATE) {
+		takenAt = file.lastModified;
+	}
+	return { gps: meta.gps, takenAt };
 }
 
 /** Downscale a chosen photo to a JPEG (long edge <= maxEdge). The canvas strips all metadata. */
