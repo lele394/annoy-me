@@ -25,11 +25,12 @@ interface UserRow {
 	include_trip_media: number;
 	timeline_window: number;
 	timeline_step: number;
+	spicy_lock_minutes: number;
 	accent_color: string | null;
 }
 
 const USER_COLUMNS =
-	'id, role, display_name, claimed_at, history_map_limit, trip_photo_order, include_trip_media, timeline_window, timeline_step, accent_color';
+	'id, role, display_name, claimed_at, history_map_limit, trip_photo_order, include_trip_media, timeline_window, timeline_step, spicy_lock_minutes, accent_color';
 
 export function sessionCookieName(): string {
 	return config.isProd ? '__Host-session' : 'session';
@@ -588,6 +589,19 @@ export function updateTimelineStep(userId: string, value: number): number {
 	return next;
 }
 
+/**
+ * Per-user Spicy auto-lock grace period in minutes (0–60, default 3): how long the unlocked Spicy
+ * key survives leaving the section or switching away from the app. 0 = lock immediately.
+ */
+export function updateSpicyLockMinutes(userId: string, minutes: number): number {
+	const next = Math.min(
+		LIMITS.spicyLockMinutesMax,
+		Math.max(LIMITS.spicyLockMinutesMin, Math.round(minutes))
+	);
+	db().prepare('UPDATE users SET spicy_lock_minutes = ? WHERE id = ?').run(next, userId);
+	return next;
+}
+
 /** Per-person accent colour ("#rrggbb"). Invalid values are refused with 400 validation_error. */
 export function updateAccentColor(userId: string, color: string): string {
 	const normalized = normalizeAccentColor(color);
@@ -633,6 +647,13 @@ export function getMe(auth: AuthContext): Me {
 		LIMITS.timelineStepMax,
 		Math.max(LIMITS.timelineStepMin, self?.timeline_step ?? LIMITS.timelineStepDefault)
 	);
+	const spicyLockMinutes = Math.min(
+		LIMITS.spicyLockMinutesMax,
+		Math.max(
+			LIMITS.spicyLockMinutesMin,
+			self?.spicy_lock_minutes ?? LIMITS.spicyLockMinutesDefault
+		)
+	);
 	const partnerInvite =
 		other && other.claimed_at === null ? getLivePersonInvite(otherRole) : null;
 	return {
@@ -664,6 +685,7 @@ export function getMe(auth: AuthContext): Me {
 			includeTripMediaInTimeline: self ? self.include_trip_media !== 0 : true,
 			timelineWindow,
 			timelineStep,
+			spicyLockMinutes,
 			maxTextLength: LIMITS.maxTextLength,
 			maxCaptionLength: LIMITS.maxCaptionLength,
 			maxUploadBytes: LIMITS.maxUploadBytes,

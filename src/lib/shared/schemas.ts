@@ -66,6 +66,12 @@ export const ProfilePatchSchema = z
 			.min(LIMITS.timelineStepMin)
 			.max(LIMITS.timelineStepMax)
 			.optional(),
+		spicyLockMinutes: z
+			.number()
+			.int()
+			.min(LIMITS.spicyLockMinutesMin)
+			.max(LIMITS.spicyLockMinutesMax)
+			.optional(),
 		accentColor: AccentColorSchema.optional()
 	})
 	.refine(
@@ -76,10 +82,11 @@ export const ProfilePatchSchema = z
 			value.includeTripMediaInTimeline !== undefined ||
 			value.timelineWindow !== undefined ||
 			value.timelineStep !== undefined ||
+			value.spicyLockMinutes !== undefined ||
 			value.accentColor !== undefined,
 		{
 			message:
-				'Provide a displayName, historyMapLimit, tripPhotoOrder, includeTripMediaInTimeline, timelineWindow, timelineStep or accentColor to update'
+				'Provide a displayName, historyMapLimit, tripPhotoOrder, includeTripMediaInTimeline, timelineWindow, timelineStep, spicyLockMinutes or accentColor to update'
 		}
 	);
 

@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import type { Snippet } from 'svelte';
 	import { afterNavigate, goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { api } from '#lib/client/api.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
@@ -18,6 +19,58 @@
 	let { children }: { children: Snippet } = $props();
 	let offline = $state(typeof navigator !== 'undefined' ? !navigator.onLine : false);
 	let booting = $state(false);
+
+	// ---- Spicy auto-lock: a grace period instead of locking the instant the app is hidden (the
+	// camera picker leaves the app briefly!) or you hop to another tab.
+	//  - closing/reloading the app (pagehide) or tapping Lock → lock immediately;
+	//  - leaving /spicy or hiding the app while unlocked → start a timer (default 3 min, per-user
+	//    setting `spicyLockMinutes`, 0 = lock at once); returning to /spicy before it ends keeps the
+	//    section unlocked, otherwise the key is dropped and the 6-digit code is asked again.
+	let awayTimer: ReturnType<typeof setTimeout> | null = null;
+	let awaySince: number | null = null;
+
+	function spicyLockMinutes(): number {
+		const value = session.me?.config.spicyLockMinutes;
+		return typeof value === 'number' && Number.isFinite(value)
+			? Math.max(0, Math.min(60, value))
+			: 3;
+	}
+
+	function clearAwayTimer(): void {
+		if (awayTimer !== null) {
+			clearTimeout(awayTimer);
+			awayTimer = null;
+		}
+		awaySince = null;
+	}
+
+	/** Start counting only once (leaving the section then backgrounding keeps the first timestamp). */
+	function startAwayTimer(): void {
+		if (!spicy.unlocked) {
+			clearAwayTimer();
+			return;
+		}
+		if (awayTimer !== null) return;
+		const minutes = spicyLockMinutes();
+		if (minutes <= 0) {
+			clearAwayTimer();
+			spicy.lock();
+			return;
+		}
+		awaySince = Date.now();
+		awayTimer = setTimeout(() => {
+			awayTimer = null;
+			awaySince = null;
+			spicy.lock();
+		}, minutes * 60_000);
+	}
+
+	/** True when the away grace period has already elapsed (timers can be throttled while hidden). */
+	function awayExpired(): boolean {
+		if (awaySince === null) return false;
+		const minutes = spicyLockMinutes();
+		return minutes <= 0 || Date.now() - awaySince >= minutes * 60_000;
+	}
 
 	function startTelemetry() {
 		const me = session.me;
@@ -86,12 +139,25 @@
 		const handleUnauthorized = () => {
 			if (session.me) void session.expire();
 		};
-		// Spicy auto-lock: leaving the app (tab hidden / page hidden / closed) drops the content key
-		// from memory; coming back always asks for the 6-digit code again.
+		// Spicy auto-lock: hiding the app (camera, app switcher, lock screen) starts the away grace
+		// timer instead of locking immediately; coming back to Spicy in time keeps it unlocked.
 		const handleVisibility = () => {
-			if (document.visibilityState === 'hidden') spicy.lock();
+			if (document.visibilityState === 'hidden') {
+				startAwayTimer();
+				return;
+			}
+			if (page.url.pathname.startsWith('/spicy')) {
+				if (awayExpired()) spicy.lock();
+				clearAwayTimer();
+			} else {
+				startAwayTimer();
+			}
 		};
-		const handlePageHide = () => spicy.lock();
+		// Closing or reloading the app always locks right away (memory is going away anyway).
+		const handlePageHide = () => {
+			clearAwayTimer();
+			spicy.lock();
+		};
 		document.addEventListener('visibilitychange', handleVisibility);
 		window.addEventListener('pagehide', handlePageHide);
 		window.addEventListener('online', handleOnline);
@@ -105,6 +171,7 @@
 		buildPoller.start();
 		return () => {
 			buildPoller.stop();
+			clearAwayTimer();
 			document.removeEventListener('visibilitychange', handleVisibility);
 			window.removeEventListener('pagehide', handlePageHide);
 			window.removeEventListener('online', handleOnline);
@@ -114,15 +181,21 @@
 		};
 	});
 
-	// Spicy locks whenever you leave its section: navigating away from /spicy requires the 6-digit
-	// code again. Any route outside /spicy and /settings also drops a pending key (e.g. the
-	// in-memory key kept briefly after setting the master password in Settings, until the code for
-	// this device has been chosen — Settings → Spicy or the Spicy tab itself can finish that).
-	afterNavigate(({ from, to }) => {
-		const fromPath = from?.url.pathname ?? '';
+	// Returning to /spicy keeps the section unlocked when the away grace period hasn't run out;
+	// navigating to another section while unlocked starts that grace timer (the key stays in memory
+	// only until it ends, and decrypted content is already gone because the page unmounted).
+	// A pending key (after setting the master password, before choosing a code) is kept only in
+	// Settings and on the way to Spicy.
+	afterNavigate(({ to }) => {
 		const toPath = to?.url.pathname ?? '';
-		if (fromPath.startsWith('/spicy') && !toPath.startsWith('/spicy')) spicy.lock();
-		else if (!toPath.startsWith('/spicy') && !toPath.startsWith('/settings')) spicy.lock();
+		if (toPath.startsWith('/spicy')) {
+			if (awayExpired()) spicy.lock();
+			clearAwayTimer();
+		} else {
+			if (spicy.unlocked) startAwayTimer();
+			else clearAwayTimer();
+			if (spicy.pendingCode && !toPath.startsWith('/settings')) spicy.lock();
+		}
 	});
 
 	// Unauthenticated visitors go to the invite screen. Every screen (Home, History, Map,
@@ -132,9 +205,40 @@
 		if (!session.me && !session.offline) void goto('/join', { replace: true });
 	});
 
+	// Locking by any path (timer, manual Lock, reset, code entry) cancels a running away timer.
+	$effect(() => {
+		if (!spicy.unlocked) clearAwayTimer();
+	});
+
+	// If the auto-lock setting changes while an away timer is running (e.g. you raised or lowered it
+	// in Settings after leaving Spicy), re-time the remaining grace period with the new value.
+	let lastLockSetting: number | null = null;
+	$effect(() => {
+		const minutes = spicyLockMinutes();
+		if (spicy.unlocked && awaySince !== null && lastLockSetting !== null && minutes !== lastLockSetting) {
+			const since = awaySince;
+			clearAwayTimer();
+			const remainingMs = minutes <= 0 ? 0 : minutes * 60_000 - (Date.now() - since);
+			if (remainingMs <= 0) {
+				spicy.lock();
+			} else {
+				awaySince = since;
+				awayTimer = setTimeout(() => {
+					awayTimer = null;
+					awaySince = null;
+					spicy.lock();
+				}, remainingMs);
+			}
+		}
+		lastLockSetting = minutes;
+	});
+
 	// Signing out / session expiry forgets the in-memory Spicy key state.
 	$effect(() => {
-		if (!session.loading && !session.me) spicy.resetState();
+		if (!session.loading && !session.me) {
+			clearAwayTimer();
+			spicy.resetState();
+		}
 	});
 </script>
 

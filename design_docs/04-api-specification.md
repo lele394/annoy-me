@@ -61,6 +61,7 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | Include trips in the timeline (`users.include_trip_media`) | boolean, default **`true`** (migration 0009 backfills existing users to 1; an explicit opt-out is 0) — per-user setting (`Me.config.includeTripMediaInTimeline`); client-side, controls whether `GET /history/trips` items are merged into the timeline |
 | Timeline window (`users.timeline_window`) | integer 10–200, default **50** — per-user setting (`Me.config.timelineWindow`): max tiles rendered at once in the History timeline and on trip walls |
 | Timeline scroll step (`users.timeline_step`) | integer 5–100, default **25** — per-user setting (`Me.config.timelineStep`): tiles loaded at the bottom and unloaded at the top per scroll (and the reverse when scrolling up) |
+| Spicy auto-lock (`users.spicy_lock_minutes`) | integer 0–60, default **3** (migration 0013) — per-user setting (`Me.config.spicyLockMinutes`): minutes the unlocked Spicy key stays in memory after leaving `/spicy` or hiding the app (camera/app switcher) before the 6-digit code is required again; **0 = lock immediately**; closing/reloading the app or tapping Lock always locks right away. `PATCH /me { spicyLockMinutes }` |
 | Accent colour (`users.accent_color`) | `#rrggbb` (stored lowercase) or `null`; defaults owner `#6b9bff` (sky), partner `#ff6b5c` (coral) — `User.accentColor`, `Me.partner.accentColor`, `PATCH /me { accentColor }` |
 | Trip photo order (`users.trip_photo_order`) | `oldest` (default) or `newest` — per-user setting (`Me.config.tripPhotoOrder`) |
 | Countdown (`PUT /countdown`) | `targetAt` ISO-8601 date-time, must be in the future and within **10 years** (past → `400 validation_error` "Pick a time in the future."; beyond 10 years → `400`); `label` optional, trimmed, ≤ 60 chars. One shared countdown per pair; either person can set, edit or clear (120 mutations / hour / user) |
@@ -138,6 +139,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
     "includeTripMediaInTimeline": true,
     "timelineWindow": 50,
     "timelineStep": 25,
+    "spicyLockMinutes": 3,
     "maxTextLength": 2000,
     "maxCaptionLength": 500,
     "maxUploadBytes": 12582912,
@@ -414,7 +416,7 @@ Revokes the current session (`revoked_at = now`), clears the cookie. `204`.
 Returns `Me` (§2). Also updates `devices.last_seen_at` opportunistically (throttled).
 
 ### 4.5 `PATCH /me` (any role)
-Request (any subset, at least one): `{ "displayName": "Alex", "historyMapLimit": 30, "tripPhotoOrder": "newest", "includeTripMediaInTimeline": true, "timelineWindow": 50, "timelineStep": 25, "accentColor": "#b18cff" }` — `displayName` 1–40 chars trimmed; `historyMapLimit` integer 1–100 (how many of the newest located pictures the caller's History map shows); `tripPhotoOrder` `"oldest"` or `"newest"` (order of days and photos on the trip photo wall); `includeTripMediaInTimeline` boolean (also merge trip photos & videos into the History timeline, default true); `timelineWindow` integer 10–200 (max tiles rendered at once in the timeline and trip walls, default 50); `timelineStep` integer 5–100 (tiles loaded/unloaded per scroll, default 25); `accentColor` `#rrggbb` (this person's colour, stored lowercase; invalid → `400 validation_error`). `200 { "user": User, "config": MeConfig }` (`user.accentColor` reflects the new colour). Only the caller's own profile/config changes.
+Request (any subset, at least one): `{ "displayName": "Alex", "historyMapLimit": 30, "tripPhotoOrder": "newest", "includeTripMediaInTimeline": true, "timelineWindow": 50, "timelineStep": 25, "spicyLockMinutes": 3, "accentColor": "#b18cff" }` — `displayName` 1–40 chars trimmed; `historyMapLimit` integer 1–100 (how many of the newest located pictures the caller's History map shows); `tripPhotoOrder` `"oldest"` or `"newest"` (order of days and photos on the trip photo wall); `includeTripMediaInTimeline` boolean (also merge trip photos & videos into the History timeline, default true); `timelineWindow` integer 10–200 (max tiles rendered at once in the timeline and trip walls, default 50); `timelineStep` integer 5–100 (tiles loaded/unloaded per scroll, default 25); `spicyLockMinutes` integer 0–60 (minutes the unlocked Spicy section survives leaving it or switching apps before the code is asked again; default 3, 0 = immediate; stored clamped); `accentColor` `#rrggbb` (this person's colour, stored lowercase; invalid → `400 validation_error`). `200 { "user": User, "config": MeConfig }` (`user.accentColor` reflects the new colour). Only the caller's own profile/config changes.
 
 ### 4.6 `GET /invites` (any role)
 ```json

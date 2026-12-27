@@ -372,6 +372,59 @@
 		min-height: 118px;
 	}
 
+	/* Masked input that is not a password field (keeps password managers from prompting). */
+	.secret-input {
+		-webkit-text-security: disc;
+		text-security: disc;
+	}
+
+	/* Spicy 6-digit keypad (4×3 round keys: 1-2-3 / 4-5-6 / 7-8-9 / C-0-Del). */
+	.keypad-key {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		aspect-ratio: 1 / 1;
+		width: 100%;
+		padding: 0;
+		border-radius: 999px;
+		border: 2px solid var(--pop-border);
+		background: var(--card);
+		color: var(--ink);
+		font-family: var(--font-display);
+		font-size: 26px;
+		font-weight: 600;
+		line-height: 1;
+		box-shadow: 3px 3px 0 0 var(--pop-shadow);
+		user-select: none;
+		touch-action: manipulation;
+		-webkit-tap-highlight-color: transparent;
+		transition:
+			transform 0.08s ease-out,
+			box-shadow 0.08s ease-out;
+	}
+
+	.keypad-key:active:not(:disabled) {
+		transform: translate(2px, 2px);
+		box-shadow: 1px 1px 0 0 var(--pop-shadow);
+	}
+
+	.keypad-key:focus-visible {
+		outline: 3px solid var(--focus);
+		outline-offset: 2px;
+	}
+
+	.keypad-key:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.keypad-key-soft {
+		background: var(--sunken);
+		color: var(--ink-soft);
+		font-size: 15px;
+		letter-spacing: 0;
+	}
+
 	/* ---------------------------------------------------------- pills/badges */
 	.pill {
 		display: inline-flex;

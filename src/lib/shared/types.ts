@@ -36,6 +36,13 @@ export interface MeConfig {
 	timelineWindow: number;
 	/** Per-user windowing: tiles loaded at the bottom and unloaded at the top per scroll (5–100, default 25). */
 	timelineStep: number;
+	/**
+	 * Per-user Spicy auto-lock grace period in minutes (0–60, default 3): how long the unlocked
+	 * Spicy key stays in memory after leaving the section or switching away from the app before
+	 * the 6-digit code is required again. 0 = lock immediately. Closing/reloading the app or
+	 * tapping Lock always locks right away.
+	 */
+	spicyLockMinutes: number;
 	maxTextLength: number;
 	maxCaptionLength: number;
 	maxUploadBytes: number;

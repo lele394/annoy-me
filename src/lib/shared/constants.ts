@@ -64,6 +64,10 @@ export const LIMITS = {
 	spicyPageMax: 100,
 	spicyIterationsMin: 100_000,
 	spicyIterationsMax: 2_000_000,
+	/** Per-user Spicy auto-lock grace period after leaving the section / switching apps (minutes). */
+	spicyLockMinutesDefault: 3,
+	spicyLockMinutesMin: 0,
+	spicyLockMinutesMax: 60,
 	presenceWindowMs: 90_000,
 	heartbeatIntervalMs: 60_000,
 	locationIntervalMinutes: 5,

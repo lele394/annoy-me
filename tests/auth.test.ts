@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { db } from '../src/lib/server/db/index.ts';
 import { ApiError } from '../src/lib/server/http.ts';
 import { sha256hex } from '../src/lib/server/ids.ts';
+import { ProfilePatchSchema } from '../src/lib/shared/schemas.ts';
 import { seedPair } from './helpers.ts';
 
 let auth: typeof import('../src/lib/server/services/auth.ts');
@@ -604,6 +605,24 @@ describe('profile', () => {
 			token: ctx.token
 		}).config).toMatchObject({ timelineWindow: 50, timelineStep: 25 });
 
+		// Spicy auto-lock grace period: 3 minutes by default, per user, 0–60 (clamped).
+		expect(me.config.spicyLockMinutes).toBe(3);
+		expect(auth.updateSpicyLockMinutes('usr_partner', 0)).toBe(0);
+		expect(auth.getMe({ ...ctx, user: updated }).config.spicyLockMinutes).toBe(0);
+		expect(auth.updateSpicyLockMinutes('usr_partner', 15)).toBe(15);
+		expect(auth.getMe({ ...ctx, user: updated }).config.spicyLockMinutes).toBe(15);
+		expect(auth.updateSpicyLockMinutes('usr_partner', 500)).toBe(60);
+		expect(auth.updateSpicyLockMinutes('usr_partner', -5)).toBe(0);
+		expect(auth.updateSpicyLockMinutes('usr_partner', 7.6)).toBe(8);
+		expect(auth.getMe({ ...ctx, user: updated }).config.spicyLockMinutes).toBe(8);
+		expect(auth.getMe({
+			user: { id: 'usr_owner', role: 'owner', displayName: 'Alex' },
+			device: ctx.device,
+			sessionId: ctx.sessionId,
+			token: ctx.token
+		}).config.spicyLockMinutes).toBe(3);
+		auth.updateSpicyLockMinutes('usr_partner', 3);
+
 		// Accent colours: defaults are sky (owner) / coral (partner); each person picks their own.
 		const ownerCtx = {
 			user: { id: 'usr_owner', role: 'owner' as const, displayName: 'Alex', accentColor: '#6b9bff' },
@@ -628,6 +647,14 @@ describe('profile', () => {
 		// Restore defaults for later reads.
 		auth.updateAccentColor('usr_owner', '#6b9bff');
 		auth.updateAccentColor('usr_partner', '#ff6b5c');
+
+		// Spicy auto-lock setting: only integers 0–60 are accepted by the profile patch schema.
+		expect(ProfilePatchSchema.safeParse({ spicyLockMinutes: 0 }).success).toBe(true);
+		expect(ProfilePatchSchema.safeParse({ spicyLockMinutes: 60 }).success).toBe(true);
+		expect(ProfilePatchSchema.safeParse({ spicyLockMinutes: 61 }).success).toBe(false);
+		expect(ProfilePatchSchema.safeParse({ spicyLockMinutes: -1 }).success).toBe(false);
+		expect(ProfilePatchSchema.safeParse({ spicyLockMinutes: 2.5 }).success).toBe(false);
+		expect(ProfilePatchSchema.safeParse({}).success).toBe(false);
 
 		// While the partner hasn't joined, the owner sees claimed: false.
 		db().prepare("UPDATE users SET claimed_at = NULL WHERE role = 'partner'").run();
