@@ -87,6 +87,12 @@ export const FavoritePatchSchema = z.object({
 	favorite: z.boolean()
 });
 
+/** Set the shared "until we see each other again" countdown (label optional, target must be future). */
+export const CountdownSetSchema = z.object({
+	targetAt: z.iso.datetime({ offset: true }),
+	label: z.string().trim().max(LIMITS.countdownLabelMax).optional()
+});
+
 export const InviteKindSchema = z.enum(['person', 'device']);
 
 export const InviteCreateSchema = z.object({

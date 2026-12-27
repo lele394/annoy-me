@@ -3,6 +3,7 @@
 	import { api, errorMessage } from '#lib/client/api.ts';
 	import { formatCoords, presenceLabel, timeAgo } from '#lib/client/format.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
+	import { formatDistance, haversineMeters } from '#lib/shared/distance.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
@@ -39,6 +40,16 @@
 	let otherMarker = $derived(other?.location ?? null);
 	let selfPaused = $derived(Boolean(self && !self.sharing.locationEnabled));
 	let otherPaused = $derived(Boolean(other && !other.sharing.locationEnabled));
+
+	// Straight-line distance between the two latest spots, always metric (m under 1 km, else km).
+	let distanceMeters = $derived(
+		selfMarker && otherMarker ? haversineMeters(selfMarker, otherMarker) : null
+	);
+	let distanceLabel = $derived(
+		distanceMeters !== null && Number.isFinite(distanceMeters)
+			? formatDistance(distanceMeters)
+			: null
+	);
 
 	let layers = $derived<MapLayer[]>([
 		{ marker: selfMarker, theme: 'sky', color: myColor, label: 'You' },
@@ -161,6 +172,31 @@
 			No location from {otherName} yet.
 		{/if}
 	</p>
+
+	<!-- Distance between the two latest spots (adapts m/km or ft/mi to the distance and region) -->
+	{#if distanceLabel}
+		<div
+			class="card-pop-sm mt-3 flex items-center gap-3 p-3.5"
+			aria-label="Distance between you and {otherName}: {distanceLabel}"
+		>
+			<span
+				class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				aria-hidden="true"
+			>
+				<Icon name="route" size={21} />
+			</span>
+			<div class="min-w-0">
+				<p class="font-display text-[21px] leading-tight">{distanceLabel} apart</p>
+				<p class="text-xs leading-snug text-[var(--ink-soft)]">
+					Straight-line distance between your last spots.
+				</p>
+			</div>
+		</div>
+	{:else if !loading && (selfMarker || otherMarker)}
+		<p class="mt-3 rounded-[16px] border-2 border-dashed border-[var(--hairline)] px-3.5 py-2.5 text-xs leading-snug text-[var(--ink-soft)]">
+			Distance between you shows here once you both have a shared spot.
+		</p>
+	{/if}
 
 	{#if loading && !self && !other}
 		<div class="mt-5 skeleton h-[48dvh] min-h-[300px] w-full !rounded-[24px]"></div>

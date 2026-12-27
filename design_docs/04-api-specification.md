@@ -63,6 +63,7 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | Timeline scroll step (`users.timeline_step`) | integer 5–100, default **25** — per-user setting (`Me.config.timelineStep`): tiles loaded at the bottom and unloaded at the top per scroll (and the reverse when scrolling up) |
 | Accent colour (`users.accent_color`) | `#rrggbb` (stored lowercase) or `null`; defaults owner `#6b9bff` (sky), partner `#ff6b5c` (coral) — `User.accentColor`, `Me.partner.accentColor`, `PATCH /me { accentColor }` |
 | Trip photo order (`users.trip_photo_order`) | `oldest` (default) or `newest` — per-user setting (`Me.config.tripPhotoOrder`) |
+| Countdown (`PUT /countdown`) | `targetAt` ISO-8601 date-time, must be in the future and within **10 years** (past → `400 validation_error` "Pick a time in the future."; beyond 10 years → `400`); `label` optional, trimmed, ≤ 60 chars. One shared countdown per pair; either person can set, edit or clear (120 mutations / hour / user) |
 | Interaction retention (`MESSAGE_RETENTION_COUNT`, server) | 0–100 000, default **200** — only the newest N `silent`/`notify` messages are kept; `picture`/`drawing` messages are kept forever and never count; `0` = keep all |
 | First-account onboarding (`POST /auth/first-account`) | allowed only while **both** `users.claimed_at` are `NULL`; creates `owner` + a 24 h `person` invite for `partner` in one transaction; afterwards `409 already_claimed` |
 | Install reset (`POST /admin/reset` / `npm run reset`) | moves the whole `DATA_DIR` into `${BACKUP_DIR}/reset-<stamp>/data` (never deleted), then a fresh install (2 unclaimed accounts, 0 rows); `.env` untouched |
@@ -97,6 +98,7 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | `PATCH /trips/{id}`, `DELETE /trips/{id}` | 300 / hour / user each |
 | `POST /trips/{id}/images` | 300 / hour / user |
 | `PATCH /messages/{seq}/favorite`, `PATCH /trips/{id}/images/{imageId}/favorite` | 600 / hour / user (shared `favorite:` bucket) |
+| `PUT /countdown`, `DELETE /countdown` | 120 / hour / user each (separate buckets) |
 | `DELETE /trips/{id}/images/{imageId}` | 300 / hour / user |
 | `POST /telemetry/locations` | 120 / hour / user |
 | `POST /push/test` | 10 / hour / user |
@@ -138,6 +140,21 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 }
 ```
 `config` is what the PWA needs at boot (push key, limits, polling interval for telemetry, feature flag for the Draw tab, `historyMapLimit` — how many of the newest located pictures the caller's History map shows, 1–100, default 30 — `tripPhotoOrder` — `"oldest"` or `"newest"` order of the trip photo wall — `includeTripMediaInTimeline` — whether the History timeline also merges in the photos & videos added to trips, **default `true`** — `timelineWindow` — max tiles rendered at once in the timeline / trip walls, 10–200, default 50 — and `timelineStep` — tiles loaded/unloaded per scroll, 5–100, default 25). `partner.displayName` is the other user's display name; `partner.accentColor` is the other person's chosen colour; `partner.claimed` = that person has joined at least once (`users.claimed_at IS NOT NULL`), i.e. their account is locked and only device links can be created for it. `partner.invite` = `{ "id": "inv_…", "expiresAt": "2026-12-27T01:13:07.413Z" }` for the current **live** (unused, unexpired) `person` invite while the other account is still unclaimed, otherwise `null` — id + expiry only, never the code. Home compares it with the link it holds to pop "Your invite link expired / was replaced" and to show "A link is already active" after a reload. Heart-rate fields and the `/telemetry/heart-rate` endpoint remain in the API, but the PWA hides the heart-rate UI for now ([13 DR-25](./13-design-review.md)).
+
+### `Countdown`, `CountdownResponse` — `GET/PUT /countdown`
+```json
+{
+  "countdown": {
+    "label": "Next visit",                 // '' when none
+    "targetAt": "2027-01-15T17:30:00.000Z", // UTC instant; each device shows it in local time
+    "setBy": "owner",                      // 'owner' | 'partner' | null (who last set/edited it)
+    "createdAt": "2026-12-27T14:00:00.000Z",
+    "updatedAt": "2026-12-27T14:00:00.000Z"
+  },
+  "serverTime": "2026-12-27T14:00:05.000Z" // server clock for drift-free countdown ticks
+}
+```
+`countdown` is `null` when none is set. `GET` returns the pair's shared countdown (either signed-in member); `PUT` sets/edits it and returns the same shape; `DELETE` removes it for both (`204`, idempotent).
 
 ### `InstallState`, `FirstAccountResponse`, `InstallResetResponse`
 ```json
@@ -264,7 +281,10 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | PATCH | `/messages/{seq}/favorite` | ✓ | any | Like / unlike a picture or drawing **for the caller** `{ favorite: boolean }` → `{ message }` (per-person like; notes/notifications → 400) |
 | POST | `/media` | ✓ | any | Upload an image (`file`) → normalised **JPEG** master + WebP thumb (duplicate → `409 duplicate_media` with `uploadedBy`), or a trip video (`file` + `poster`) → original video bytes + WebP poster media |
 | GET | `/media/{id}` | ✓ | any signed-in member | Fetch `full` (default: WebP derivative ≤ 1200 px for pictures, cached after > 2 hits/day for 5 days sliding; video stream with HTTP Range `206`/`416` for videos), `thumb` (WebP) or `original` (stored JPEG / legacy WebP / original video) |
-| GET | `/status` | ✓ | any | `{ self, other }` status cards + caller's unread count (`self` raw, `other` filtered by their sharing) |
+| GET | `/status` | ✓ | any | `{ self, other }` status cards + caller's unread count (`self` raw, `other` filtered by their sharing) — also the source of both latest spots for the Home/Map distance |
+| GET | `/countdown` | ✓ | any | The pair's shared countdown `{ countdown: Countdown \| null, serverTime }` |
+| PUT | `/countdown` | ✓ | any | Set or edit the countdown `{ targetAt: ISO, label?: string }` → `{ countdown, serverTime }` (future, ≤ 10 years; either person; keeps `createdAt`, updates `setBy`) |
+| DELETE | `/countdown` | ✓ | any | Clear the countdown for both people (`204`, idempotent) |
 | PATCH | `/settings/sharing` | ✓ | any (own) | Update the caller's own sharing switches (both people share with each other) |
 | DELETE | `/telemetry/locations` | ✓ | any (own) | Delete the caller's own location history |
 | POST | `/telemetry/locations` | ✓ | any (own) | Batch upload the caller's own location samples (only the latest spot is shown) |
@@ -527,6 +547,15 @@ Metadata note: `location` (EXIF GPS only) and `takenAt` are sent as separate JSO
 ### 4.36 `DELETE /trips/{id}/images/{imageId}` (owner(s) only)
 Removes the photo from the trip (owner(s): creator on a personal trip, either person on a duo trip), bumps `updated_at`, deletes the media row + files when no message or trip photo references them anymore. `204`. `403 forbidden` / `404 not_found`. Rate limit 300 / hour / user.
 
+### 4.37 `GET / PUT / DELETE /countdown` (any signed-in member)
+One shared "until we see each other again" countdown for the pair (migration `0011_countdown.sql`, single-row `countdown` table). Either person can read, set, edit or clear it — there is no per-person copy.
+
+- **`GET /countdown`** → `200 { countdown: Countdown | null, serverTime }`. `countdown` is `null` when none is set. No side effects beyond the usual session touch.
+- **`PUT /countdown`** (rate limit 120 / hour / user) — request `{ "targetAt": "2027-01-15T17:30:00.000Z", "label"?: "Next visit" }`. `targetAt` must be a valid ISO-8601 date-time with offset; `label` is optional, trimmed, max 60 characters (omitted or `""` = no label). Validation: invalid date → `400 validation_error` (`targetAt: …`), `targetAt <= now` → `400 validation_error` "Pick a time in the future.", more than 10 years ahead → `400 validation_error` "Pick a time within the next 10 years.". On success the row is upserted (`createdAt` of the first set is kept, `updatedAt = now`, `setBy` = caller's role) → `200 { countdown, serverTime }`.
+- **`DELETE /countdown`** (rate limit 120 / hour / user) → `204`, idempotent; removes the row for both people.
+
+The absolute instant is stored (`target_at` ms); the client does the calendar-aware breakdown (`countdownBetween` / `countdownDisplayUnits` in `src/lib/shared/countdown.ts`) and ticks against `serverTime` so both phones agree. The PWA polls `GET /countdown` with its `/status` + `/me` refresh (30 s while visible, on `online`) and caches the last value in IndexedDB (`kv 'countdown'`) for offline ticking.
+
 ---
 
 ## 5. Client sync algorithm (normative for the PWA)
@@ -552,6 +581,7 @@ triggers: app mount, visibilitychange→visible, window online, SW postMessage({
 - If a push job is lost, the next trigger still delivers the message (DB is the source of truth).
 - Both roles run the same loop on Home: unread is per user (incoming unread messages), and polling refreshes `readAt` on your own messages so the "Sent → Read" receipt updates without a reload.
 - History uses `GET /history/photos?limit=100` on mount and every 30 s while visible, keeping older pages already loaded; "Load older" calls `?before=<oldest seq>`.
+- Home's 30 s refresh also fetches `GET /countdown` (failures are ignored so status/messages still update) alongside `/status` and `/me`; `serverTime` from `/status` or `/countdown` sets the clock offset the countdown ticks against. The last countdown (or `null`) is cached in IndexedDB so it keeps ticking offline; setting/clearing it from the UI updates the card immediately from the `PUT`/`DELETE` response.
 
 ---
 

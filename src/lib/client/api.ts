@@ -86,6 +86,7 @@ export const api = {
 	get: <T>(path: string, signal?: AbortSignal) => apiFetch<T>(path, { signal }),
 	post: <T>(path: string, body?: unknown) => apiFetch<T>(path, { method: 'POST', body: body ?? {} }),
 	patch: <T>(path: string, body: unknown) => apiFetch<T>(path, { method: 'PATCH', body }),
+	put: <T>(path: string, body: unknown) => apiFetch<T>(path, { method: 'PUT', body }),
 	del: <T>(path: string, body?: unknown) =>
 		apiFetch<T>(path, body === undefined ? { method: 'DELETE' } : { method: 'DELETE', body }),
 	upload: <T>(path: string, formData: FormData) =>

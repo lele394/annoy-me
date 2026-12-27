@@ -49,6 +49,9 @@ export const LIMITS = {
 	sessionTouchMs: 24 * 60 * 60 * 1000,
 	/** Browser cookie lifetime (400 days is the maximum Chrome accepts); re-issued on use. */
 	cookieMaxAgeSec: 400 * 24 * 60 * 60,
+	/** Shared "until we see each other again" countdown: label length and how far ahead it can be set. */
+	countdownLabelMax: 60,
+	countdownHorizonDays: 3650,
 	presenceWindowMs: 90_000,
 	heartbeatIntervalMs: 60_000,
 	locationIntervalMinutes: 5,

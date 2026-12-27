@@ -56,6 +56,20 @@ export function formatDateTime(iso: string | null | undefined): string {
 	});
 }
 
+/** "Sat, 3 Jan 2027, 14:00" — a countdown target in the device's local time. */
+export function formatTargetDateTime(iso: string): string {
+	const date = new Date(iso);
+	if (Number.isNaN(date.getTime())) return '';
+	return date.toLocaleString([], {
+		weekday: 'short',
+		day: 'numeric',
+		month: 'short',
+		year: 'numeric',
+		hour: '2-digit',
+		minute: '2-digit'
+	});
+}
+
 export function dayLabel(iso: string, nowMs = Date.now()): string {
 	const date = new Date(iso);
 	const now = new Date(nowMs);

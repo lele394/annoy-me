@@ -261,6 +261,29 @@ export interface StatusResponse {
 	serverTime: string;
 }
 
+/**
+ * Shared countdown until the two of you see each other again (one per pair; both people see and
+ * can edit or clear it).
+ */
+export interface Countdown {
+	/** Optional short label ("Next visit"); '' when none. */
+	label: string;
+	/** The moment you'll see each other again (ISO UTC; shown in each device's local time). */
+	targetAt: string;
+	/** Who set it most recently (null if that account no longer exists). */
+	setBy: Role | null;
+	/** When a countdown was first set for this target. */
+	createdAt: string;
+	/** When it was last changed (target or label). */
+	updatedAt: string;
+}
+
+/** `GET /api/v1/countdown` (and PUT) — the countdown plus the server clock for drift-free ticks. */
+export interface CountdownResponse {
+	countdown: Countdown | null;
+	serverTime: string;
+}
+
 export interface DeviceListItem {
 	id: string;
 	userRole: Role;

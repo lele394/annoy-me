@@ -13,7 +13,9 @@
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import { dayLabel, timeAgo } from '#lib/client/format.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
+	import { formatDistance, haversineMeters } from '#lib/shared/distance.ts';
 	import Composer from '#lib/components/Composer.svelte';
+	import CountdownCard from '#lib/components/CountdownCard.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import MessageDetail from '#lib/components/MessageDetail.svelte';
 	import MessageListItem from '#lib/components/MessageListItem.svelte';
@@ -22,6 +24,9 @@
 	import Sheet from '#lib/components/Sheet.svelte';
 	import StatusCard from '#lib/components/StatusCard.svelte';
 	import type {
+		Countdown,
+		CountdownResponse,
+		LocationInfo,
 		Me,
 		Message,
 		MessagesResponse,
@@ -78,7 +83,34 @@
 
 	// ---- the other person's status card + live-map preview (same for both roles)
 	let status = $state<PersonStatus | null>(null);
+	/** Our own latest shared spot, used for the "distance between us" line. */
+	let selfLocation = $state<LocationInfo | null>(null);
 	let nowMs = $state(Date.now());
+
+	// ---- shared countdown until we see each other again (server clock keeps both phones in sync)
+	let countdown = $state<Countdown | null>(null);
+	/** Server clock minus this device's clock (ms); applied to `nowMs` for the countdown. */
+	let clockOffsetMs = $state(0);
+	let serverNowMs = $derived(nowMs + clockOffsetMs);
+	/** Straight-line distance between our last spot and theirs (null until you both have one), in m/km. */
+	let distanceMeters = $derived(
+		selfLocation && status?.location ? haversineMeters(selfLocation, status.location) : null
+	);
+	let distanceLabel = $derived(
+		distanceMeters !== null && Number.isFinite(distanceMeters)
+			? formatDistance(distanceMeters)
+			: null
+	);
+
+	function onCountdownChanged(next: Countdown | null, serverTime?: string) {
+		countdown = next;
+		const server = serverTime ? Date.parse(serverTime) : Number.NaN;
+		if (Number.isFinite(server)) {
+			clockOffsetMs = server - Date.now();
+			nowMs = Date.now();
+		}
+		void kvSet('countdown', next);
+	}
 
 	// ---- ui
 	let composerOpen = $state(false);
@@ -173,12 +205,22 @@
 		try {
 			// Re-check /me on every poll too: picks up the other person's name / accent colour, and
 			// notices as soon as user two joins from the invite link (so the invite card disappears).
-			const [s, fresh] = await Promise.all([
+			const [s, fresh, countdownRes] = await Promise.all([
 				api.get<StatusResponse>('/api/v1/status'),
-				api.get<Me>('/api/v1/me')
+				api.get<Me>('/api/v1/me'),
+				api.get<CountdownResponse>('/api/v1/countdown').catch(() => null)
 			]);
 			status = s.other;
+			selfLocation = s.self.location;
 			nowMs = Date.now();
+			const serverClock = Date.parse(s.serverTime);
+			if (Number.isFinite(serverClock)) clockOffsetMs = serverClock - nowMs;
+			if (countdownRes) {
+				countdown = countdownRes.countdown;
+				const countdownClock = Date.parse(countdownRes.serverTime);
+				if (Number.isFinite(countdownClock)) clockOffsetMs = countdownClock - nowMs;
+				void kvSet('countdown', countdownRes.countdown);
+			}
 			const wasWaiting = Boolean(session.me?.partner && !session.me.partner.claimed);
 			const joined = Boolean(fresh.partner?.claimed);
 			session.setMe(fresh);
@@ -261,6 +303,9 @@
 	}
 
 	async function initialLoad() {
+		// Show the countdown straight away from the last known copy — it keeps ticking offline.
+		const cachedCountdown = await kvGet<Countdown | null>('countdown');
+		if (cachedCountdown !== undefined) countdown = cachedCountdown;
 		if (!navigator.onLine || session.readOnly) {
 			offlineMode = true;
 			messages = await cachedMessages();
@@ -481,7 +526,8 @@
 			void sync();
 			void refreshStatus();
 		}, 30_000);
-		const ticker = window.setInterval(() => (nowMs = Date.now()), 15_000);
+		// 1 s tick so the countdown, presence and ages stay live.
+		const ticker = window.setInterval(() => (nowMs = Date.now()), 1_000);
 
 		// Start from what the boot /me already told us about the live invite link.
 		reconcileInvite(session.me);
@@ -505,6 +551,7 @@
 		if (!status) return `See where you both are`;
 		if (!status.sharing.locationEnabled) return 'Sharing is paused';
 		if (!status.location) return 'No location yet';
+		if (distanceLabel) return `${distanceLabel} apart · Updated ${timeAgo(status.location.recordedAt, nowMs)}`;
 		return `Updated ${timeAgo(status.location.recordedAt, nowMs)}`;
 	});
 
@@ -601,6 +648,15 @@
 			</button>
 		</section>
 	{/if}
+
+	<!-- Shared countdown until you see each other again (both people see and can edit it) -->
+	<CountdownCard
+		{countdown}
+		nowMs={serverNowMs}
+		{myRole}
+		{otherName}
+		onchanged={onCountdownChanged}
+	/>
 
 	<!-- Latest: the last 3 messages in the shared thread, for one-tap access at the top -->
 	{#if !initialLoading && latest.length > 0}
@@ -720,7 +776,14 @@
 		</span>
 		<span class="min-w-0 flex-1">
 			<span class="font-display text-[17px] leading-tight">Open the live map</span>
-			<span class="block truncate text-sm text-[var(--ink-soft)]">{mapSubtitle}</span>
+			{#if distanceLabel && status?.location}
+				<span class="block truncate text-sm text-[var(--ink-soft)]">
+					<span class="font-display text-[15px] font-semibold text-[var(--ink)]">{distanceLabel} apart</span>
+					· Updated {timeAgo(status.location.recordedAt, nowMs)}
+				</span>
+			{:else}
+				<span class="block truncate text-sm text-[var(--ink-soft)]">{mapSubtitle}</span>
+			{/if}
 		</span>
 		<Icon name="chevron-right" size={20} class="shrink-0 text-[var(--ink-soft)]" />
 	</a>

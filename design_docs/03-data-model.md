@@ -38,7 +38,7 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 | Enumerations | `TEXT` with `CHECK (col IN (...))` (SQLite has no enum type). |
 | JSON | API payloads are built in repo/service code (camelCase); DB columns are snake_case. No JSON columns needed in v1. |
 | Deletes | Hard deletes. Dependent rows use `ON DELETE CASCADE`; media rows/files are cleaned when unreferenced (see §6). |
-| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`, `0009_media_timeline_colors.sql`, `0010_per_person_likes.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
+| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`, `0009_media_timeline_colors.sql`, `0010_per_person_likes.sql`, `0011_countdown.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
 
 **Migration `0002_photo_location.sql`** (reciprocal messaging + picture history): adds the nullable `photo_lat`, `photo_lon`, `photo_accuracy_m`, `photo_location_source` columns to `messages` and the composite index `messages_kind_seq` on `messages(kind, seq)` (History queries: `WHERE kind = 'picture' AND seq < ? ORDER BY seq DESC`). No existing column changes — `sender_id`/`read_at` already supported both senders and one recipient per message.
 
@@ -57,6 +57,8 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 **Migration `0009_media_timeline_colors.sql`** (timeline window, media cache, dedup index, accent colours, 2026-12-27): creates `media_cache` (§3.15) and the `media_sha256` index on `media(sha256)`; adds `users.timeline_window` (INTEGER NOT NULL DEFAULT 50 CHECK 10–200), `users.timeline_step` (INTEGER NOT NULL DEFAULT 25 CHECK 5–100) and `users.accent_color` (TEXT NULL); sets `users.include_trip_media = 1` for every existing user. Additive — existing pictures keep their WebP files and still get WebP derivatives; new uploads are stored as JPEG (`-full.jpg`).
 
 **Migration `0010_per_person_likes.sql`** (per-person likes, 2026-12-27): likes used to be one shared flag per item (`favorited_at`: either person toggled it for both). Adds `owner_favorited_at INTEGER` and `partner_favorited_at INTEGER` to both `messages` and `trip_images` (NULL = that person does not like the item; ms timestamp of their first like — re-liking keeps it). Backfills **both** columns from the legacy `favorited_at` wherever it is set, so everything hearted before the change stays in every like filter as **liked by both**. The old `favorited_at` columns are kept untouched for history and are no longer read or written by the app. Additive only.
+
+**Migration `0011_countdown.sql`** (shared countdown, 2026-12-27): creates the single-row `countdown` table (§3.16) — the pair's "until we see each other again" countdown (`label`, `target_at` UTC ms, `set_by` → `users(id)` `ON DELETE SET NULL`, `created_at`, `updated_at`). Both people read and can set, edit or clear the same row; the `id = 1` check keeps it to one countdown per pair. Additive only — existing data untouched.
 
 Connection pragmas (set on open):
 
@@ -331,6 +333,21 @@ Per-picture derivative cache bookkeeping (migration `0009_media_timeline_colors.
 | `updated_at` | INTEGER | NOT NULL | Last change |
 
 Index: `media_cache_until(cached_until)` (hourly sweep). Cache files live outside `uploads/`: `DATA_DIR/cache/media/<storage_key>-<cache_key>.webp`. Policy (pure helper `decideMediaCacheHit` in `src/lib/shared/media-cache.ts`): hits 1–2 of a day are built on the fly and not stored; hit 3 (more than 2 by default) writes the file and sets `cached_until = now + 5 days`; every hit while valid serves the file and resets the TTL to a full 5 days; when expired the next hits start the count over (3 hits that day re-cache) and the stale file is removed. `MEDIA_CACHE_TTL_DAYS=0` disables caching.
+
+### 3.16 `countdown`
+
+The pair's shared countdown until they see each other again (migration `0011_countdown.sql`): at most one row, `id = 1`.
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | INTEGER | PK, `CHECK (id = 1)` | Single shared row for the pair |
+| `label` | TEXT | NOT NULL DEFAULT `''` | Optional short label ("Next visit"), max 60 characters (trimmed; `''` = none) |
+| `target_at` | INTEGER | NOT NULL | The moment they'll see each other again, UTC epoch ms. Must be in the future and at most 10 years ahead when saved. Shown in each device's local time |
+| `set_by` | TEXT | NULL, REFERENCES `users`(id) ON DELETE SET NULL | Who last set or edited the countdown (`setBy: 'owner' \| 'partner' \| null` via the users join) |
+| `created_at` | INTEGER | NOT NULL | When a countdown was first set for the current target (kept on later edits) |
+| `updated_at` | INTEGER | NOT NULL | When the countdown (target or label) was last changed |
+
+No indexes beyond the PK. `PUT /api/v1/countdown` upserts the row (keeps `created_at`, updates `label`, `target_at`, `set_by`, `updated_at`); `DELETE` removes it (idempotent); `GET` returns `null` when absent. Clearing or replacing the target is never blocked by the other person — both share one state.
 
 ---
 

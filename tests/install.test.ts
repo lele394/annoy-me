@@ -96,7 +96,8 @@ describe('install reset (backup + fresh state)', () => {
 			{ id: 'usr_partner', role: 'partner', display_name: 'Partner', claimed_at: null }
 		]);
 		expect(count('sharing_settings')).toBe(2);
-		expect(count('schema_migrations')).toBe(10);
+		expect(count('schema_migrations')).toBe(11);
+		expect(count('countdown')).toBe(0);
 		// Fresh installs include trip media in the timeline and start with the 50 / 25 window.
 		const defaults = db()
 			.prepare('SELECT include_trip_media, timeline_window, timeline_step, accent_color FROM users')
