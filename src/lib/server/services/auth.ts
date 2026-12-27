@@ -21,6 +21,7 @@ interface UserRow {
 	claimed_at: number | null;
 	history_map_limit: number;
 	trip_photo_order: TripPhotoOrder;
+	include_trip_media: number;
 }
 
 export function sessionCookieName(): string {
@@ -56,7 +57,7 @@ export function userToApi(row: Pick<UserRow, 'id' | 'role' | 'display_name'>): U
 function getUserByRole(role: Role): UserRow | undefined {
 	return db()
 		.prepare(
-			'SELECT id, role, display_name, claimed_at, history_map_limit, trip_photo_order FROM users WHERE role = ?'
+			'SELECT id, role, display_name, claimed_at, history_map_limit, trip_photo_order, include_trip_media FROM users WHERE role = ?'
 		)
 		.get(role) as UserRow | undefined;
 }
@@ -64,7 +65,7 @@ function getUserByRole(role: Role): UserRow | undefined {
 export function getUserById(id: string): UserRow | undefined {
 	return db()
 		.prepare(
-			'SELECT id, role, display_name, claimed_at, history_map_limit, trip_photo_order FROM users WHERE id = ?'
+			'SELECT id, role, display_name, claimed_at, history_map_limit, trip_photo_order, include_trip_media FROM users WHERE id = ?'
 		)
 		.get(id) as UserRow | undefined;
 }
@@ -544,6 +545,13 @@ export function updateTripPhotoOrder(userId: string, order: TripPhotoOrder): Tri
 	return order;
 }
 
+/** Per-user setting: also list trip photos & videos in the History timeline (default off). */
+export function updateIncludeTripMedia(userId: string, include: boolean): boolean {
+	const value = include === true;
+	db().prepare('UPDATE users SET include_trip_media = ? WHERE id = ?').run(value ? 1 : 0, userId);
+	return value;
+}
+
 /**
  * The live (unused, unexpired) person invite for a role, if any: id + expiry only, never the code.
  * A newer person invite replaces older unused ones, so this is always the only link that works.
@@ -583,6 +591,7 @@ export function getMe(auth: AuthContext): Me {
 			locationIntervalMinutes: LIMITS.locationIntervalMinutes,
 			historyMapLimit,
 			tripPhotoOrder,
+			includeTripMediaInTimeline: self?.include_trip_media === 1,
 			maxTextLength: LIMITS.maxTextLength,
 			maxCaptionLength: LIMITS.maxCaptionLength,
 			maxUploadBytes: LIMITS.maxUploadBytes,

@@ -14,12 +14,15 @@
 	import PhotoMap from '#lib/components/PhotoMap.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
-	import { mediaCountLabel } from '#lib/shared/media.ts';
-	import { tripTimeWindow } from '#lib/shared/trip-order.ts';
+	import { isVideoMime, mediaCountLabel, mediaNoun, videoExtension } from '#lib/shared/media.ts';
+	import { tripDayLabel, tripTimeWindow } from '#lib/shared/trip-order.ts';
 	import type {
 		Message,
 		PhotoHistoryResponse,
 		TripDetail,
+		TripHistoryItem,
+		TripHistoryResponse,
+		TripImage,
 		TripKind,
 		TripSummary,
 		TripsResponse
@@ -42,6 +45,18 @@
 	let detail = $state<Message | null>(null);
 	let deleting = $state(false);
 	let nowMs = $state(Date.now());
+
+	// ---- Favorites filter (timeline only): server-filtered favorites list, separate from `photos`
+	// so the Map tab keeps showing every located picture while favorites are filtered.
+	let favoritePhotos = $state<Message[]>([]);
+	let favoriteHasMore = $state(false);
+	let favoritesOnly = $state(false);
+	let favoritesLoading = $state(false);
+
+	// ---- Trip photos & videos in the timeline (per-user setting includeTripMediaInTimeline)
+	let tripItems = $state<TripHistoryItem[]>([]);
+	let tripItemDetail = $state<TripHistoryItem | null>(null);
+	let tripFavoriting = $state(false);
 
 	// ---- Trips tab
 	let trips = $state<TripSummary[]>([]);
@@ -132,17 +147,101 @@
 	// Same for both people: either of you can delete any picture in the shared history.
 	let canDeleteDetail = $derived(Boolean(detail));
 
-	/** Timeline groups: newest month first, "December 2026" style headings, square tiles inside. */
+	/** Per-user setting: also list the photos & videos added to trips in the timeline. */
+	let includeTripItems = $derived(Boolean(me?.config.includeTripMediaInTimeline));
+	/** Messages shown in the timeline: all pictures/drawings, or only favorites when filtered. */
+	let timelinePhotos = $derived(favoritesOnly ? favoritePhotos : photos);
+	let timelineHasMore = $derived(favoritesOnly ? favoriteHasMore : hasMore);
+	let displayedTripItems = $derived(
+		includeTripItems ? (favoritesOnly ? tripItems.filter((item) => item.favorite) : tripItems) : []
+	);
+	let timelineCount = $derived(timelinePhotos.length + displayedTripItems.length);
+
+	interface TimelineTile {
+		key: string;
+		date: string;
+		message: Message | null;
+		tripItem: TripHistoryItem | null;
+		thumbUrl: string | null;
+		mediaKind: 'picture' | 'drawing' | 'trip-photo' | 'trip-video';
+		isVideo: boolean;
+		unread: boolean;
+		favorite: boolean;
+		hasLocation: boolean;
+		ariaLabel: string;
+	}
+
+	/**
+	 * Timeline tiles: pictures & drawings (grouped by send time) merged with trip photos/videos
+	 * when the setting is on (grouped by the day they were taken, else when they were added) —
+	 * newest first, then grouped into month sections ("December 2026" → square tiles).
+	 */
 	let months = $derived.by(() => {
-		const groups: Array<{ label: string; items: Message[] }> = [];
-		for (const photo of photos) {
-			const label = monthLabel(photo.createdAt);
+		const tiles: TimelineTile[] = [];
+		for (const photo of timelinePhotos) {
+			const sender = photo.sender === myRole ? 'you' : otherName;
+			const kindWord = photo.kind === 'drawing' ? 'Doodle' : 'Picture';
+			tiles.push({
+				key: `m-${photo.seq}`,
+				date: photo.createdAt,
+				message: photo,
+				tripItem: null,
+				thumbUrl: photo.media?.thumbUrl ?? null,
+				mediaKind: photo.kind === 'drawing' ? 'drawing' : 'picture',
+				isVideo: false,
+				unread: photo.sender !== myRole && !photo.readAt,
+				favorite: photo.favorite === true,
+				hasLocation: photo.location !== null,
+				ariaLabel: `${kindWord} from ${sender} on ${monthLabel(photo.createdAt)} at ${formatClock(photo.createdAt)}${photo.favorite ? ' · favorite' : ''}`
+			});
+		}
+		for (const item of displayedTripItems) {
+			const isVideo = isVideoMime(item.media.mime);
+			const month = monthLabel(item.takenAt ?? item.createdAt);
+			const when = item.takenAt ? `taken ${tripDayLabel(Date.parse(item.takenAt), nowMs)}` : 'date unknown';
+			tiles.push({
+				key: `t-${item.id}`,
+				date: item.takenAt ?? item.createdAt,
+				message: null,
+				tripItem: item,
+				thumbUrl: item.media.thumbUrl,
+				mediaKind: isVideo ? 'trip-video' : 'trip-photo',
+				isVideo,
+				unread: false,
+				favorite: item.favorite,
+				hasLocation: item.location !== null,
+				ariaLabel: `${isVideo ? 'Video' : 'Photo'} from trip ${item.tripTitle}, ${when} (${month})${item.favorite ? ' · favorite' : ''}`
+			});
+		}
+		tiles.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+		const groups: Array<{ label: string; items: TimelineTile[] }> = [];
+		for (const tile of tiles) {
+			const label = monthLabel(tile.date);
 			const last = groups[groups.length - 1];
-			if (last && last.label === label) last.items.push(photo);
-			else groups.push({ label, items: [photo] });
+			if (last && last.label === label) last.items.push(tile);
+			else groups.push({ label, items: [tile] });
 		}
 		return groups;
 	});
+
+	function openTile(tile: TimelineTile) {
+		if (tile.message) void openPhoto(tile.message);
+		else if (tile.tripItem) tripItemDetail = tile.tripItem;
+	}
+
+	function tripItemTakenFull(item: TripHistoryItem): string {
+		if (!item.takenAt) return 'Date unknown';
+		const date = new Date(item.takenAt);
+		if (Number.isNaN(date.getTime())) return 'Date unknown';
+		const day = date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+		return `${day} · ${formatClock(item.takenAt)}`;
+	}
+
+	function tripItemMapUrl(item: TripHistoryItem): string {
+		const loc = item.location;
+		if (!loc) return '';
+		return `https://www.openstreetmap.org/?mlat=${loc.lat.toFixed(6)}&mlon=${loc.lon.toFixed(6)}#map=16/${loc.lat.toFixed(5)}/${loc.lon.toFixed(5)}`;
+	}
 
 	/** Tapping a map pin selects it and brings its card in the photo rail into view. */
 	function selectPhoto(photo: Message) {
@@ -150,6 +249,20 @@
 		document
 			.getElementById(`photo-card-${photo.seq}`)
 			?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+	}
+
+	/** Trip photos & videos for the timeline (all trips, newest taken first). */
+	async function loadTripItems() {
+		if (!navigator.onLine || session.readOnly) return;
+		try {
+			const res = await api.get<TripHistoryResponse>('/api/v1/history/trips');
+			tripItems = res.items;
+			if (tripItemDetail) {
+				tripItemDetail = res.items.find((item) => item.id === tripItemDetail?.id) ?? null;
+			}
+		} catch {
+			// keep what we have; retried on the next sync
+		}
 	}
 
 	async function load(initial = true) {
@@ -161,6 +274,7 @@
 			loading = false;
 			return;
 		}
+		if (includeTripItems) void loadTripItems();
 		try {
 			const res = await api.get<PhotoHistoryResponse>('/api/v1/history/photos?limit=100');
 			photos = res.photos;
@@ -174,9 +288,28 @@
 		}
 	}
 
+	/** Refresh the favorites list's newest page (when the timeline is filtered to favorites). */
+	async function syncFavorites() {
+		if (!favoritesOnly || !navigator.onLine || session.readOnly || offlineMode) return;
+		try {
+			const res = await api.get<PhotoHistoryResponse>('/api/v1/history/photos?limit=100&favorite=1');
+			const newestSeqs = new Set(res.photos.map((photo) => photo.seq));
+			const lowerThanPage = res.photos.length > 0 ? res.photos[res.photos.length - 1].seq : null;
+			const keptOlder = favoritePhotos.filter(
+				(photo) => !newestSeqs.has(photo.seq) && (lowerThanPage === null || photo.seq < lowerThanPage)
+			);
+			favoritePhotos = [...res.photos, ...keptOlder];
+			favoriteHasMore = keptOlder.length > 0 ? favoriteHasMore : res.hasMore;
+		} catch {
+			// retried on the next poll
+		}
+	}
+
 	/** Refresh the newest page while visible: picks up new pictures and read-state changes. */
 	async function sync() {
 		if (!navigator.onLine || session.readOnly || offlineMode) return;
+		if (includeTripItems) void loadTripItems();
+		void syncFavorites();
 		try {
 			const res = await api.get<PhotoHistoryResponse>('/api/v1/history/photos?limit=100');
 			const newestSeqs = new Set(res.photos.map((photo) => photo.seq));
@@ -201,8 +334,103 @@
 		}
 	}
 
+	/** Toggle the timeline's Favorites filter (loads hearted pictures/drawings from the server). */
+	async function toggleFavoritesOnly() {
+		if (favoritesLoading) return;
+		if (favoritesOnly) {
+			favoritesOnly = false;
+			return;
+		}
+		favoritesOnly = true;
+		if (offlineMode || !navigator.onLine) {
+			favoritePhotos = photos.filter((photo) => photo.favorite === true);
+			favoriteHasMore = false;
+			return;
+		}
+		favoritesLoading = true;
+		favoritePhotos = [];
+		favoriteHasMore = false;
+		try {
+			const res = await api.get<PhotoHistoryResponse>('/api/v1/history/photos?limit=100&favorite=1');
+			if (!favoritesOnly) return;
+			favoritePhotos = res.photos;
+			favoriteHasMore = res.hasMore;
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't load favorites."), 'error');
+			favoritesOnly = false;
+		} finally {
+			favoritesLoading = false;
+		}
+	}
+
+	/** Heart / unheart a picture or drawing (shared pair state); keeps lists + open sheet in sync. */
+	async function favoriteDetail(message: Message, favorite: boolean) {
+		if (!navigator.onLine || session.readOnly) {
+			toasts.show("You're offline — favorites need a connection.", 'error');
+			return;
+		}
+		try {
+			const res = await api.patch<{ message: Message }>(`/api/v1/messages/${message.seq}/favorite`, {
+				favorite
+			});
+			const updated = res.message;
+			photos = photos.map((photo) =>
+				photo.seq === updated.seq ? { ...photo, favorite: updated.favorite } : photo
+			);
+			if (updated.favorite) {
+				const without = favoritePhotos.filter((photo) => photo.seq !== updated.seq);
+				favoritePhotos = [updated, ...without].sort((a, b) => b.seq - a.seq);
+			} else {
+				favoritePhotos = favoritePhotos.filter((photo) => photo.seq !== updated.seq);
+			}
+			if (detail?.seq === updated.seq) detail = { ...detail, favorite: updated.favorite };
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't update that favorite."), 'error');
+		}
+	}
+
+	/** Heart / unheart a trip photo or video from the timeline's trip sheet. */
+	async function favoriteTripItem(item: TripHistoryItem) {
+		if (tripFavoriting) return;
+		if (!navigator.onLine || session.readOnly) {
+			toasts.show("You're offline — favorites need a connection.", 'error');
+			return;
+		}
+		tripFavoriting = true;
+		try {
+			const res = await api.patch<{ image: TripImage }>(
+				`/api/v1/trips/${item.tripId}/images/${item.id}/favorite`,
+				{ favorite: !item.favorite }
+			);
+			const next: TripHistoryItem = { ...item, ...res.image };
+			tripItems = tripItems.map((entry) => (entry.id === next.id ? next : entry));
+			if (tripItemDetail?.id === next.id) tripItemDetail = next;
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't update that favorite."), 'error');
+		} finally {
+			tripFavoriting = false;
+		}
+	}
+
 	async function loadOlder() {
-		if (loadingOlder || !hasMore || !navigator.onLine || offlineMode) return;
+		if (loadingOlder || !timelineHasMore || !navigator.onLine || offlineMode) return;
+		if (favoritesOnly) {
+			const oldest = favoritePhotos[favoritePhotos.length - 1]?.seq;
+			if (!oldest) return;
+			loadingOlder = true;
+			try {
+				const res = await api.get<PhotoHistoryResponse>(
+					`/api/v1/history/photos?before=${oldest}&limit=100&favorite=1`
+				);
+				favoritePhotos = [...favoritePhotos, ...res.photos];
+				favoriteHasMore = res.hasMore;
+			} catch (err) {
+				toasts.show(errorMessage(err, "Couldn't load older favorites."), 'error');
+			} finally {
+				loadingOlder = false;
+			}
+			return;
+		}
 		const oldest = photos[photos.length - 1]?.seq;
 		if (!oldest) return;
 		loadingOlder = true;
@@ -246,6 +474,7 @@
 		try {
 			await api.del(`/api/v1/messages/${message.seq}`);
 			photos = photos.filter((photo) => photo.seq !== message.seq);
+			favoritePhotos = favoritePhotos.filter((photo) => photo.seq !== message.seq);
 			if (selectedSeq === message.seq) selectedSeq = null;
 			toasts.show('Deleted');
 			detail = null;
@@ -294,6 +523,8 @@
 		<span class="pill pill-soft mb-1">
 			{#if view === 'trips'}
 				{trips.length} trip{trips.length === 1 ? '' : 's'}
+			{:else if view === 'timeline'}
+				{timelineCount}{timelineHasMore ? '+' : ''} {timelineCount === 1 ? 'memory' : 'memories'}
 			{:else}
 				{photos.length}{hasMore ? '+' : ''} {photos.length === 1 ? 'memory' : 'memories'}
 			{/if}
@@ -302,6 +533,9 @@
 	<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
 		{#if view === 'trips'}
 			Trips you've taken — on your own or together — each with its own photo &amp; video wall, notes and map.
+		{:else if includeTripItems}
+			Every picture and doodle you send each other — plus the photos and videos from your trips — grouped by month.
+			Pictures with a saved location are pinned on a map too.
 		{:else}
 			Every picture and doodle you send each other, grouped by month — pictures with a saved location are
 			pinned on a map too.
@@ -484,54 +718,100 @@
 			</button>
 		</div>
 	{:else if view === 'timeline'}
-		{#if photos.length === 0}
-			<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
-				<Pip size={116} pose="wink" soft />
-				<h2 class="mt-2 text-[22px] leading-tight">Nothing here yet</h2>
-				<p class="mt-1 max-w-[270px] text-sm leading-relaxed text-[var(--ink-soft)]">
-					Send a picture or a doodle from Home and it will live here — with its location, if you keep it.
-				</p>
-				<a class="btn btn-primary mt-4" href="/"><Icon name="image" size={18} /> Send a picture</a>
+		{#if timelineCount > 0 || favoritesOnly}
+			<div class="mt-4 flex flex-wrap items-center justify-between gap-2">
+				<button
+					type="button"
+					class="btn btn-sm {favoritesOnly ? 'btn-coral' : ''}"
+					aria-pressed={favoritesOnly}
+					disabled={favoritesLoading}
+					onclick={() => void toggleFavoritesOnly()}
+				>
+					<Icon name="heart" size={16} />
+					{favoritesLoading ? 'Loading…' : favoritesOnly ? 'Showing favorites' : 'Favorites'}
+				</button>
+				{#if favoritesOnly}
+					<span class="text-xs text-[var(--ink-soft)]">Hearted pictures, doodles, trip photos &amp; videos</span>
+				{/if}
 			</div>
+		{/if}
+		{#if months.length === 0}
+			{#if favoritesOnly}
+				<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
+					<Pip size={116} pose="happy" soft />
+					<h2 class="mt-2 text-[22px] leading-tight">No favorites yet</h2>
+					<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
+						Tap Favorite on a picture, video or doodle and it will show up here.
+					</p>
+					<button type="button" class="btn mt-4" onclick={() => void toggleFavoritesOnly()}>
+						<Icon name="chevron-left" size={16} /> Show all memories
+					</button>
+				</div>
+			{:else}
+				<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
+					<Pip size={116} pose="wink" soft />
+					<h2 class="mt-2 text-[22px] leading-tight">Nothing here yet</h2>
+					<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
+						{#if includeTripItems}
+							Send a picture or a doodle from Home — or add photos and videos to a trip — and it will live here.
+						{:else}
+							Send a picture or a doodle from Home and it will live here — with its location, if you keep it.
+						{/if}
+					</p>
+					<a class="btn btn-primary mt-4" href="/"><Icon name="image" size={18} /> Send a picture</a>
+				</div>
+			{/if}
 		{:else}
 			<div class="mt-3">
 				{#each months as month (month.label)}
 					<section class="mt-6 first:mt-0" aria-label={month.label}>
 						<h3 class="eyebrow mb-2.5 px-1">{month.label}</h3>
 						<div class="grid grid-cols-3 gap-2 min-[520px]:grid-cols-4">
-							{#each month.items as photo (photo.seq)}
+							{#each month.items as tile (tile.key)}
 								<button
 									type="button"
-									onclick={() => openPhoto(photo)}
+									onclick={() => openTile(tile)}
 									class="relative aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
-									aria-label={`${photo.kind === 'drawing' ? 'Doodle' : 'Picture'} from ${photo.sender === myRole ? 'you' : otherName} on ${month.label} at ${formatClock(photo.createdAt)}`}
+									aria-label={tile.ariaLabel}
 								>
-									{#if photo.media}
-										<img
-											src={photo.media.thumbUrl}
-											alt=""
-											class="h-full w-full object-cover"
-											loading="lazy"
-										/>
+									{#if tile.thumbUrl}
+										<img src={tile.thumbUrl} alt="" class="h-full w-full object-cover" loading="lazy" />
 									{:else}
 										<span class="flex h-full w-full items-center justify-center text-[var(--ink-soft)]">
-											<Icon name="image" size={22} />
+											<Icon name={tile.isVideo ? 'play' : 'image'} size={22} />
 										</span>
 									{/if}
-									{#if photo.sender !== myRole && !photo.readAt}
+									{#if tile.isVideo}
+										<span class="pointer-events-none absolute inset-0 flex items-center justify-center" aria-hidden="true">
+											<span
+												class="flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)]/90 text-[var(--ink)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+											>
+												<Icon name="play" size={16} />
+											</span>
+										</span>
+									{/if}
+									{#if tile.unread}
 										<span
 											class="absolute right-1.5 top-1.5 h-3 w-3 rounded-full border-2 border-[var(--pop-border)] bg-[var(--coral)]"
 											aria-label="Unread"
 										></span>
 									{/if}
-									{#if photo.location}
+									{#if tile.favorite}
+										<span
+											class="absolute left-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--coral)] text-[var(--on-accent)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+											aria-hidden="true"
+										>
+											<Icon name="heart" size={13} />
+										</span>
+									{/if}
+									{#if tile.hasLocation}
 										<span
 											class="absolute bottom-1.5 left-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)] text-[var(--ink)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
 											aria-hidden="true"
 										>
 											<Icon name="map-pin" size={13} />
 										</span>
-									{:else if photo.kind === 'drawing'}
+									{:else if tile.mediaKind === 'drawing'}
 										<span
 											class="absolute bottom-1.5 left-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--mint)] text-[var(--on-accent)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
 											aria-hidden="true"
@@ -544,7 +824,7 @@
 						</div>
 					</section>
 				{/each}
-				{#if hasMore && !offlineMode}
+				{#if timelineHasMore && !offlineMode}
 					<button type="button" class="btn btn-sm btn-block mt-5" disabled={loadingOlder} onclick={loadOlder}>
 						{loadingOlder ? 'Loading…' : 'Load older'}
 					</button>
@@ -637,7 +917,125 @@
 			canDelete={canDeleteDetail}
 			busy={deleting}
 			ondelete={deleteDetail}
+			onfavorite={favoriteDetail}
 		/>
+	{/if}
+</Sheet>
+
+<!-- One photo or video from a trip (when "Include trips in the timeline" is on) -->
+<Sheet
+	open={tripItemDetail !== null}
+	title={tripItemDetail && isVideoMime(tripItemDetail.media.mime) ? 'Video' : 'Photo'}
+	onclose={() => (tripItemDetail = null)}
+>
+	{#if tripItemDetail}
+		<div class="space-y-4">
+			<div class="flex items-center gap-3">
+				<span
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				>
+					<Icon name={isVideoMime(tripItemDetail.media.mime) ? 'play' : 'image'} size={18} />
+				</span>
+				<div class="min-w-0">
+					<p class="truncate font-display text-lg leading-tight">{tripItemDetail.tripTitle}</p>
+					<p class="text-xs text-[var(--ink-soft)]">
+						from trip · {tripItemDetail.tripKind === 'duo' ? 'Duo' : 'Personal'} · added by {tripItemDetail.addedBy ===
+						myRole
+							? 'you'
+							: otherName}
+					</p>
+					<p class="text-xs text-[var(--ink-soft)]">
+						{tripItemDetail.takenAt ? `Taken ${tripItemTakenFull(tripItemDetail)}` : 'Date unknown'}
+					</p>
+				</div>
+			</div>
+
+			{#if isVideoMime(tripItemDetail.media.mime)}
+				<figure
+					class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-black shadow-[3px_3px_0_0_var(--pop-shadow)]"
+				>
+					<!-- svelte-ignore a11y_media_has_caption -->
+					<video
+						src={tripItemDetail.media.fullUrl}
+						poster={tripItemDetail.media.thumbUrl}
+						controls
+						playsinline
+						preload="metadata"
+						class="block max-h-[58dvh] w-full bg-black object-contain"
+					></video>
+				</figure>
+			{:else}
+				<figure
+					class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
+				>
+					<img
+						src={tripItemDetail.media.fullUrl}
+						alt={`Photo from ${tripItemDetail.tripTitle}`}
+						class="block max-h-[58dvh] w-full object-contain"
+					/>
+				</figure>
+			{/if}
+
+			{#if tripItemDetail.location}
+				<div class="flex items-center gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-3">
+					<span
+						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+					>
+						<Icon name="map-pin" size={19} />
+					</span>
+					<div class="min-w-0 flex-1">
+						<p class="eyebrow text-[10px]">Saved location</p>
+						<p class="font-display text-[16px] leading-tight">
+							{formatCoords(tripItemDetail.location.lat, tripItemDetail.location.lon)}
+						</p>
+						<p class="text-xs text-[var(--ink-soft)]">From the photo's own GPS tags</p>
+					</div>
+					<a
+						class="btn btn-sm btn-sky shrink-0"
+						href={tripItemMapUrl(tripItemDetail)}
+						target="_blank"
+						rel="noopener noreferrer"
+						aria-label="Open this location in OpenStreetMap"
+					>
+						Map ↗
+					</a>
+				</div>
+			{:else}
+				<p class="text-xs text-[var(--ink-soft)]">
+					This {mediaNoun(tripItemDetail.media.mime)} has no geo-tag — it stays off the map.
+				</p>
+			{/if}
+
+			<div class="flex flex-wrap items-center gap-2">
+				<button
+					type="button"
+					class="btn btn-sm {tripItemDetail.favorite ? 'btn-coral' : ''}"
+					aria-pressed={tripItemDetail.favorite}
+					aria-label={tripItemDetail.favorite ? 'Remove from favorites' : 'Add to favorites'}
+					disabled={tripFavoriting}
+					onclick={() => {
+						const item = tripItemDetail;
+						if (item) void favoriteTripItem(item);
+					}}
+				>
+					<Icon name="heart" size={16} />
+					{tripFavoriting ? 'Saving…' : tripItemDetail.favorite ? 'Favorited' : 'Favorite'}
+				</button>
+				<a
+					class="btn btn-sm"
+					href={tripItemDetail.media.fullUrl}
+					download={`trip-${tripItemDetail.tripId}-${tripItemDetail.id}.${isVideoMime(tripItemDetail.media.mime)
+						? videoExtension(tripItemDetail.media.mime)
+						: 'webp'}`}
+					rel="noopener"
+				>
+					<Icon name="download" size={16} /> Save {mediaNoun(tripItemDetail.media.mime)}
+				</a>
+				<a class="btn btn-sm" href={`/trips/${tripItemDetail.tripId}`}>
+					<Icon name="suitcase" size={16} /> Open trip
+				</a>
+			</div>
+		</div>
 	{/if}
 </Sheet>
 

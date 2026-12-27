@@ -11,9 +11,34 @@
 		canDelete?: boolean;
 		busy?: boolean;
 		ondelete?: (message: Message) => void;
+		/** Heart / unheart a picture or drawing (favorites are shared pair state). */
+		onfavorite?: (message: Message, favorite: boolean) => void | Promise<void>;
 	}
 
-	let { message, viewerRole, otherName, canDelete = false, busy = false, ondelete }: Props = $props();
+	let {
+		message,
+		viewerRole,
+		otherName,
+		canDelete = false,
+		busy = false,
+		ondelete,
+		onfavorite
+	}: Props = $props();
+
+	let favoriting = $state(false);
+	let canFavorite = $derived(
+		(message.kind === 'picture' || message.kind === 'drawing') && Boolean(message.media)
+	);
+
+	async function toggleFavorite() {
+		if (favoriting || !onfavorite) return;
+		favoriting = true;
+		try {
+			await onfavorite(message, !message.favorite);
+		} finally {
+			favoriting = false;
+		}
+	}
 
 	let own = $derived(message.sender === viewerRole);
 	let senderName = $derived(own ? 'You' : otherName);
@@ -106,14 +131,29 @@
 	</div>
 
 	{#if message.media}
-		<a
-			class="btn btn-sm"
-			href={message.media.fullUrl}
-			download={`annoy-${message.seq}.webp`}
-			rel="noopener"
-		>
-			<Icon name="download" size={16} /> Save image
-		</a>
+		<div class="flex flex-wrap items-center gap-2">
+			{#if canFavorite && onfavorite}
+				<button
+					type="button"
+					class="btn btn-sm {message.favorite ? 'btn-coral' : ''}"
+					aria-pressed={message.favorite}
+					aria-label={message.favorite ? 'Remove from favorites' : 'Add to favorites'}
+					disabled={favoriting}
+					onclick={toggleFavorite}
+				>
+					<Icon name="heart" size={16} />
+					{favoriting ? 'Saving…' : message.favorite ? 'Favorited' : 'Favorite'}
+				</button>
+			{/if}
+			<a
+				class="btn btn-sm"
+				href={message.media.fullUrl}
+				download={`annoy-${message.seq}.webp`}
+				rel="noopener"
+			>
+				<Icon name="download" size={16} /> Save image
+			</a>
+		</div>
 	{/if}
 
 	{#if canDelete && ondelete}

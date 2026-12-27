@@ -4,6 +4,7 @@ import {
 	getMe,
 	updateDisplayName,
 	updateHistoryMapLimit,
+	updateIncludeTripMedia,
 	updateTripPhotoOrder
 } from '#lib/server/services/auth.ts';
 import { ProfilePatchSchema } from '#lib/shared/schemas.ts';
@@ -18,6 +19,9 @@ export const PATCH = api(async (event) => {
 	const input = await parseJson(event.request, ProfilePatchSchema);
 	if (input.historyMapLimit !== undefined) updateHistoryMapLimit(auth.user.id, input.historyMapLimit);
 	if (input.tripPhotoOrder !== undefined) updateTripPhotoOrder(auth.user.id, input.tripPhotoOrder);
+	if (input.includeTripMediaInTimeline !== undefined) {
+		updateIncludeTripMedia(auth.user.id, input.includeTripMediaInTimeline);
+	}
 	let me = getMe(auth);
 	if (input.displayName !== undefined) {
 		const user = updateDisplayName(auth.user.id, input.displayName);

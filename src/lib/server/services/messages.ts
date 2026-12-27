@@ -54,6 +54,7 @@ interface MessageRow {
 	preview: number;
 	created_at: number;
 	read_at: number | null;
+	favorited_at: number | null;
 	photo_lat: number | null;
 	photo_lon: number | null;
 	photo_accuracy_m: number | null;
@@ -62,7 +63,7 @@ interface MessageRow {
 
 const SELECT_MESSAGE = `
 	SELECT m.seq, m.client_id, m.sender_id, u.role AS sender_role, m.kind, m.body,
-	       m.media_id, m.preview, m.created_at, m.read_at,
+	       m.media_id, m.preview, m.created_at, m.read_at, m.favorited_at,
 	       m.photo_lat, m.photo_lon, m.photo_accuracy_m, m.photo_location_source
 	FROM messages m JOIN users u ON u.id = m.sender_id`;
 
@@ -92,7 +93,8 @@ function rowToMessage(row: MessageRow): Message {
 		preview: row.preview === 1,
 		createdAt: new Date(row.created_at).toISOString(),
 		readAt: row.read_at !== null ? new Date(row.read_at).toISOString() : null,
-		location: rowToLocation(row)
+		location: rowToLocation(row),
+		favorite: row.favorited_at !== null
 	};
 }
 
@@ -364,29 +366,51 @@ export async function deleteMessage(auth: AuthContext, seq: number): Promise<voi
 	}
 }
 
+/**
+ * Heart / unheart a picture or drawing message. Favorites are shared pair state: either signed-in
+ * member can heart or unheart any picture/drawing (the other kinds — quiet notes, notifications —
+ * have no media and cannot be favorited). Keeping the first heart time when it is already set
+ * makes repeated hearts idempotent.
+ */
+export function setMessageFavorite(auth: AuthContext, seq: number, favorite: boolean): Message {
+	void auth;
+	const row = getMessageRow(seq);
+	if (!row) throw new ApiError(404, 'not_found', 'Message not found.');
+	if (row.kind !== 'picture' && row.kind !== 'drawing') {
+		throw new ApiError(400, 'validation_error', 'Only pictures and doodles can be favorited.');
+	}
+	const next = favorite ? (row.favorited_at ?? Date.now()) : null;
+	db().prepare('UPDATE messages SET favorited_at = ? WHERE seq = ?').run(next, seq);
+	return rowToMessage(getMessageRow(seq)!);
+}
+
 export interface PhotoHistoryQuery {
 	before?: number;
 	limit: number;
+	/** Only hearted pictures/drawings (the timeline's Favorites filter). */
+	favoritesOnly?: boolean;
 }
 
 /**
- * Every picture **and drawing** sent by either person (newest first), with media info and the
- * saved location of pictures. Feeds the History page: the timeline shows both kinds as tiles;
- * only pictures can carry a location, so the map naturally only picks up located pictures.
+ * Every picture **and drawing** sent by either person (newest first), with media info, the
+ * favorite flag and the saved location of pictures. Feeds the History page: the timeline shows
+ * both kinds as tiles; only pictures can carry a location, so the map naturally only picks up
+ * located pictures. With `favoritesOnly` only hearted items are returned (paging works the same).
  */
 export function listPhotoHistory(query: PhotoHistoryQuery): { photos: Message[]; hasMore: boolean } {
-	const { before, limit } = query;
+	const { before, limit, favoritesOnly = false } = query;
+	const favClause = favoritesOnly ? ' AND m.favorited_at IS NOT NULL' : '';
 	let rows: MessageRow[];
 	if (before !== undefined) {
 		rows = db()
 			.prepare(
-				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing') AND m.seq < ? ORDER BY m.seq DESC LIMIT ?`
+				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing')${favClause} AND m.seq < ? ORDER BY m.seq DESC LIMIT ?`
 			)
 			.all(before, limit + 1) as unknown as MessageRow[];
 	} else {
 		rows = db()
 			.prepare(
-				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing') ORDER BY m.seq DESC LIMIT ?`
+				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing')${favClause} ORDER BY m.seq DESC LIMIT ?`
 			)
 			.all(limit + 1) as unknown as MessageRow[];
 	}

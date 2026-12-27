@@ -55,6 +55,7 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | `GET /messages` limit | default 50, max 100 |
 | `GET /history/photos` limit | default 100, max 200 (returns `photos` + `hasMore`) |
 | History map limit (`users.history_map_limit`) | 1–100, default 30 — per-user setting (`Me.config.historyMapLimit`) |
+| Include trips in the timeline (`users.include_trip_media`) | boolean, default `false` — per-user setting (`Me.config.includeTripMediaInTimeline`); client-side only, controls whether `GET /history/trips` items are merged into the timeline |
 | Trip photo order (`users.trip_photo_order`) | `oldest` (default) or `newest` — per-user setting (`Me.config.tripPhotoOrder`) |
 | Interaction retention (`MESSAGE_RETENTION_COUNT`, server) | 0–100 000, default **200** — only the newest N `silent`/`notify` messages are kept; `picture`/`drawing` messages are kept forever and never count; `0` = keep all |
 | First-account onboarding (`POST /auth/first-account`) | allowed only while **both** `users.claimed_at` are `NULL`; creates `owner` + a 24 h `person` invite for `partner` in one transaction; afterwards `409 already_claimed` |
@@ -89,6 +90,7 @@ All request and response bodies are JSON (`Content-Type: application/json; chars
 | `POST /trips` | 30 / hour / user |
 | `PATCH /trips/{id}`, `DELETE /trips/{id}` | 300 / hour / user each |
 | `POST /trips/{id}/images` | 300 / hour / user |
+| `PATCH /messages/{seq}/favorite`, `PATCH /trips/{id}/images/{imageId}/favorite` | 600 / hour / user (shared `favorite:` bucket) |
 | `DELETE /trips/{id}/images/{imageId}` | 300 / hour / user |
 | `POST /telemetry/locations` | 120 / hour / user |
 | `POST /push/test` | 10 / hour / user |
@@ -118,6 +120,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
     "locationIntervalMinutes": 5,
     "historyMapLimit": 30,
     "tripPhotoOrder": "oldest",
+    "includeTripMediaInTimeline": false,
     "maxTextLength": 2000,
     "maxCaptionLength": 500,
     "maxUploadBytes": 12582912,
@@ -125,7 +128,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
   }
 }
 ```
-`config` is what the PWA needs at boot (push key, limits, polling interval for telemetry, feature flag for the Draw tab, `historyMapLimit` — how many of the newest located pictures the caller's History map shows, 1–100, default 30 — and `tripPhotoOrder` — `"oldest"` or `"newest"` order of the trip photo wall). `partner.displayName` is the other user's display name; `partner.claimed` = that person has joined at least once (`users.claimed_at IS NOT NULL`), i.e. their account is locked and only device links can be created for it. `partner.invite` = `{ "id": "inv_…", "expiresAt": "2026-12-27T01:13:07.413Z" }` for the current **live** (unused, unexpired) `person` invite while the other account is still unclaimed, otherwise `null` — id + expiry only, never the code. Home compares it with the link it holds to pop "Your invite link expired / was replaced" and to show "A link is already active" after a reload. Heart-rate fields and the `/telemetry/heart-rate` endpoint remain in the API, but the PWA hides the heart-rate UI for now ([13 DR-25](./13-design-review.md)).
+`config` is what the PWA needs at boot (push key, limits, polling interval for telemetry, feature flag for the Draw tab, `historyMapLimit` — how many of the newest located pictures the caller's History map shows, 1–100, default 30 — and `tripPhotoOrder` — `"oldest"` or `"newest"` order of the trip photo wall — and `includeTripMediaInTimeline` — whether the History timeline also merges in the photos & videos added to trips, default `false`). `partner.displayName` is the other user's display name; `partner.claimed` = that person has joined at least once (`users.claimed_at IS NOT NULL`), i.e. their account is locked and only device links can be created for it. `partner.invite` = `{ "id": "inv_…", "expiresAt": "2026-12-27T01:13:07.413Z" }` for the current **live** (unused, unexpired) `person` invite while the other account is still unclaimed, otherwise `null` — id + expiry only, never the code. Home compares it with the link it holds to pop "Your invite link expired / was replaced" and to show "A link is already active" after a reload. Heart-rate fields and the `/telemetry/heart-rate` endpoint remain in the API, but the PWA hides the heart-rate UI for now ([13 DR-25](./13-design-review.md)).
 
 ### `InstallState`, `FirstAccountResponse`, `InstallResetResponse`
 ```json
@@ -148,7 +151,8 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
   "preview": true,
   "createdAt": "2026-12-25T17:20:19.732Z",
   "readAt": null,
-  "location": null
+  "location": null,
+  "favorite": false
 }
 ```
 - `kind: "picture"` example: `body` = caption or `null`; `media` = `{ "id": "med_…", "width": 2048, "height": 1536, "mime": "image/webp", "sizeBytes": 412345, "thumbUrl": "/api/v1/media/med_…?variant=thumb", "fullUrl": "/api/v1/media/med_…" }`. Its `location` is `null` when the picture was sent without a location (toggle off, or no EXIF GPS and no device position), otherwise:
@@ -183,8 +187,10 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 
 ---
 
+`favorite` on a `Message` is `true` when the picture/drawing has been hearted (either person — shared pair state; always `false` for quiet notes/notifications, which cannot be favorited). See §4.27b.
+
 ### `TripSummary`, `TripDetail`, `TripImage`
-`imageCount` counts photos **and** videos; `videoCount` says how many of them are videos (`media.mime` starts with `video/`). `firstTakenAt` / `lastTakenAt` are the earliest / latest `takenAt` among the trip's dated items (photos or videos; undated items are ignored; both `null` when nothing is dated) — the trip's **time window** (`MM/YY - MM/YY` or `MM/YY` in the UI). `TripImage.media.thumbUrl` is the webp thumbnail or video poster; for a video `media.fullUrl` streams the original video.
+`imageCount` counts photos **and** videos; `videoCount` says how many of them are videos (`media.mime` starts with `video/`). `firstTakenAt` / `lastTakenAt` are the earliest / latest `takenAt` among the trip's dated items (photos or videos; undated items are ignored; both `null` when nothing is dated) — the trip's **time window** (`MM/YY - MM/YY` or `MM/YY` in the UI). `TripImage.media.thumbUrl` is the webp thumbnail or video poster; for a video `media.fullUrl` streams the original video. `TripImage.favorite` is `true` when the item has been hearted (either person — shared pair state; see §4.35).
 ```json
 // TripSummary (GET /trips, list items)
 { "id": "trip_…", "title": "Lisbon weekend", "kind": "duo", "createdBy": "owner",
@@ -205,6 +211,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
       "media": { "id": "med_…", "width": 2560, "height": 1920, "mime": "image/webp", "sizeBytes": 412345,
                  "thumbUrl": "/api/v1/media/med_…?variant=thumb", "fullUrl": "/api/v1/media/med_…" },
       "addedBy": "partner", "takenAt": "2026-07-10T09:00:00.000Z", "createdAt": "2026-12-27T00:01:00.000Z",
+      "favorite": false,
       "location": { "lat": 46.2044, "lon": 6.1432, "accuracyM": null, "source": "exif" } }
     // location is null when the photo has no EXIF GPS (or location saving was off); takenAt is null when the image has no date
   ] }
@@ -227,7 +234,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | POST | `/auth/first-account` | — | — | Fresh install only: create user one (`owner`) with name + device, and return a 24 h `person` invite link for user two |
 | POST | `/auth/logout` | ✓ | any | Revoke current session, clear cookie |
 | GET | `/me` | ✓ | any | Bootstrap payload for the PWA (includes `partner.claimed`) |
-| PATCH | `/me` | ✓ | any | Change own `displayName`, `historyMapLimit` and/or `tripPhotoOrder` |
+| PATCH | `/me` | ✓ | any | Change own `displayName`, `historyMapLimit`, `tripPhotoOrder` and/or `includeTripMediaInTimeline` |
 | GET | `/invites` | ✓ | any | List invites without codes (owner: all; partner: her account's) |
 | POST | `/invites` | ✓ | any | Mint an invite: device link for the caller's own account, or a person invite for the other person while they have never joined |
 | GET | `/devices` | ✓ | any | Devices, push counts, presence, push health (owner: all devices; partner: her own) |
@@ -240,7 +247,9 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | GET | `/messages/{seq}` | ✓ | any | Single message |
 | POST | `/messages/read` | ✓ | any | Mark the other person's messages up to `upTo` as read (high-water mark) |
 | DELETE | `/messages/{seq}` | ✓ | owner or sender | Delete message (+ media if unreferenced) |
-| GET | `/history/photos` | ✓ | any | Picture **and drawing** history for the timeline + located pictures for the map (`before`, `limit`) |
+| GET | `/history/photos` | ✓ | any | Picture **and drawing** history for the timeline + located pictures for the map (`before`, `limit`, `favorite=1` for hearted items only) |
+| GET | `/history/trips` | ✓ | any | Trip photos & videos for the timeline (all trips, newest taken first, trip title/kind, favorite flag; merged when `includeTripMediaInTimeline` is on) |
+| PATCH | `/messages/{seq}/favorite` | ✓ | any | Heart / unheart a picture or drawing `{ favorite: boolean }` → `{ message }` (shared pair state; notes/notifications → 400) |
 | POST | `/media` | ✓ | any | Upload an image (`file`) → processed WebP media, or a trip video (`file` + `poster`) → original video bytes + WebP poster media |
 | GET | `/media/{id}` | ✓ | any signed-in member | Fetch `full` (default) or `thumb` variant; videos stream with HTTP Range (`206`/`416`), `thumb` is the WebP poster |
 | GET | `/status` | ✓ | any | `{ self, other }` status cards + caller's unread count (`self` raw, `other` filtered by their sharing) |
@@ -258,6 +267,7 @@ Cloudflare rate limiting can add a coarse outer layer but is not required.
 | DELETE | `/trips/{id}` | ✓ | owner(s) | Delete the trip, its photos + unreferenced media files |
 | POST | `/trips/{id}/images` | ✓ | owner(s) | Add a photo to a trip `{ mediaId, location?, takenAt? }` — location EXIF-only (`source: "exif"`), `takenAt` from the image (personal → creator only; duo → both) |
 | DELETE | `/trips/{id}/images/{imageId}` | ✓ | owner(s) | Remove one photo from a trip (+ media files when unreferenced) |
+| PATCH | `/trips/{id}/images/{imageId}/favorite` | ✓ | any | Heart / unheart a trip photo or video `{ favorite: boolean }` → `{ image }` (shared pair state; works on personal trips too) |
 
 ---
 
@@ -314,7 +324,7 @@ Revokes the current session (`revoked_at = now`), clears the cookie. `204`.
 Returns `Me` (§2). Also updates `devices.last_seen_at` opportunistically (throttled).
 
 ### 4.5 `PATCH /me` (any role)
-Request (any subset, at least one): `{ "displayName": "Alex", "historyMapLimit": 30, "tripPhotoOrder": "newest" }` — `displayName` 1–40 chars trimmed; `historyMapLimit` integer 1–100 (how many of the newest located pictures the caller's History map shows); `tripPhotoOrder` `"oldest"` or `"newest"` (order of days and photos on the trip photo wall). `200 { "user": User, "config": MeConfig }`. Only the caller's own profile/config changes.
+Request (any subset, at least one): `{ "displayName": "Alex", "historyMapLimit": 30, "tripPhotoOrder": "newest", "includeTripMediaInTimeline": true }` — `displayName` 1–40 chars trimmed; `historyMapLimit` integer 1–100 (how many of the newest located pictures the caller's History map shows); `tripPhotoOrder` `"oldest"` or `"newest"` (order of days and photos on the trip photo wall); `includeTripMediaInTimeline` boolean (also merge trip photos & videos into the History timeline, default false). `200 { "user": User, "config": MeConfig }`. Only the caller's own profile/config changes.
 
 ### 4.6 `GET /invites` (any role)
 ```json
@@ -455,14 +465,20 @@ Response: `200 { "serverTime": "…", "sharing": SharingSettings }` — the call
 Side effects: updates the caller's device `last_seen_at`, `app_state`, battery fields (if provided). For both people this is how the client notices its own sharing changes, so it doubles as the policy poll (every 60 s while visible). The partner's heartbeat never returns or changes the owner's settings.
 
 ### 4.27 `GET /history/photos` (any role)
-Query: `before` (optional positive integer seq, exclusive, for older pages) · `limit` (1–200, default 100). Invalid values → `400 validation_error`.
-Returns every **picture and drawing** message from both senders (never `silent`/`notify`), newest first, each a full `Message` (media + `location` + read state):
+Query: `before` (optional positive integer seq, exclusive, for older pages) · `limit` (1–200, default 100) · `favorite=1` (optional — only hearted items; the timeline's Favorites filter). Invalid values → `400 validation_error`.
+Returns every **picture and drawing** message from both senders (never `silent`/`notify`), newest first, each a full `Message` (media + `location` + read state + `favorite`):
 ```json
 { "photos": [ Message, … ], "hasMore": true }
 ```
-- `hasMore` = more pictures or drawings exist with `seq < photos[last].seq`; the client pages with `?before=<last seq>` (paging spans both kinds).
+- `hasMore` = more pictures or drawings exist with `seq < photos[last].seq`; the client pages with `?before=<last seq>` (paging spans both kinds). With `favorite=1` both the list and `hasMore`/paging cover only hearted items.
 - Both roles receive the same list. No location is synthesized: pictures sent with the toggle off or without GPS/device position have `location: null` and appear only in the timeline, not on the map. Drawings (`kind: "drawing"`, media + optional caption) are included in `photos` just like pictures and always have `location: null`, so they show up in the timeline tiles but never on the map.
 - The client builds the History timeline (Locket-style tiles by month, pictures **and** drawings) and the History map from this endpoint. The map shows only the newest `Me.config.historyMapLimit` pictures with `location !== null` (pins + photo rail); the timeline lists every picture and drawing. Offline, it falls back to the cached `messages_cache` filtered to `kind === 'picture' || kind === 'drawing'`.
+
+### 4.27a `GET /history/trips` (any role)
+`200 { "items": TripHistoryItem[] }` — every photo and video added to any trip (all trips are visible to both people; personal trips included), newest first by when it was taken (`COALESCE(taken_at, created_at) DESC`), capped at the 500 newest. Each item is a full `TripImage` (media, `location`, `takenAt`, `createdAt`, `favorite`, …) plus `tripTitle` and `tripKind`. The client fetches this only when the caller's `Me.config.includeTripMediaInTimeline` is on and merges the items into the History timeline by month — photos/drawings use their send time (`createdAt`), trip items use `takenAt ?? createdAt`; the timeline's Favorites filter keeps only `favorite: true` trip items. The Map tab is not affected (it still shows located pictures only).
+
+### 4.27b `PATCH /messages/{seq}/favorite` (any role)
+Request: `{ "favorite": true }` or `{ "favorite": false }`. Hearts / unhearts a **picture or drawing** message. Favorites are shared pair state: either signed-in member can heart or unheart any picture/drawing (including the other person's). Re-hearting an already-favorited item keeps the original `favorited_at` timestamp. Quiet notes and notifications cannot be favorited → `400 validation_error`; unknown seq → `404 not_found`. `200 { "message": Message }` (with `favorite`). Rate limit 600 / hour / user (shared `favorite:` bucket).
 
 ### 4.28 `POST /telemetry/request` (any role)
 Lets a person ask the other for a fresh location ("Request update!" on the Live map). No request body needed. Pushes the hint `{ v: 1, type: "location_request", title: "Location request", body: "<requester> has requested a location update", tag: "location-request", url: "/" }` synchronously to the **other person's** enabled push subscriptions (not queued). The recipient's app takes a fresh location fix (and heartbeat) as soon as the push arrives while it is open, or when they tap the notification and open it (if their sharing is on; if paused, nothing is sent). Rate limit: 5 / minute / user (429 + `Retry-After`). Response: `200 { "sent": 1, "failed": 0, "errors": [] }` — `sent: 0, failed: 0` means the other person has no notifications on; `400 push_disabled` when VAPID/push is not configured on the server. The response never reveals more than counts/short error codes (`gone`, `timeout`, `unauthorized`, `server_error`, `network_error`).
@@ -489,6 +505,8 @@ Deletes the trip (cascades `trip_images`) and then deletes each photo's media fi
 
 ### 4.35 `POST /trips/{id}/images` (owner(s) only)
 Request: `{ "mediaId": "med_…", "location"?: { lat, lon, accuracyM?, source: "exif" } | null, "takenAt"?: ISO-8601 date-time | null }`. **Metadata comes from the image itself:** `location` must have `source: "exif"` (a `"device"` location — the uploader's current position — is rejected with `400 validation_error`), and `takenAt` is when the photo was taken (the client reads the file's EXIF date, falling back to the file date; `null`/omitted = unknown). The media must be the caller's own upload from `POST /media` and not already attached to a message (`409 conflict` "already sent in a message") or to any trip (`409 conflict` "already in a trip"); another user's upload → `400 validation_error`; an unparseable `takenAt` → `400 validation_error`. The media may be a processed image or a trip video (videos never carry a location: `location` is omitted/null and they always count in "N images with no geo-tag"; `takenAt` for a video is the browser-read recording date or `null`). Personal trip → only the creator (`403 forbidden`); duo trip → both people. `201 { "image": TripImage }`; bumps the trip's `updated_at`. Rate limit 300 / hour / user.
+
+`PATCH /trips/{id}/images/{imageId}/favorite` (any signed-in member) — request `{ "favorite": true | false }`, response `200 { "image": TripImage }`: hearts/unhearts one trip photo or video. Favorites are shared pair state; any signed-in member may heart/unheart any item of any trip (including a personal trip they don't own — it does not edit the trip's title, notes or photos). Unknown trip/image → `404 not_found`. Rate limit 600 / hour / user (shared `favorite:` bucket).
 
 ### 4.36 `DELETE /trips/{id}/images/{imageId}` (owner(s) only)
 Removes the photo from the trip (owner(s): creator on a personal trip, either person on a duo trip), bumps `updated_at`, deletes the media row + files when no message or trip photo references them anymore. `204`. `403 forbidden` / `404 not_found`. Rate limit 300 / hour / user.

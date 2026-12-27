@@ -5,6 +5,8 @@ import { listPhotoHistory } from '#lib/server/services/messages.ts';
 /**
  * Timeline + map data: every picture and drawing from both people, newest first, with the saved
  * location of pictures (drawings never carry one, so they only appear in the timeline).
+ * `favorite=1` restricts the list to hearted items (timeline Favorites filter; `before` paging
+ * works the same).
  */
 export const GET = api(async (event) => {
 	requireAuth(event);
@@ -24,5 +26,7 @@ export const GET = api(async (event) => {
 			throw new ApiError(400, 'validation_error', 'limit must be between 1 and 200.');
 		}
 	}
-	return json(listPhotoHistory({ before, limit }));
+	const favoriteRaw = event.url.searchParams.get('favorite');
+	const favoritesOnly = favoriteRaw === '1' || favoriteRaw === 'true';
+	return json(listPhotoHistory({ before, limit, favoritesOnly }));
 });

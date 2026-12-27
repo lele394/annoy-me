@@ -39,6 +39,7 @@
 	let viewer = $state<TripImage | null>(null);
 	let clusterImages = $state<TripImage[] | null>(null);
 	let deletingImage = $state(false);
+	let favoriting = $state(false);
 	let editOpen = $state(false);
 	let editTitle = $state('');
 	let editNotes = $state('');
@@ -301,6 +302,34 @@
 			toasts.show(`Added ${added} — ${failed} failed`, 'error');
 		} else if (failed > 0) {
 			toasts.show(firstError || "Couldn't add those files.", 'error');
+		}
+	}
+
+	// ---- hearting one photo or video (shared favorite)
+	async function toggleFavorite(image: TripImage) {
+		if (!trip || favoriting) return;
+		if (!navigator.onLine || session.readOnly) {
+			toasts.show("You're offline — favorites need a connection.", 'error');
+			return;
+		}
+		favoriting = true;
+		try {
+			const res = await api.patch<{ image: TripImage }>(
+				`/api/v1/trips/${trip.id}/images/${image.id}/favorite`,
+				{ favorite: !image.favorite }
+			);
+			trip = {
+				...trip,
+				images: trip.images.map((item) => (item.id === res.image.id ? res.image : item))
+			};
+			if (viewer?.id === res.image.id) viewer = res.image;
+			if (clusterImages) {
+				clusterImages = clusterImages.map((item) => (item.id === res.image.id ? res.image : item));
+			}
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't update that favorite."), 'error');
+		} finally {
+			favoriting = false;
 		}
 	}
 
@@ -578,6 +607,14 @@
 									aria-label={`Open ${mediaNoun(image.media.mime)} taken ${takenLabel(image)} — added by ${lowerNameOf(image.addedBy)}`}
 								>
 									<img src={image.media.thumbUrl} alt="" class="h-full w-full object-cover" loading="lazy" />
+									{#if image.favorite}
+										<span
+											class="absolute left-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--coral)] text-[var(--on-accent)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+											aria-hidden="true"
+										>
+											<Icon name="heart" size={13} />
+										</span>
+									{/if}
 									{#if isVideo(image)}
 										<span class="pointer-events-none absolute inset-0 flex items-center justify-center" aria-hidden="true">
 											<span
@@ -802,14 +839,29 @@
 				</p>
 			{/if}
 
-			<a
-				class="btn btn-sm"
-				href={viewer.media.fullUrl}
-				download={`trip-${trip.id}-${viewer.id}.${isVideo(viewer) ? videoExtension(viewer.media.mime) : 'webp'}`}
-				rel="noopener"
-			>
-				<Icon name="download" size={16} /> Save {mediaNoun(viewer.media.mime)}
-			</a>
+			<div class="flex flex-wrap items-center gap-2">
+				<button
+					type="button"
+					class="btn btn-sm {viewer.favorite ? 'btn-coral' : ''}"
+					aria-pressed={viewer.favorite}
+					aria-label={viewer.favorite ? 'Remove from favorites' : 'Add to favorites'}
+					disabled={favoriting}
+					onclick={() => {
+						if (viewer) void toggleFavorite(viewer);
+					}}
+				>
+					<Icon name="heart" size={16} />
+					{favoriting ? 'Saving…' : viewer.favorite ? 'Favorited' : 'Favorite'}
+				</button>
+				<a
+					class="btn btn-sm"
+					href={viewer.media.fullUrl}
+					download={`trip-${trip.id}-${viewer.id}.${isVideo(viewer) ? videoExtension(viewer.media.mime) : 'webp'}`}
+					rel="noopener"
+				>
+					<Icon name="download" size={16} /> Save {mediaNoun(viewer.media.mime)}
+				</a>
+			</div>
 
 			{#if trip.canEdit}
 				<div class="flex items-center justify-between gap-3 border-t-2 border-dashed border-[var(--hairline)] pt-4">

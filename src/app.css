@@ -242,7 +242,8 @@
 		cursor: not-allowed;
 	}
 
-	.btn-primary {
+	.btn-primary,
+	.btn-coral {
 		background: var(--coral);
 		color: var(--on-accent);
 	}

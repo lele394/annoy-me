@@ -38,7 +38,7 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 | Enumerations | `TEXT` with `CHECK (col IN (...))` (SQLite has no enum type). |
 | JSON | API payloads are built in repo/service code (camelCase); DB columns are snake_case. No JSON columns needed in v1. |
 | Deletes | Hard deletes. Dependent rows use `ON DELETE CASCADE`; media rows/files are cleaned when unreferenced (see §6). |
-| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
+| Migrations | Forward-only numbered SQL files in `src/lib/server/db/migrations/` (`0001_init.sql`, `0002_photo_location.sql`, `0003_pair_lock.sql`, `0004_symmetric_sharing.sql`, `0005_history_map_limit.sql`, `0006_trips.sql`, `0007_trip_metadata.sql`, `0008_favorites_timeline_trips.sql`), applied in a transaction at boot and in tests, recorded in `schema_migrations`. Never edit an applied migration. |
 
 **Migration `0002_photo_location.sql`** (reciprocal messaging + picture history): adds the nullable `photo_lat`, `photo_lon`, `photo_accuracy_m`, `photo_location_source` columns to `messages` and the composite index `messages_kind_seq` on `messages(kind, seq)` (History queries: `WHERE kind = 'picture' AND seq < ? ORDER BY seq DESC`). No existing column changes — `sender_id`/`read_at` already supported both senders and one recipient per message.
 
@@ -51,6 +51,8 @@ A deployment has exactly **two users**: `usr_owner` and `usr_partner` (enforced 
 **Migration `0006_trips.sql`** (Trips, 2026-12-27): adds `trips` (title, kind `personal`|`duo`, `created_by`, free-form `notes`, timestamps) and `trip_images` (a trip's photos: `trip_id`, `media_id`, `added_by`, optional location `lat`/`lon`/`accuracy_m`/`location_source`, `created_at`). Photos still go through the normal `media` pipeline (WebP re-encode, thumbnails, EXIF stripped from the file); `trip_images` links them to a trip. Additive only — existing data untouched.
 
 **Migration `0007_trip_metadata.sql`** (trip photo metadata, 2026-12-27): adds `trip_images.taken_at INTEGER` — when the photo was taken, in ms, read from the image's own EXIF date (DateTimeOriginal → CreateDate → DateTimeDigitized → ModifyDate) or the file date, `NULL` = unknown; legacy rows are backfilled with `created_at` because older rows never stored a capture date. Clears any trip photo saved through the old `device` fallback (`lat`/`lon`/`accuracy_m`/`location_source` set to `NULL` where `location_source = 'device'`), so trip photos only ever keep the image's own GPS tags. Adds `users.trip_photo_order TEXT NOT NULL DEFAULT 'oldest' CHECK (trip_photo_order IN ('oldest','newest'))` — the per-user order of the trip photo wall (`Me.config.tripPhotoOrder`, edited in Settings → History).
+
+**Migration `0008_favorites_timeline_trips.sql`** (favorites + include trip media in the timeline, 2026-12-27): adds `messages.favorited_at INTEGER` and `trip_images.favorited_at INTEGER` (NULL = not a favorite; ms timestamp of the first heart — re-hearting keeps it; favorites are shared pair state, either person can heart/unheart) and `users.include_trip_media INTEGER NOT NULL DEFAULT 0 CHECK (include_trip_media IN (0, 1))` (per-user setting, default off: also list trip photos & videos in the History timeline; `Me.config.includeTripMediaInTimeline`). Additive only — existing data untouched.
 
 Connection pragmas (set on open):
 
@@ -77,6 +79,7 @@ PRAGMA trusted_schema = OFF;
 | `claimed_at` | INTEGER | NULL (added by 0003) | When this person first joined (first redeemed person invite). `NULL` = never joined yet. Once set it is never cleared: **person invites for this role are refused** (`409 already_claimed`); later links can only be `device` links, which never modify `display_name`. Existing users were backfilled from their earliest device/session. |
 | `history_map_limit` | INTEGER | NOT NULL DEFAULT 30 CHECK BETWEEN 1 AND 100 (added by 0005) | How many of the newest located pictures this person's History map shows (pins + photo rail); edited in Settings → History (`PATCH /me`). |
 | `trip_photo_order` | TEXT | NOT NULL DEFAULT `oldest` CHECK IN (`oldest`,`newest`) (added by 0007) | Per-user order of days and photos on the trip photo wall; edited in Settings → History (`PATCH /me { tripPhotoOrder }`). |
+| `include_trip_media` | INTEGER | NOT NULL DEFAULT 0 CHECK IN (0,1) (added by 0008) | Per-user setting: also list trip photos & videos in the History timeline, grouped by the month they were taken (default off); edited in Settings → History (`PATCH /me { includeTripMediaInTimeline }`). |
 
 ### 3.2 `devices`
 
@@ -160,6 +163,7 @@ Index: `push_subscriptions(user_id, disabled_at)`.
 | `preview` | INTEGER | NOT NULL DEFAULT 1 CHECK IN (0,1) | Only meaningful for non-silent kinds; forced 0 for `silent` |
 | `created_at` | INTEGER | NOT NULL | Server time |
 | `read_at` | INTEGER | NULL | Set when the **recipient** has read it (each message has exactly one recipient: the other user) |
+| `favorited_at` | INTEGER | NULL (added by 0008) | Hearted (favorite) timestamp in ms; NULL = not a favorite. Only `picture`/`drawing` rows can be favorited (`400 validation_error` otherwise); shared pair state — either person can heart/unheart, re-hearting keeps the first timestamp. Exposed as `Message.favorite` |
 | `photo_lat` | REAL | NULL (added by 0002) | Picture location latitude (−90…90, validated in the service); NULL when the picture was sent without a location |
 | `photo_lon` | REAL | NULL (added by 0002) | Picture location longitude (−180…180) |
 | `photo_accuracy_m` | REAL | NULL (added by 0002) | Horizontal accuracy in metres — only for `device` locations; `NULL` for `exif` |
@@ -293,6 +297,7 @@ Enqueue rule: for each non-`silent` message, insert one `pending` job per subscr
 | `location_source` | TEXT | NULL or CHECK IN (`exif`,`device`) | `exif` for every new row (the API rejects `device`); `device` only on legacy rows, cleared by migration 0007 |
 | `taken_at` | INTEGER | NULL (added by 0007) | When the photo was taken, in ms — from its EXIF date or file date; NULL = unknown. Photos are ordered by it (oldest first, unknown last); the newest dated photo is the cover |
 | `created_at` | INTEGER | NOT NULL | Server time when the photo was added to the trip; never used as the photo's date when `taken_at` exists (cover/order fallback only if no photo has a date) |
+| `favorited_at` | INTEGER | NULL (added by 0008) | Hearted (favorite) timestamp in ms; NULL = not a favorite. Shared pair state — either signed-in member can heart/unheart any trip photo/video (personal trips included; it does not edit the trip content). Exposed as `TripImage.favorite` |
 
 Indexes: `trips_created(created_at DESC)`, `trip_images_trip(trip_id, created_at)`, `trip_images_media(media_id)`.
 

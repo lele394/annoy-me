@@ -28,6 +28,8 @@ export interface MeConfig {
 	historyMapLimit: number;
 	/** Per-user order of the trip photo wall: oldest first (default) or newest first. */
 	tripPhotoOrder: TripPhotoOrder;
+	/** Per-user setting: also list trip photos & videos in the History timeline (default off). */
+	includeTripMediaInTimeline: boolean;
 	maxTextLength: number;
 	maxCaptionLength: number;
 	maxUploadBytes: number;
@@ -83,6 +85,8 @@ export interface Message {
 	readAt: string | null;
 	/** Only set on picture messages sent with location enabled (null otherwise). */
 	location: PhotoLocation | null;
+	/** Hearted by either person (shared favorite; pictures and drawings can be favorited). */
+	favorite: boolean;
 }
 
 export interface PhotoHistoryResponse {
@@ -117,6 +121,18 @@ export interface TripImage {
 	takenAt: string | null;
 	/** When the photo was added to the trip. */
 	createdAt: string;
+	/** Hearted by either person (shared favorite). */
+	favorite: boolean;
+}
+
+/** One trip photo/video as listed in the History timeline (when the setting is on). */
+export interface TripHistoryItem extends TripImage {
+	tripTitle: string;
+	tripKind: TripKind;
+}
+
+export interface TripHistoryResponse {
+	items: TripHistoryItem[];
 }
 
 export interface TripSummary {

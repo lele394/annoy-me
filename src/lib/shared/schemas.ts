@@ -38,17 +38,24 @@ export const ProfilePatchSchema = z
 	.object({
 		displayName: trimmed(1, 40).optional(),
 		historyMapLimit: z.number().int().min(1).max(100).optional(),
-		tripPhotoOrder: TripPhotoOrderSchema.optional()
+		tripPhotoOrder: TripPhotoOrderSchema.optional(),
+		includeTripMediaInTimeline: z.boolean().optional()
 	})
 	.refine(
 		(value) =>
 			value.displayName !== undefined ||
 			value.historyMapLimit !== undefined ||
-			value.tripPhotoOrder !== undefined,
+			value.tripPhotoOrder !== undefined ||
+			value.includeTripMediaInTimeline !== undefined,
 		{
-			message: 'Provide a displayName, historyMapLimit or tripPhotoOrder to update'
+			message: 'Provide a displayName, historyMapLimit, tripPhotoOrder or includeTripMediaInTimeline to update'
 		}
 	);
+
+/** Heart / unheart a picture, drawing or trip photo/video. */
+export const FavoritePatchSchema = z.object({
+	favorite: z.boolean()
+});
 
 export const InviteKindSchema = z.enum(['person', 'device']);
 

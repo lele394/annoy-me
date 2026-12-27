@@ -377,6 +377,73 @@ describe('photo locations and history', () => {
 	});
 });
 
+describe('favorites on pictures and drawings', () => {
+	it('hearts/unhearts shared pair-wide, filters the history for favorites, and refuses notes/notifications', async () => {
+		const partner = authFor('partner');
+		const owner = authFor('owner');
+		const up1 = await media.createMediaFromUpload(await tinyPng(), partner.user.id);
+		const pic = messages.createMessage(partner, { clientId: makeClientId(), kind: 'picture', mediaId: up1.id }).message;
+		const up2 = await media.createMediaFromUpload(await tinyPng(), owner.user.id);
+		const doodle = messages.createMessage(owner, { clientId: makeClientId(), kind: 'drawing', mediaId: up2.id }).message;
+		expect(pic.favorite).toBe(false);
+		expect(doodle.favorite).toBe(false);
+
+		// Either person can heart the other's item (favorites are shared pair state).
+		const favPic = messages.setMessageFavorite(owner, pic.seq, true);
+		expect(favPic.favorite).toBe(true);
+		expect(messages.getMessageFor(partner, pic.seq)?.favorite).toBe(true);
+		const firstStamp = (
+			db().prepare('SELECT favorited_at FROM messages WHERE seq = ?').get(pic.seq) as { favorited_at: number | null }
+		).favorited_at;
+		expect(firstStamp).toBeGreaterThan(0);
+		// Hearting again is idempotent and keeps the first heart time.
+		await new Promise((resolve) => setTimeout(resolve, 6));
+		messages.setMessageFavorite(partner, pic.seq, true);
+		const secondStamp = (
+			db().prepare('SELECT favorited_at FROM messages WHERE seq = ?').get(pic.seq) as { favorited_at: number | null }
+		).favorited_at;
+		expect(secondStamp).toBe(firstStamp);
+
+		messages.setMessageFavorite(partner, doodle.seq, true);
+
+		// favoritesOnly returns only hearted items (newest first) and pages within the filter.
+		const favs = messages.listPhotoHistory({ limit: 100, favoritesOnly: true });
+		expect(favs.photos.map((p) => p.seq)).toEqual([doodle.seq, pic.seq].sort((a, b) => b - a));
+		expect(favs.photos.every((p) => p.favorite)).toBe(true);
+		const firstPage = messages.listPhotoHistory({ limit: 1, favoritesOnly: true });
+		expect(firstPage.photos).toHaveLength(1);
+		expect(firstPage.hasMore).toBe(true);
+		expect(firstPage.photos[0].seq).toBe(Math.max(doodle.seq, pic.seq));
+		const nextPage = messages.listPhotoHistory({
+			before: firstPage.photos[0].seq,
+			limit: 100,
+			favoritesOnly: true
+		});
+		expect(nextPage.photos.map((p) => p.seq)).toEqual([Math.min(doodle.seq, pic.seq)]);
+		expect(nextPage.hasMore).toBe(false);
+
+		// The unfiltered history still lists everything, favorite flags included.
+		const all = messages.listPhotoHistory({ limit: 100 });
+		expect(all.photos.find((p) => p.seq === pic.seq)?.favorite).toBe(true);
+		expect(all.photos.find((p) => p.seq === doodle.seq)?.favorite).toBe(true);
+		// Normal thread listing carries the flag too.
+		const thread = messages.listMessages(partner, { limit: 50 });
+		expect(thread.messages.find((m) => m.seq === pic.seq)?.favorite).toBe(true);
+
+		// Unheart removes it from the favorites filter.
+		const unfav = messages.setMessageFavorite(owner, pic.seq, false);
+		expect(unfav.favorite).toBe(false);
+		expect(messages.listPhotoHistory({ limit: 100, favoritesOnly: true }).photos.map((p) => p.seq)).toEqual([
+			doodle.seq
+		]);
+
+		// Quiet notes & notifications cannot be favorited; unknown seq → 404.
+		const note = messages.createMessage(partner, { clientId: makeClientId(), kind: 'silent', body: 'nope' }).message;
+		expectApiError(() => messages.setMessageFavorite(owner, note.seq, true), 400, 'validation_error');
+		expectApiError(() => messages.setMessageFavorite(owner, 999_999, true), 404, 'not_found');
+	});
+});
+
 describe('deleting messages', () => {
 	it('lets either person delete any message in the shared thread (same experience for both)', async () => {
 		const owner = authFor('owner');

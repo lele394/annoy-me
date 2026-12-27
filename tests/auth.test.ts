@@ -551,6 +551,19 @@ describe('profile', () => {
 		expect(auth.getMe({ ...ctx, user: updated }).config.tripPhotoOrder).toBe('newest');
 		auth.updateTripPhotoOrder('usr_partner', 'oldest');
 
+		// Include-trips-in-the-timeline is per user and off by default.
+		expect(me.config.includeTripMediaInTimeline).toBe(false);
+		expect(auth.updateIncludeTripMedia('usr_partner', true)).toBe(true);
+		expect(auth.getMe({ ...ctx, user: updated }).config.includeTripMediaInTimeline).toBe(true);
+		expect(auth.getMe({
+			user: { id: 'usr_owner', role: 'owner', displayName: 'Alex' },
+			device: ctx.device,
+			sessionId: ctx.sessionId,
+			token: ctx.token
+		}).config.includeTripMediaInTimeline).toBe(false);
+		expect(auth.updateIncludeTripMedia('usr_partner', false)).toBe(false);
+		expect(auth.getMe({ ...ctx, user: updated }).config.includeTripMediaInTimeline).toBe(false);
+
 		// While the partner hasn't joined, the owner sees claimed: false.
 		db().prepare("UPDATE users SET claimed_at = NULL WHERE role = 'partner'").run();
 		const ownerAuth = {

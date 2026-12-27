@@ -406,6 +406,26 @@
 		}
 	}
 
+	/** Heart / unheart a picture or drawing (shared pair state). */
+	async function favoriteDetail(message: Message, favorite: boolean) {
+		if (!navigator.onLine || session.readOnly) {
+			toasts.show("You're offline — favorites need a connection.", 'error');
+			return;
+		}
+		try {
+			const res = await api.patch<{ message: Message }>(`/api/v1/messages/${message.seq}/favorite`, {
+				favorite
+			});
+			messages = messages.map((item) =>
+				item.seq === res.message.seq ? { ...item, favorite: res.message.favorite } : item
+			);
+			if (detail?.seq === res.message.seq) detail = { ...detail, favorite: res.message.favorite };
+			void cacheMessages([res.message]);
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't update that favorite."), 'error');
+		}
+	}
+
 	function openComposer(tab: ComposeKind) {
 		composerTab = tab;
 		composerOpen = true;
@@ -790,6 +810,7 @@
 			canDelete={canDeleteDetail}
 			busy={deleting}
 			ondelete={deleteDetail}
+			onfavorite={favoriteDetail}
 		/>
 	{/if}
 </Sheet>

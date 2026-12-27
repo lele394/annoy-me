@@ -427,6 +427,55 @@ describe('trips', () => {
 		);
 	});
 
+	it('hearts trip photos/videos (shared favorite) and lists trip media for the timeline', async () => {
+		const trip = trips.createTrip(owner, { title: 'Fav trip', kind: 'personal' });
+		const otherTrip = trips.createTrip(owner, { title: 'Other fav trip', kind: 'duo' });
+		const m1 = await upload(OWNER);
+		const img1 = trips.addTripImage(owner, trip.id, {
+			mediaId: m1,
+			takenAt: '2026-04-02T10:00:00.000Z',
+			location: { lat: 48.85, lon: 2.35, accuracyM: null, source: 'exif' }
+		});
+		const m2 = await upload(OWNER);
+		const img2 = trips.addTripImage(owner, otherTrip.id, { mediaId: m2, takenAt: '2026-04-05T10:00:00.000Z' });
+		expect(img1.favorite).toBe(false);
+		expect(img2.favorite).toBe(false);
+
+		// Even the non-owner of a personal trip can heart its photo — favorites are shared pair state.
+		const fav = trips.setTripImageFavorite(partner, trip.id, img1.id, true);
+		expect(fav.favorite).toBe(true);
+		expect(trips.getTrip(owner, trip.id).images.find((i) => i.id === img1.id)?.favorite).toBe(true);
+		expect(trips.getTrip(partner, trip.id).images.find((i) => i.id === img1.id)?.favorite).toBe(true);
+
+		// Timeline media list: every trip's items, newest taken first, with trip title/kind + favorite.
+		const items = trips.listTripMediaForHistory();
+		const a = items.find((i) => i.id === img1.id)!;
+		const b = items.find((i) => i.id === img2.id)!;
+		expect(a).toMatchObject({
+			tripTitle: 'Fav trip',
+			tripKind: 'personal',
+			favorite: true,
+			media: { mime: 'image/webp' },
+			location: { lat: 48.85, lon: 2.35, accuracyM: null, source: 'exif' }
+		});
+		expect(b).toMatchObject({
+			tripTitle: 'Other fav trip',
+			tripKind: 'duo',
+			favorite: false,
+			location: null,
+			takenAt: '2026-04-05T10:00:00.000Z'
+		});
+		expect(items.indexOf(b)).toBeLessThan(items.indexOf(a));
+
+		// Unheart; the list reflects it.
+		expect(trips.setTripImageFavorite(owner, trip.id, img1.id, false).favorite).toBe(false);
+		expect(trips.listTripMediaForHistory().find((i) => i.id === img1.id)?.favorite).toBe(false);
+
+		// Unknown trip / image in another trip → 404.
+		expectApiError(() => trips.setTripImageFavorite(owner, 'trip_missing', img1.id, true), 404, 'not_found');
+		expectApiError(() => trips.setTripImageFavorite(owner, otherTrip.id, img1.id, true), 404, 'not_found');
+	});
+
 	it('rejects photos from other uploaders and photos already used in a message or another trip', async () => {
 		const trip = trips.createTrip(owner, { title: 'Ownership', kind: 'duo' });
 		const otherTrip = trips.createTrip(owner, { title: 'Other trip', kind: 'duo' });

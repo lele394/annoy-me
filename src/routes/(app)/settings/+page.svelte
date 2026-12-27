@@ -44,8 +44,10 @@
 	let mapLimitInput = $state('30');
 	let savingLimit = $state(false);
 	let savingOrder = $state(false);
+	let savingIncludeTrip = $state(false);
 	let signingOut = $state(false);
 	let tripPhotoOrder = $derived<TripPhotoOrder>(me?.config.tripPhotoOrder === 'newest' ? 'newest' : 'oldest');
+	let includeTripMedia = $derived(me?.config.includeTripMediaInTimeline ?? false);
 
 	// ---- sharing (own settings, both people)
 	let sharing = $state<SharingSettings | null>(null);
@@ -381,6 +383,25 @@
 		}
 	}
 
+	async function saveIncludeTripMedia(next: boolean) {
+		if (savingIncludeTrip || !me) return;
+		savingIncludeTrip = true;
+		try {
+			const res = await api.patch<{ user: typeof me.user; config: typeof me.config }>('/api/v1/me', {
+				includeTripMediaInTimeline: next
+			});
+			session.setMe({ ...me, user: res.user, config: res.config });
+			toasts.show(
+				next ? 'Trip photos & videos will show in the timeline' : 'Trip photos & videos hidden from the timeline',
+				'success'
+			);
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't save that setting."), 'error');
+		} finally {
+			savingIncludeTrip = false;
+		}
+	}
+
 	async function signOut() {
 		if (signingOut) return;
 		if (!window.confirm('Sign out on this device? You will need a device link to come back.')) return;
@@ -711,6 +732,22 @@
 					Newest first
 				</button>
 			</div>
+		</div>
+		<div class="flex items-start justify-between gap-3 border-t-2 border-dashed border-[var(--hairline)] px-4 pb-4 pt-3">
+			<div class="min-w-0">
+				<p class="font-display text-[15px] leading-tight">Include trips in the timeline</p>
+				<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
+					Also show the photos and videos you added to trips in the History timeline, grouped by the month they were
+					taken.
+				</p>
+			</div>
+			<Switch
+				checked={includeTripMedia}
+				onchange={(next) => void saveIncludeTripMedia(next)}
+				label="Include trip photos & videos in the timeline"
+				tone="coral"
+				disabled={savingIncludeTrip}
+			/>
 		</div>
 	</section>
 
