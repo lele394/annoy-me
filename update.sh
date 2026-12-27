@@ -9,6 +9,9 @@
 #   ./update.sh              (per-user systemd service / launchd LaunchAgent, or no service)
 #   sudo ./update.sh         (system-wide systemd service / launchd LaunchDaemon)
 #   ./update.sh --help
+
+nvm use 26 # May need to be updated
+
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
