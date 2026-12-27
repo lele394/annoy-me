@@ -68,6 +68,9 @@ export const LIMITS = {
 	spicyLockMinutesDefault: 3,
 	spicyLockMinutesMin: 0,
 	spicyLockMinutesMax: 60,
+	/** Spiciness grade on a Spicy picture (whole number 0–5, given by the person who didn't add it). */
+	spicyRatingMin: 0,
+	spicyRatingMax: 5,
 	presenceWindowMs: 90_000,
 	heartbeatIntervalMs: 60_000,
 	locationIntervalMinutes: 5,

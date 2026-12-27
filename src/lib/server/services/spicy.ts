@@ -51,6 +51,8 @@ interface SpicyItemRow {
 	meta_bytes: number;
 	owner_favorited_at: number | null;
 	partner_favorited_at: number | null;
+	owner_rating: number | null;
+	partner_rating: number | null;
 }
 
 interface SpicyNoteRow {
@@ -187,6 +189,15 @@ function itemLikes(row: SpicyItemRow): Likes {
 	};
 }
 
+/**
+ * The picture's spiciness grade: only the person who did NOT add it can grade it, so the grade
+ * lives in the other person's column (`partner_rating` when the owner added it, `owner_rating`
+ * when the partner added it). NULL = not graded yet.
+ */
+function itemRating(row: SpicyItemRow): number | null {
+	return row.added_by_role === 'owner' ? row.partner_rating : row.owner_rating;
+}
+
 function itemRowToApi(row: SpicyItemRow, viewerRole: Role = 'owner'): SpicyItem {
 	const likes = itemLikes(row);
 	return {
@@ -198,12 +209,14 @@ function itemRowToApi(row: SpicyItemRow, viewerRole: Role = 'owner'): SpicyItem 
 		thumbBytes: row.thumb_bytes,
 		metaBytes: row.meta_bytes,
 		favorite: viewerRole === 'owner' ? likes.owner : likes.partner,
-		likes
+		likes,
+		rating: itemRating(row)
 	};
 }
 
 const SELECT_ITEM = `SELECT i.id, i.added_by, u.role AS added_by_role, i.created_at, i.updated_at,
-	i.full_bytes, i.thumb_bytes, i.meta_bytes, i.owner_favorited_at, i.partner_favorited_at
+	i.full_bytes, i.thumb_bytes, i.meta_bytes, i.owner_favorited_at, i.partner_favorited_at,
+	i.owner_rating, i.partner_rating
 	FROM spicy_items i JOIN users u ON u.id = i.added_by`;
 
 function itemFilePath(id: string, part: SpicyItemPart): string {
@@ -342,6 +355,43 @@ export function setSpicyItemFavorite(auth: AuthContext, id: string, favorite: bo
 	const current = column === 'owner_favorited_at' ? row.owner_favorited_at : row.partner_favorited_at;
 	const next = favorite ? (current ?? Date.now()) : null;
 	db().prepare(`UPDATE spicy_items SET ${column} = ? WHERE id = ?`).run(next, id);
+	const updated = db().prepare(`${SELECT_ITEM} WHERE i.id = ?`).get(id) as
+		| SpicyItemRow
+		| undefined;
+	if (!updated) throw new ApiError(404, 'not_found', 'Spicy item not found.');
+	return itemRowToApi(updated, auth.user.role);
+}
+
+/**
+ * Grade one Spicy picture's spiciness (whole number 0–5). Only the person who did NOT add the
+ * picture may rate it — the uploader can never grade their own picture (403 `forbidden`). The
+ * rater can change the grade later; the value is stored in that rater's column and is metadata
+ * only (the ciphertext files + `updated_at` are never touched).
+ */
+export function setSpicyItemRating(auth: AuthContext, id: string, rating: number): SpicyItem {
+	if (
+		!Number.isInteger(rating) ||
+		rating < LIMITS.spicyRatingMin ||
+		rating > LIMITS.spicyRatingMax
+	) {
+		throw new ApiError(
+			400,
+			'validation_error',
+			`rating must be a whole number from ${LIMITS.spicyRatingMin} to ${LIMITS.spicyRatingMax}.`
+		);
+	}
+	if (!ITEM_ID_RE.test(id)) throw new ApiError(404, 'not_found', 'Spicy item not found.');
+	const row = db().prepare(`${SELECT_ITEM} WHERE i.id = ?`).get(id) as SpicyItemRow | undefined;
+	if (!row) throw new ApiError(404, 'not_found', 'Spicy item not found.');
+	if (row.added_by_role === auth.user.role) {
+		throw new ApiError(
+			403,
+			'forbidden',
+			"You can't rate a Spicy photo you added — only the other person can."
+		);
+	}
+	const column = auth.user.role === 'owner' ? 'owner_rating' : 'partner_rating';
+	db().prepare(`UPDATE spicy_items SET ${column} = ? WHERE id = ?`).run(rating, id);
 	const updated = db().prepare(`${SELECT_ITEM} WHERE i.id = ?`).get(id) as
 		| SpicyItemRow
 		| undefined;

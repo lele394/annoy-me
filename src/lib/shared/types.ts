@@ -330,6 +330,11 @@ export interface SpicyItem {
 	favorite: boolean;
 	/** Who likes this picture — both people's likes (metadata only; never picture content). */
 	likes: Likes;
+	/**
+	 * Spiciness grade 0–5, or null when nobody graded it yet. Only the person who did NOT add the
+	 * picture can set it (the uploader can never rate their own picture); metadata only.
+	 */
+	rating: number | null;
 }
 
 export type SpicyItemPart = 'full' | 'thumb' | 'meta';

@@ -16,6 +16,7 @@
 		type LikeFilter,
 		type LikeFilterState
 	} from '#lib/shared/likes.ts';
+	import { ratingColor } from '#lib/shared/rating-color.ts';
 	import {
 		bytesToBlob,
 		decryptRaw,
@@ -230,7 +231,53 @@
 
 	function tileAria(item: SpicyItem): string {
 		const who = item.addedBy === myRole ? 'you' : otherName;
-		return `Spicy photo from ${who}, ${itemWhen(item.createdAt)}${decodeErrors[item.id] ? ", couldn't decrypt" : ''}${likesAriaSuffix(item.likes, myRole, otherName)}`;
+		const ratingSuffix = item.rating !== null ? ` · rated ${item.rating}/5` : '';
+		return `Spicy photo from ${who}, ${itemWhen(item.createdAt)}${decodeErrors[item.id] ? ", couldn't decrypt" : ''}${ratingSuffix}${likesAriaSuffix(item.likes, myRole, otherName)}`;
+	}
+
+	// ---- spiciness rating (0–5, whole steps): only the person who did NOT add the picture can rate
+	// it; the uploader only sees the grade the other person gave. In the sheet the grades are the
+	// app's round colour swatches (0 blue → 5 red) — tap one to save it, no slider.
+	const RATING_STEPS = Array.from(
+		{ length: LIMITS.spicyRatingMax - LIMITS.spicyRatingMin + 1 },
+		(_, index) => LIMITS.spicyRatingMin + index
+	);
+	/** The draft/selected grade in the open sheet (null = not graded yet). */
+	let ratingDraft = $state<number | null>(null);
+	let ratingSaving = $state(false);
+
+	/** Save the open photo's spiciness grade (0–5) for the signed-in non-uploader. */
+	async function rateDetail(rating: number): Promise<void> {
+		const item = detail;
+		if (!item || ratingSaving) return;
+		if (item.addedBy === myRole) return; // the uploader can't grade their own picture
+		if (item.rating === rating) return; // already that grade — nothing to save
+		if (!navigator.onLine || session.readOnly) {
+			toasts.show("You're offline — ratings need a connection.", 'error');
+			return;
+		}
+		ratingDraft = rating;
+		ratingSaving = true;
+		try {
+			const res = await api.patch<{ item: SpicyItem }>(`/api/v1/spicy/items/${item.id}/rating`, {
+				rating
+			});
+			if (disposed) return;
+			const updated = res.item;
+			items = items.map((entry) =>
+				entry.id === updated.id ? { ...entry, rating: updated.rating } : entry
+			);
+			if (detail?.id === updated.id) {
+				detail = { ...detail, rating: updated.rating };
+				ratingDraft = updated.rating;
+			}
+			toasts.show(`Rated ${updated.rating}/5`, 'success');
+		} catch (err) {
+			if (detail?.id === item.id) ratingDraft = detail.rating;
+			toasts.show(errorMessage(err, "Couldn't save that rating."), 'error');
+		} finally {
+			ratingSaving = false;
+		}
 	}
 
 	/** Flame / unflame a Spicy photo as the signed-in person; keeps the list + open sheet in sync. */
@@ -310,6 +357,8 @@
 		}
 		detail = item;
 		detailError = null;
+		ratingDraft = item.rating;
+		ratingSaving = false;
 		void loadDetail(item);
 	}
 
@@ -685,7 +734,7 @@
 								</span>
 							{/if}
 							{#if item.likes.owner || item.likes.partner}
-								<span class="absolute left-1.5 top-1.5">
+								<span class="pointer-events-none absolute left-1.5 top-1.5">
 									<LikeBadges
 										likes={item.likes}
 										viewerRole={myRole}
@@ -694,6 +743,16 @@
 										{otherColor}
 										icon="flame"
 									/>
+								</span>
+							{/if}
+							<!-- Spiciness score: just the number in a circle, top-right (blue → red) -->
+							{#if item.rating !== null}
+								<span
+									class="pointer-events-none absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[var(--pop-border)] font-display text-[13px] font-bold leading-none text-[var(--on-accent)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+									style="background: {ratingColor(item.rating)};"
+									aria-hidden="true"
+								>
+									{item.rating}
 								</span>
 							{/if}
 							<!-- Upload owner dot, like the History timeline / trip wall -->
@@ -765,6 +824,89 @@
 			{/if}
 			{#if metaFailed[detail.id]}
 				<p class="text-xs text-[var(--ink-soft)]">This photo's caption couldn't be decrypted.</p>
+			{/if}
+
+			<!-- Spiciness rating: only the person who didn't add the photo can grade it -->
+			{#if detail.addedBy === myRole}
+				<div class="flex items-center justify-between gap-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] px-3.5 py-3">
+					<div class="min-w-0">
+						<p class="font-display text-[15px] leading-tight">Spiciness rating</p>
+						<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
+							{#if detail.rating !== null}
+								Rated <span class="font-semibold text-[var(--ink)]">{detail.rating}/5</span> by {otherName} — only
+								they can rate a photo you added.
+							{:else}
+								Not rated yet — only {otherName} can rate a photo you added.
+							{/if}
+						</p>
+					</div>
+					{#if detail.rating !== null}
+						<span
+							class="pill shrink-0"
+							style="background: {ratingColor(detail.rating)};"
+							aria-label={`Rated ${detail.rating} out of 5`}
+						>
+							<Icon name="flame" size={13} /> {detail.rating}/5
+						</span>
+					{/if}
+				</div>
+			{:else}
+				<div class="rounded-[18px] border-2 border-dashed border-[var(--hairline)] px-3.5 py-3">
+					<div class="flex items-center justify-between gap-3">
+						<div class="min-w-0">
+							<p class="font-display text-[15px] leading-tight">How spicy is it?</p>
+							<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
+								{#if detail.rating === null}
+									Not rated yet — tap a number from 0 to 5.
+								{:else}
+									Tap another number to change your rating.
+								{/if}
+							</p>
+						</div>
+						{#if ratingDraft !== null}
+							<span
+								class="pill shrink-0"
+								style="background: {ratingColor(ratingDraft)};"
+								aria-label={`${ratingDraft} out of 5`}
+							>
+								<Icon name="flame" size={13} /> {ratingDraft}/5
+							</span>
+						{:else}
+							<span class="pill pill-soft shrink-0">Not rated</span>
+						{/if}
+					</div>
+					<div class="mt-3 flex items-center justify-between gap-1.5" role="group" aria-label="Spiciness rating">
+						{#each RATING_STEPS as n (n)}
+							{const selected = $derived(ratingDraft === n)}
+							<button
+								type="button"
+								class="flex aspect-square max-w-10 flex-1 items-center justify-center rounded-full border-2 border-[var(--pop-border)] font-display text-[17px] font-bold leading-none text-[var(--on-accent)] transition-transform disabled:cursor-not-allowed disabled:opacity-60 {selected
+									? 'scale-110 shadow-[0_0_0_2px_var(--paper),0_0_0_4px_var(--pop-border)]'
+									: 'shadow-[2px_2px_0_0_var(--pop-shadow)] active:translate-x-[2px] active:translate-y-[2px] active:shadow-none'}"
+								style="background: {ratingColor(n)};"
+								aria-label={`Rate ${n} out of 5`}
+								aria-pressed={selected}
+								disabled={ratingSaving}
+								onclick={() => void rateDetail(n)}
+							>
+								{n}
+							</button>
+						{/each}
+					</div>
+					<div class="mt-2 flex items-center justify-between text-[11px] text-[var(--ink-soft)]" aria-hidden="true">
+						<span>0 · not spicy</span>
+						<span>5 · very spicy</span>
+					</div>
+					{#if ratingSaving}
+						<p class="mt-2 flex items-center justify-center gap-2 text-xs text-[var(--ink-soft)]" role="status">
+							<span
+								class="inline-block h-3.5 w-3.5 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+								aria-hidden="true"
+							></span>
+							Saving…
+						</p>
+					{/if}
+				</div>
 			{/if}
 
 			<LikeSummary likes={detail.likes} viewerRole={myRole} {otherName} {myColor} {otherColor} icon="flame" />

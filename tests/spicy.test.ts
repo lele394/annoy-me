@@ -4,6 +4,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { config } from '../src/lib/server/config.ts';
 import { db } from '../src/lib/server/db/index.ts';
 import { ApiError } from '../src/lib/server/http.ts';
+import { SpicyRatingPatchSchema } from '../src/lib/shared/schemas.ts';
 import { authFor, seedPair } from './helpers.ts';
 import type { AuthContext } from '../src/lib/server/services/auth.ts';
 
@@ -343,6 +344,67 @@ describe('spicy encrypted pictures', () => {
 		// Deleting a liked picture removes it (and its likes) with the row + files.
 		await spicy.deleteSpicyItem(first.id);
 		expect(spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'other' }).items.map((item) => item.id)).toEqual([second.id]);
+	});
+
+	it('ratings: only the other person can grade a picture (0–5); the uploader gets 403', async () => {
+		const byOwner = await spicy.createSpicyItem(owner, parts(100, 40, 30, 1));
+		const byPartner = await spicy.createSpicyItem(partner, parts(110, 41, 31, 2));
+		setItemCreatedAt(byOwner.id, 1_000);
+		setItemCreatedAt(byPartner.id, 2_000);
+
+		// Fresh pictures are ungraded.
+		expect(byOwner.rating).toBeNull();
+		expect(byPartner.rating).toBeNull();
+		expect(spicy.listSpicyItems().items.every((item) => item.rating === null)).toBe(true);
+
+		// The uploader can never grade their own picture (403 forbidden) — the other person can.
+		expectApiError(() => spicy.setSpicyItemRating(owner, byOwner.id, 4), 403, 'forbidden');
+		expectApiError(() => spicy.setSpicyItemRating(partner, byPartner.id, 4), 403, 'forbidden');
+		const gradedByPartner = spicy.setSpicyItemRating(partner, byOwner.id, 4);
+		expect(gradedByPartner).toMatchObject({ id: byOwner.id, addedBy: 'owner', rating: 4 });
+		expect(gradedByPartner.updatedAt).toBe(new Date(1_000).toISOString()); // rating never bumps updated_at
+		const gradedByOwner = spicy.setSpicyItemRating(owner, byPartner.id, 0);
+		expect(gradedByOwner).toMatchObject({ id: byPartner.id, addedBy: 'partner', rating: 0 });
+
+		// Both viewers see the same grade; 0 is a real grade, not "ungraded".
+		const asOwner = new Map(spicy.listSpicyItems({ viewerRole: 'owner' }).items.map((item) => [item.id, item]));
+		const asPartner = new Map(spicy.listSpicyItems({ viewerRole: 'partner' }).items.map((item) => [item.id, item]));
+		expect(asOwner.get(byOwner.id)?.rating).toBe(4);
+		expect(asPartner.get(byOwner.id)?.rating).toBe(4);
+		expect(asOwner.get(byPartner.id)?.rating).toBe(0);
+		expect(asPartner.get(byPartner.id)?.rating).toBe(0);
+		expect(spicy.listSpicyItems({ viewerRole: 'owner', likedBy: 'me' }).items).toEqual([]); // ratings don't affect like filters
+		expect(spicy.getSpicyItem(byOwner.id)?.rating).toBe(4);
+
+		// The rater can change the grade (0–5 only; anything else → 400 validation_error).
+		expect(spicy.setSpicyItemRating(partner, byOwner.id, 5).rating).toBe(5);
+		expect(spicy.setSpicyItemRating(partner, byOwner.id, 0).rating).toBe(0);
+		expectApiError(() => spicy.setSpicyItemRating(partner, byOwner.id, -1), 400, 'validation_error');
+		expectApiError(() => spicy.setSpicyItemRating(partner, byOwner.id, 6), 400, 'validation_error');
+		expectApiError(() => spicy.setSpicyItemRating(partner, byOwner.id, 2.5), 400, 'validation_error');
+		expectApiError(() => spicy.setSpicyItemRating(owner, byOwner.id, 3), 403, 'forbidden'); // still the uploader
+		expectApiError(() => spicy.setSpicyItemRating(partner, 'spi_doesnotexist', 3), 404, 'not_found');
+		expectApiError(() => spicy.setSpicyItemRating(partner, '../x', 3), 404, 'not_found');
+
+		// Stored in the rater's column only; ciphertext files and likes are untouched.
+		const columns = (id: string) =>
+			db()
+				.prepare(
+					'SELECT owner_rating AS o, partner_rating AS p, owner_favorited_at AS of, partner_favorited_at AS pf FROM spicy_items WHERE id = ?'
+				)
+				.get(id) as { o: number | null; p: number | null; of: number | null; pf: number | null };
+		expect(columns(byOwner.id)).toMatchObject({ o: null, p: 0, of: null, pf: null });
+		expect(columns(byPartner.id)).toMatchObject({ o: 0, p: null, of: null, pf: null });
+		expect(fileCount(config.spicyDir)).toBe(6);
+		expect(fs.readFileSync(path.join(config.spicyDir, `${byOwner.id}-full.bin`)).equals(parts(100, 40, 30, 1).full)).toBe(true);
+
+		// Schema only accepts whole numbers 0–5.
+		expect(SpicyRatingPatchSchema.safeParse({ rating: 0 }).success).toBe(true);
+		expect(SpicyRatingPatchSchema.safeParse({ rating: 5 }).success).toBe(true);
+		expect(SpicyRatingPatchSchema.safeParse({ rating: -1 }).success).toBe(false);
+		expect(SpicyRatingPatchSchema.safeParse({ rating: 6 }).success).toBe(false);
+		expect(SpicyRatingPatchSchema.safeParse({ rating: 2.5 }).success).toBe(false);
+		expect(SpicyRatingPatchSchema.safeParse({ rating: '3' }).success).toBe(false);
 	});
 });
 

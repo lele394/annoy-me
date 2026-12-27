@@ -137,6 +137,11 @@ export const SpicyNoteBodySchema = z.object({
 	body: base64Field(28, LIMITS.spicyMaxNoteBytes, 'body')
 });
 
+/** Spiciness grade on a Spicy picture: a whole number 0–5 (given by the person who didn't add it). */
+export const SpicyRatingPatchSchema = z.object({
+	rating: z.number().int().min(LIMITS.spicyRatingMin).max(LIMITS.spicyRatingMax)
+});
+
 export const InviteKindSchema = z.enum(['person', 'device']);
 
 export const InviteCreateSchema = z.object({
