@@ -268,3 +268,39 @@ A `globalSetup` builds/starts the app on a random port with a temp SQLite file a
 - **M4 before M5:** pictures are a core message class and exercise media storage before telemetry adds more moving parts.
 - **If time is tight:** reduce M6 polish and M5 history visuals (show only last-known marker), but never cut backups (M7), role tests (M1/M3), or the real-device push check.
 - **Explicitly parked:** home-screen widgets (dropped for now), native Android companion, ntfy channel. Revisit after v1 is in daily use.
+
+
+---
+
+## Addendum — roadmap snapshot v0.2.3–v0.2.21 (2026-12-28)
+
+> Synced from change notes through `6ac8fc0`. The M0–M7 plan above remains; the shipped patch versions and remaining work are:
+
+### Shipped since v0.2.2 (2026-12-27/28)
+
+- **v0.2.3** (`c973da9`) Spicy 0–5 ratings: migration 0015, `PATCH /spicy/items/{id}/rating` (non-uploader only), blue→red rating circle, six-button rater, `tests/rating-color.test.ts`.
+- **v0.2.4** (`96f4322`) Voice messages (migration 0016, `kind=voice`, ≤5 min/10 MB, Range audio, composer recording/preview/discard), Quiet note stashed, copy trim across app, trip wall scroll-up bias.
+- **v0.2.5** (`5b6cf53`) Sheets close on Back via same-URL history guard (`sheet-history.ts`), nested/busy sheets, deep-link URL cleanup, new-trip/reset navigation sync.
+- **v0.2.6** (`a05d56b`) `Permissions-Policy: microphone=(self)` so first voice recording prompts.
+- **v0.2.7** (`7be8b65`) Spicy content-free push `"Something spicy happened 🔥"` + per-user opt-out (migration 0017: nullable `message_seq`, `hint_json`, `spicy_notifications`), SW `type:'spicy'`.
+- **v0.2.8** (`fb99a7d`) Picture messages support videos (≤90 MB original + WebP poster, no location, `🎥 Sent you a video`, video cards/tiles/detail, History).
+- **v0.2.9** (`39d06de`) Voice messages on History timeline; per-entry storage footnote + Settings data-folder storage usage with Recompute (migration 0018); Spicy encrypted videos (chunked AES-GCM `AMC1`, ≤60 MB).
+- **v0.2.10** (`b9c377d`) Voice messages likeable (per-person hearts, Like filters, MessageDetail Favorite).
+- **v0.2.11** (`db4087e`) Chat tab (E2E local-first, 60-message window, text/image/video/voice, reactions, receipts, encrypted relay migration 0019 + `DATA_DIR/chat`, cleanup job, backup copies chat), E2E Encryption settings card split from Spicy card, Reset Spicy keeps shared key, dock 5 tabs.
+- **v0.2.12** (`f030b0c`) Chat push notifications with encrypted preview lines, merged into one `chat`-tag notification (deleted notification starts fresh), Chat-open presence suppresses/cancels pushes, tap opens `/chat`, `chat-received` sync trigger.
+- **v0.2.13** (`567c9e7`) Locked Chat keypad vertically centred.
+- **v0.2.14** (`6f5c093`) Chat Send button icon-only inline beside input, composer docked above dock with 12 px gap (even with one message), fixed bottom view blocker, bottom padding/sticky unified at 92px.
+- **v0.2.15** (`59039d4`) Double-tap / double-click a Chat bubble adds ❤️ (switches from other emoji; no-op if already ❤️; controls ignored; snapshot fix for reactions on reply messages).
+- **v0.2.16** (`1482eaa`) Reaction chips ordered per sender so sender's own reaction is rightmost.
+- **v0.2.17** (`6c43234`) Settings tab removed from dock; Settings via Home header Pip button; Home stays highlighted on `/settings`.
+- **v0.2.18** (`7bd2d03`) Dedicated `/send` page (Notify/Picture/Draw/Voice cards + sent-confirmation card); Home send section removed; Send tab centre (3rd) with paperplane.
+- **v0.2.19** (`fbc823d`) Swipe-right-to-reply with WhatsApp-style quote blocks + composer reply banner + picker reply button; reply snapshot in encrypted wire payload + strict parser validation; push/shadow fixes.
+- **v0.2.20** (`aa83613`) Horizontal side-swipe navigation between dock sections (touch/pen swipe + trackpad horizontal wheel), shared `DOCK_SECTIONS`, conflict guard for Chat message rows, map/dialog/horizontal-rail/dock/composer exclusions.
+- **v0.2.21** (`6ac8fc0`) Split Chat key (HKDF one-way non-extractable AES-GCM, stored locally) + manual Chat lock flag (code/master unlock; key-rotation reset; Spicy stays locked/auto-locked), Chat notifications available without Spicy unlock; mobile keyboard visualViewport dock hiding + fixed composer at visible bottom; E2E settings copy updates.
+
+### Remaining work / open checks
+
+- **M6 polish:** Playwright E2E, axe/Lighthouse audits, light-theme pass, `npm audit --omit=dev` review, production CSP console check, backup restore drill.
+- **M7 deploy:** Cloudflare tunnel, scheduled backups (`scripts/backup.mjs` now also copies `chat/`), real-device checklist (iOS Safari PWA camera/video/voice capture, HEVC/.mov playback, iOS keyboard + visualViewport panning, real APNs/FCM delivery + notification replacement/merge, large video encryption/decryption memory, Chat push presence across devices).
+- **Known limits:** Chat history is local-only (no server backup; new devices start fresh), no Chat push toggle, old pending pre-split Chat envelopes undecryptable until TTL, read receipts only from visible Chat windows, no message editing, no wrap-around section swipe, mouse drag does not switch sections (trackpad/wheel + touch/pen do).
+- **Test suite at sync time:** **283 tests in 28 files**, `npm run check` 0 errors/0 warnings, `npm run build` OK.

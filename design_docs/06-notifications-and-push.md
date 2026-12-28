@@ -290,3 +290,33 @@ That is at most a few small requests per minute **only while a screen is on**, z
 - **Integration:** `POST /messages` creates jobs only for non-silent kinds and only for enabled subscriptions of the recipient (partner → owner, owner → partner; verified live against the DB: an owner → partner notify queued one job on a partner subscription only, and a partner → owner silent message queued none); a `410` from a fake push server disables the subscription and fails the job; a `500` reschedules with backoff; unexplainable errors never fail the message request.
 - **Fake push service:** a tiny local HTTP server in tests acts as the subscription `endpoint`, records requests (headers: `Authorization: vapid t=…, k=…`, `Content-Encoding: aes128gcm`, `TTL`, `Urgency`) and can return `201/410/429/500` on demand.
 - **Manual device checks:** [09 §4.4](./09-roadmap.md#44-manual-device-checklist-real-phones).
+
+
+---
+
+## Addendum — folded notification changes v0.2.3–v0.2.21
+
+### Message hints (v0.2.4–v0.2.8)
+
+- Voice (`kind='voice'`): title = sender, body `🎤 Sent you a voice message`, tag `msg-<seq>`, url `/?m=<seq>` (preview/caption ignored).
+- Picture with video media: title = sender, body = caption when `preview` is on and body exists, otherwise `🎥 Sent you a video` (title/body choices depend on `media.mime` via `media_mime` join in `processPushJobs`), tag `msg-<seq>`, url `/?m=<seq>`. Photos keep `📷 Sent you a picture` fallback.
+- Quiet notes (`silent`, hidden) still never notify.
+
+### Spicy content-free notifications (v0.2.7)
+
+- New Spicy picture or note → one job per enabled subscription of the **other person** (unless their `users.spicy_notifications = 0`): `{ v:1, type:'spicy', title: senderName, body:'Something spicy happened 🔥', tag:'spicy', url:'/spicy' }` stored in `push_jobs.hint_json` with `message_seq = NULL`, transactional with the item/note. Edits, likes, ratings, deletes, reset do not notify.
+- Service worker `type:'spicy'` → `showNotification` (tag `spicy`, data `{url:'/spicy', kind:'spicy'}`), posts `{type:'spicy-received'}` to open clients; click focuses existing window → `{type:'open-spicy'}` (layout `goto('/spicy')`) or opens `/spicy`.
+- Opt-out: `users.spicy_notifications` (default 1), `Me.config.spicyNotifications`, `PATCH /api/v1/me { spicyNotifications }`, Settings → Spicy switch. Does not affect normal message/voice/picture pushes.
+- Hint is content-free: no ids, sizes, MIME, captions or ciphertext.
+
+### Chat notifications (v0.2.12, refined to v0.2.21)
+
+- **Sender side (`ChatPanel`):** after encrypting a message envelope, builds a one-line preview via `buildChatNotifyLine(text, mediaKind)` (flattened, ≤90 chars: text or `📷 Photo — caption` / `🎥 Video — caption` / `🎤 Voice message — caption` / `New message`), encrypts it with the **Chat notification subkey** (`spicy.chatNotifyKey`, HKDF-SHA-256 info `annoy-me chat notification key v1` derived from the CEK, raw key stored in `annoy-me-notify` IDB for the SW; one-way, can't decrypt Spicy/Chat content) and POSTs it as optional `preview` (base64, ≤1024 bytes) with the message envelope. Reactions and read receipts carry no preview → never notify. Envelope retries don't re-enqueue push.
+- **Server (`push.ts` / `chat.ts`):** `enqueueChatPush` (inside envelope transaction) creates `push_jobs` rows (`message_seq = NULL`, `hint_json = {v:1,type:'chat',title:senderName,previews:[preview],tag:'chat',url:'/chat'}`) for the recipient's enabled subscriptions **only if** push is enabled and the recipient has no active Chat presence (in-memory per-device presence, 8 s ping, 20 s TTL; expired/missed pings count as away). `processPushJobs` re-checks presence before sending and cancels with `last_error='chat_active'` if the recipient opened Chat. `cancelPendingChatPushesForUser` cancels pending Chat jobs when a recipient's Chat tab becomes active (`POST /api/v1/chat/presence {active:true}`), returning `{active,cancelled}`. Chat push is enabled for all chat message envelopes from v0.2.21 (derived key available whenever Chat is ready). No server-side plaintext is ever available.
+- **Service worker (`service-worker.ts`):** `type:'chat'` pushes are serialized through a promise queue. `showChatNotification` loads the raw key from IDB `annoy-me-notify`, decrypts each base64 `[12-byte IV][ciphertext+tag]` preview locally (fallback line `New message` if key missing/wrong), reads the existing notification with `getNotifications({ tag: hint.tag || 'chat' })` (empty when dismissed/deleted → starts fresh), merges via `mergeChatNotificationBody(existingBody, lines, 12)` keeping the newest 12 lines, and calls `showNotification(title, { body, tag:'chat', renotify:true, icon, badge, data:{url:'/chat',kind:'chat'}, timestamp })` — so new messages append on new lines and replace the same notification; `renotify:true` re-alerts. Tapping opens/focuses `/chat` (`open-chat` message). The SW also posts `{type:'chat-received'}` to open pages, which triggers an immediate Chat sync.
+- **Presence / suppression:** Chat page sends presence heartbeat every 8 s while mounted, unlocked/ready and visible; `active:false` on visibility hidden, pagehide, unmount/lock. Presence is per device; any active device suppresses pushes for that user. While Chat is open+visible, queued Chat pushes are cancelled and the Chat notification is dismissed on open/unlock. Being on another page of the app (Home/Send/History/Spicy/Settings) or having Chat locked still notifies.
+
+### Limits / notes
+
+- No separate Chat notification opt-out; uses existing `/push/subscriptions` permission and `PUSH_ENABLED`/VAPID setup. Preview text requires the recipient device to have unlocked the vault at least once since updating (so the notify subkey exists); otherwise notifications show `New message`.
+- Real APNs/FCM delivery and OS-level notification replacement/merge behaviour were not live-tested on physical devices (local test env has push disabled/fake endpoints); unit/live tests cover job creation, job cancellation, payload formats, key derivation, merge helper, and build output.

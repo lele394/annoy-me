@@ -498,3 +498,45 @@ Each `Message` carries its `location` (`{lat, lon, accuracyM, source}` or `null`
 | Push jobs | ≤ messages × subscriptions (1–2) | pruned at 30 days |
 
 All queries are indexed lookups against a single-user dataset; the synchronous `DatabaseSync` API is appropriate and avoids async transaction pitfalls. Write transactions are short (`BEGIN IMMEDIATE` for multi-statement writes such as message + jobs).
+
+
+---
+
+## Addendum — folded migrations 0015–0019 (v0.2.3–v0.2.21)
+
+> Synced from change notes through `6ac8fc0`. Migration 0014 (`spicy_likes`) was already part of the v0.2.2 baseline. Current schema version: **19 migrations** (`tests/install.test.ts`).
+
+### 0015_spicy_ratings.sql (v0.2.3)
+
+- `spicy_items` gains `owner_rating INTEGER CHECK (owner_rating IS NULL OR owner_rating BETWEEN 0 AND 5)` and `partner_rating` (same check). `NULL` = ungraded; 0–5 = grade. Only the non-uploader writes their column (server-enforced 403 for the uploader), so one effective grade exists per picture; additive metadata only (ciphertext untouched).
+
+### 0016_voice_messages.sql (v0.2.4)
+
+- Rebuilds `messages` to add `'voice'` to the `kind` CHECK (existing rows, AUTOINCREMENT sequence intact); `push_jobs` rows are copied to a temporary table before the drop and restored afterwards (pending pushes survive; indexes recreated; `ON DELETE CASCADE` preserved).
+- `media.duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms > 0)` — voice recording length in ms; `NULL` for pictures/videos/drawings.
+- No new tables for voice; audio files are stored under `DATA_DIR/uploads` via the existing media pipeline (original bytes + Range streaming, no thumbnail).
+
+### 0017_spicy_notifications.sql (v0.2.7)
+
+- Rebuilds `push_jobs` with nullable `message_seq` (keeps `ON DELETE CASCADE` for message jobs), plus `hint_json TEXT` and `UNIQUE (message_seq, subscription_id, provider)`; existing message jobs copied with `hint_json = NULL`; `push_jobs_due` recreated. Non-message jobs (Spicy/Chat) store `message_seq = NULL` + `hint_json`.
+- `users.spicy_notifications INTEGER NOT NULL DEFAULT 1 CHECK (spicy_notifications IN (0, 1))`.
+
+### 0018_storage_usage.sql (v0.2.9)
+
+- `media.thumb_size_bytes INTEGER CHECK (thumb_size_bytes IS NULL OR thumb_size_bytes >= 0)` — exact stored WebP thumbnail/poster length (voice = 0; legacy NULL filled lazily from disk).
+- New singleton cache table `storage_usage (id INTEGER PRIMARY KEY CHECK (id = 1), total_bytes, uploads_bytes, spicy_bytes, cache_bytes, database_bytes, other_bytes, computed_at)`.
+
+### 0019_chat_relay.sql (v0.2.11)
+
+- `chat_blobs (id TEXT PRIMARY KEY, sender_id REFERENCES users ON DELETE CASCADE, size_bytes CHECK >=0, created_at)` + `chat_blobs_created`.
+- `chat_envelopes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, sender_id REFERENCES users ON DELETE CASCADE, sender_device_id REFERENCES devices ON DELETE SET NULL, created_at, ciphertext BLOB NOT NULL)` + `chat_envelopes_created`.
+- `chat_envelope_blobs (envelope_id REFERENCES chat_envelopes ON DELETE CASCADE, blob_id REFERENCES chat_blobs ON DELETE CASCADE, PRIMARY KEY(envelope_id, blob_id))` + `chat_envelope_blobs_blob`.
+- `chat_receipts (envelope_id REFERENCES chat_envelopes ON DELETE CASCADE, device_id REFERENCES devices ON DELETE CASCADE, acked_at, PRIMARY KEY(envelope_id, device_id))` + `chat_receipts_device`.
+- `storage_usage.chat_bytes INTEGER NOT NULL DEFAULT 0` — new Chat bucket for `DATA_DIR/chat`.
+- Server DB stores **only** opaque encrypted envelopes/blobs and routing/ack metadata (ids, sender, sender device, sizes, timestamps). Plaintext messages, media, reactions, receipts, reply snapshots, MIME types and previews are never stored server-side.
+
+### Device-side IndexedDB (not server schema)
+
+- `annoy-me` DB v2: `chat_messages` (keyPath `id`, index `by_order = [createdAt, id]`) stores decrypted `ChatLocalMessage` (including reactions, status, replyTo snapshot) and `chat_blobs` (keyed `<messageId>:full` / `<messageId>:thumb`) stores plaintext decrypted media blobs. `kv` on the same DB holds `chatKey { keyId, key: CryptoKey }` (Chat key, non-extractable) and `chatLocked` (manual lock flag) in addition to existing Spicy keys (`spicyKeyInfo`, `spicyDevice`, …).
+- `annoy-me-notify` DB v1 (`keys` store, key `chatNotifyKey`) holds the raw 32-byte notification preview subkey for the service worker.
+- Retention: Chat history is never synced to the server and is cleared by `clearLocalData()` on sign-out/session expiry/install reset; the server relay sweeps delivered envelopes (once every active device of both people acks) and expires envelopes after 7 days, orphan blobs after 24 hours.

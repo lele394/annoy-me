@@ -365,3 +365,42 @@ Two supported deployment shapes (details in [10](./10-operations-deployment.md))
 - **SQLite vs. Postgres:** ~10–20 k rows total (30 days × 288 samples = 8 640 location rows worst case) and two users. One file, one backup step, zero services to run.
 - **In-process job runner vs. queue service:** push volume is a handful per day; a `push_jobs` table + 5-second tick with backoff is enough and survives restarts.
 - **Web Push vs. ntfy/FCM:** both ends are PWAs; only Web Push can wake them while closed without extra infrastructure. See [ADR-0004](./adr/0004-web-push-default-ntfy-optional.md).
+
+
+---
+
+## Addendum — folded changes v0.2.3–v0.2.21
+
+> Synced from change notes through `6ac8fc0`. The v0.2.2 architecture is unchanged; the following modules, routes, migrations and boundaries were added.
+
+### Server modules & services
+
+- `src/lib/server/services/storage.ts` — recursive `DATA_DIR` scan (uploads / spicy / cache / database / other; Chat bucket added by migration 0019), cached `storage_usage` row, shared in-flight recompute.
+- `src/lib/server/services/chat.ts` — opaque Chat relay: `createChatBlob` (28 B–61 MB, `DATA_DIR/chat/<id>.bin`), `readChatBlob`, `createChatEnvelope` (validates ids/blob ownership, idempotent retry, sender-device receipt, optional encrypted preview → `enqueueChatPush`), `listChatEnvelopes` (per-device pending only, oldest first, 50/page), `ackChatEnvelopes` (per-device receipts), `sweepDeliveredEnvelopes` (delete envelope + unreferenced blobs once every active device of both people acked), `cleanupChatRelay` (7-day envelope TTL, 24 h orphan blobs; hourly maintenance tick in `jobs.ts`).
+- `src/lib/server/services/chat-presence.ts` — in-memory per-device Chat presence (`setChatPresence`, `isChatPresenceActive`, 20 s TTL; single Node process).
+- `src/lib/server/services/push.ts` — extended with Spicy doorbell (`buildSpicyHint`/`enqueueSpicyPush`), video/voice hints, Chat hints (`buildChatHint`/`enqueueChatPush` with recipient presence check, `cancelPendingChatPushesForUser`, presence re-check in `processPushJobs`), nullable `message_seq` + `hint_json` support.
+- `src/lib/server/services/spicy.ts` — ratings (`setSpicyItemRating`), encrypted video-sized parts (61 MB cap), content-free Spicy push enqueue in item/note transactions, `clearSpicyContent()` (route `DELETE /api/v1/spicy` clears Spicy content/files only; keeps shared vault key for Chat); `resetSpicy()` remains the full test/reset helper.
+- `src/lib/server/services/media.ts` — audio `sniffAudio`/`createVoiceMediaFromUpload` (≤10 MiB, ≤5 min, WebM/MP4/Ogg, no thumb, Range streaming), video support for Picture messages, `thumb_size_bytes`, `storageBytes`.
+- `src/lib/server/services/messages.ts` — `voice` kind validation (audio-only media, ≤5 min, location rejected), picture accepts image or video (location rejected for video), voice in `listPhotoHistory`, voice likeable via `setMessageFavorite`.
+- `src/hooks.server.ts` — `Permissions-Policy` changed to `geolocation=(self), camera=(self), microphone=(self), payment=(), usb=()` (voice recording requires `microphone=(self)`).
+- `src/service-worker.ts` — Spicy push (`type:'spicy'`, tag `spicy`, opens `/spicy` via `open-spicy` message) and Chat push (`type:'chat'` with encrypted `previews`, serialized queue, decrypts with stored `annoy-me-notify` subkey, merges lines via `mergeChatNotificationBody` into one `chat`-tag notification, `chat-received` message, opens `/chat` via `open-chat`).
+
+### Client architecture
+
+- `src/lib/shared/chat.ts` — Chat wire/local types + strict `parseChatPayload` (`message` with optional `replyTo` snapshot, `reaction`, `receipt`), media/reaction/receipt validation, audio MIME normalization, `buildChatNotifyLine`/`mergeChatNotificationBody`, `buildChatReplyRef`/`chatReplyFallback`.
+- `src/lib/shared/spicy-crypto.ts` — `deriveChatKey(cek)` (HKDF-SHA-256 one-way, non-extractable AES-GCM Chat key), `deriveChatNotifyKey(cek)` (HKDF notification subkey), chunked `encryptLargeBlob`/`decryptLargeBlob` (`AMC1`, 4 MiB chunks, AAD = header || chunk index).
+- `src/lib/client/spicy.svelte.ts` — shared vault state for Spicy + Chat: Spicy CEK/unlocked/lock/auto-lock helpers; Chat state (`chatLocked`, `chatReady`, `chatKeyLoading`, stored `chatKey {keyId, key: CryptoKey}`, `chatNotifyKey`); `lockChat`, `unlockChatWithCode`, `unlockChatWithMasterPassword`; keyId rotation detection; `forgetDevice` clears Spicy device code + Chat key + lock flag + notify key.
+- `src/lib/client/idb.ts` — DB v2 stores `chat_messages` (index `by_order=[createdAt,id]`) and `chat_blobs`; Chat window helpers; `annoy-me-notify` DB (`chatNotifyKeyGet/Set/Del`); `clearLocalData()` clears Chat stores + notify key.
+- `src/lib/client/sections.ts` — `DOCK_SECTIONS` (Home, Chat, Send, History, Spicy) + `dockSectionIndex`, shared by BottomNav and SectionSwipe.
+- `src/lib/components/SectionSwipe.svelte` — render-less global side-swipe navigation (touch/pen swipe 64 px threshold; horizontal wheel 70 px with momentum lock; ignores controls, maps, dialogs, `data-chat-id`, composer, dock, horizontal rails, screen edges, open keyboard).
+- `src/lib/components/ChatPanel.svelte` — Chat UI/client logic: 60-message sliding window (30-step, anchor preservation), relay sync polling (2.5 s visible), encrypted read receipts, media upload/download/decrypt, reactions/double-tap heart, swipe-to-reply + quote bubbles, optimistic send/rollback, push presence heartbeat (8 s ping / 20 s TTL, post on hide/pagehide/unmount), visualViewport keyboard layout.
+- `src/lib/client/sheet-history.ts` + `Sheet.svelte` — same-URL history guard so Back closes sheets instead of navigating; nested/busy sheet handling; `waitForSheetHistory()` for callers navigating right after close.
+- New pages/components: `routes/(app)/send/+page.svelte` (Send cards + sent confirmation), `routes/(app)/chat/+page.svelte` (banner, Lock Chat, gate/loading/ChatPanel), `E2ESettingsCard.svelte`, `StorageFootprint.svelte`, `SpicyGate.svelte` (`purpose: 'spicy' | 'chat'`), updated `Composer.svelte` (voice/record, video, capture inputs), `SpicyTimeline.svelte` (ratings, videos, flame likes), `SpicySettingsCard.svelte`, `Settings` storage + E2E sections, `StatusCard`/list/cards for voice/video.
+- New API routes: see [04 §7 Addendum](./04-api-specification.md); new migrations 0014–0019: see [03 Addendum](./03-data-model.md).
+
+### Boundaries (unchanged + extended)
+
+- **Chat is not a server-side message store:** plaintext history/media live only in device IndexedDB; server keeps opaque ciphertext envelopes/blobs only until every active device of both people acks or TTL expires. No server parsing, sniffing, logging of payloads or MIME types.
+- **Chat key separation:** Spicy CEK stays protected by the 6-digit-code-wrapped device cache; Chat's derived key is one-way and non-extractable, stored locally for auto-unlock; Chat manual lock/drop/key-rotation is a client concern; server never sees any key.
+- **No new external services or dependencies** were added for Chat/videos/storage; chat relay uses the same SQLite + filesystem deployment (`DATA_DIR/chat`).
+- **Sync updates:** Chat relay cleans up hourly in `jobs.ts`; no push for Spicy edits/likes/ratings; Chat push only for message envelopes with preview and respects recipient Chat-open presence.

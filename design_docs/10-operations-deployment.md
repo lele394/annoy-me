@@ -454,3 +454,31 @@ Then: reverse proxy/Tunnel for `push.example.com`, create user + access token (`
 | Lost phone | | Settings → Devices → Remove device; rotate ntfy token if used |
 | Database locked | Another process holding a long write / antivirus on Windows dev | Single process only; `busy_timeout`; in dev stop second `npm run dev` instance; move project out of cloud-synced folders |
 | Service worker serves stale app | Old cache | Every build has a new `__BUILD_ID__` → new `annoy-shell-<id>` cache; old caches are deleted on `activate`. Hard-reload once; verify `/service-worker.js` is not cached by Cloudflare (Bypass cache rule) |
+
+
+---
+
+## Addendum — folded operations/deployment changes v0.2.3–v0.2.21
+
+> Synced from change notes through `6ac8fc0`.
+
+### Data directory, storage & backups
+
+- `DATA_DIR` now also contains **`chat/`** (temporary encrypted Chat relay blobs `<chb_id>.bin`), scanned as its own `chat_bytes` bucket by `services/storage.ts` (Settings → Data & backups shows Uploads / Spicy / Chat / Cache / Database / Other + Recompute; list buckets include Chat since 0019).
+- `scripts/backup.mjs` copies `data/chat/` ciphertext blobs alongside `uploads/` and `spicy/` (manifest `chatFiles`; console summary includes `N Chat relay file(s)`). Backups live in `BACKUP_DIR` (outside `DATA_DIR` by default, not part of data-folder storage usage). Chat backup files are ciphertext only; relay rows are consistent with the copied SQLite DB.
+- `scripts/backup.mjs` copies the SQLite DB (including the relay tables) and now also copies `data/chat/` ciphertext blobs (`chatFiles` in the backup manifest and console summary; the manifest's table counts follow the script's table list). The hourly `jobs.ts` maintenance tick now also calls `cleanupChatRelay()` (7-day envelope TTL, 24 h orphan blobs).
+- Migrations at this release: **19** (`0014_spicy_likes` → `0019_chat_relay`); installer/tests expect 19. Upgrades from v0.2.2 apply 0015–0019 automatically at boot; 0016/0017 rebuild `messages`/`push_jobs` preserving rows/sequence/push jobs. `BODY_SIZE_LIMIT=100M` unchanged (Chat video blobs up to 61 MB, Picture/Spicy videos up to 90/60 MB).
+
+### Config / env
+
+- No new required env vars. Push features (Spicy/Chat) reuse existing `PUSH_ENABLED`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`. Chat relay limits/concurrency use constants (`LIMITS.chatMaxEnvelopeBytes=64KB`, `chatMaxBlobBytes=61MB`, `chatMaxBlobsPerEnvelope=4`, `chatEnvelopeTtlDays=7`, `chatOrphanBlobHours=24`, `chatPresencePingMs=8000`, `chatPresenceTtlMs=20000`).
+- `Permissions-Policy` response header now `geolocation=(self), camera=(self), microphone=(self), payment=(), usb=()` (voice recording needs `microphone=(self)`); no env change.
+- ORIGIN/Host strictness, installer/update service management and `.env`/`data/`/`backups/` preservation are unchanged; `./update.sh` still required to apply new build/migrations.
+
+### Runbook additions
+
+- **Storage growth:** Settings → Data & backups → Server storage shows `Total` + buckets and **Recompute**; `POST /api/v1/storage/usage/recompute` (30/h/user) refreshes. Delete old media via the app; prune old backup sets; `data/chat` is transient (auto-swept after delivery/TTL).
+- **Chat relay not delivering:** Chat only relays while both sides open Chat; envelopes wait until every active device of both people acks or 7 days. Stale/unacked envelopes are cleaned hourly; Chat history is on-device only (backups include ciphertext chat rows/blobs, not local IndexedDB history in readable form).
+- **Chat key issues/lock:** Lock Chat is manual (lock button); unlock needs the device 6-digit code or master password; forgetting the device or rotating the E2E vault requires master password to derive a new Chat key. Chat and Spicy keys are separate derived subkeys; Spicy auto-lock (`spicyLockMinutes`) applies only to Spicy.
+- **Voice/video uploads:** uploads timeout 180 s in the client; server accepts video ≤90 MB for Picture/trips and ≤61 MB ciphertext for Spicy; `BODY_SIZE_LIMIT=100M` must reach adapter-node (installer/updater set it).
+- **Diagnostics:** Chat/Spicy/notifications use existing `/api/v1/health` + `/api/v1/version` and service worker update prompt; no new external services.

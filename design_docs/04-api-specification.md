@@ -685,3 +685,43 @@ triggers: app mount, visibilitychange→visible, window online, SW postMessage({
 - Path-versioned (`/api/v1`). Additive fields may appear in responses without a version bump; clients must ignore unknown fields.
 - Removing/renaming fields or changing semantics requires `/api/v2`.
 - The PWA and API are deployed together from the same build, but a future native client is expected to stay on `/api/v1`.
+
+
+---
+
+## Addendum — folded API changes v0.2.3–v0.2.21
+
+> Synced from change notes through `6ac8fc0`. Existing endpoints keep their auth/role/CSRF rules (session cookie + same-origin JSON/multipart mutations).
+
+### Spicy
+
+- **`PATCH /api/v1/spicy/items/{id}/rating`** (any signed-in member, rate limit `spicy:rating:<user>` 600/h/user) — body `{ "rating": 0..5 }` (integers only, 400 otherwise) → `200 { item: SpicyItem }` with `rating` (the non-uploader's column). Uploader → `403 forbidden` ("You can't rate a Spicy photo you added — only the other person can."); unknown/bad id → 404. `GET/POST /api/v1/spicy/items` include `rating: number | null` + `storageBytes`.
+- **`POST /api/v1/spicy/items`** accepts video-sized opaque parts (full ciphertext ≤ 61 MB, `spicyMaxFullPartBytes`; thumb ≤ 1 MB; meta ≤ 16 KB). Metadata plaintext (client-encrypted) now allows `{ v, kind: 'image' | 'video', mime, width, height, durationSec?, caption }`.
+- **`POST /api/v1/spicy/notes` and `POST /api/v1/spicy/items`** enqueue a content-free Spicy push for the other person (unless their `spicyNotifications` is off) in the same transaction. `GET /api/v1/spicy/items` still supports `likedBy=me|other|both`.
+- **`DELETE /api/v1/spicy`** now clears Spicy items, notes and ciphertext files only (`clearSpicyContent()`); it keeps the shared vault key (`spicy_key`) and Chat/Chat keys. `GET/PUT /api/v1/spicy/key` unchanged.
+
+### Messages / media / history
+
+- **`POST /api/v1/media`** — new multipart branch `kind=voice` + `durationMs` + `file` (WebM/Opus, MP4/M4A, Ogg; ≤10 MiB → 413, ≤5 min → 400, unsupported container → 415; stores original audio with `width=0,height=0,duration_ms`, no thumbnail). Video uploads (used by Picture messages as well as trips) accept MP4/MOV/WebM ≤90 MB with poster WebP. `MessageMedia` gains `durationMs` and `storageBytes`.
+- **`GET /api/v1/media/{id}`** streams audio (and video) with HTTP Range support (`206`/`416`); `variant=thumb` on audio → 404. `?variant=original` unchanged for Save image/video/voice.
+- **`POST /api/v1/messages`** accepts `kind: 'voice'` with `mediaId` of audio media (location rejected) and `kind: 'picture'` with image **or** video media (location rejected for video; videos cannot be attached if already in a trip). `MessageKind = silent | notify | picture | drawing | voice`.
+- **`GET /api/v1/history/photos`** includes `voice` messages (`kind IN ('picture','drawing','voice')`), newest first; voice rows have no location and appear only in unfiltered/liked-filter streams according to likes. `PATCH /api/v1/messages/{seq}/favorite` now accepts `voice` media messages (per-person like columns on `messages`; text-only notify/silent still 400). `GET /api/v1/history/photos?likedBy=…` works for voice likes too.
+- **`GET /api/v1/me` / `PATCH /api/v1/me`** — `Me.config.spicyNotifications: boolean` (`PATCH { spicyNotifications }`, per-user opt-out default true). Existing fields `spicyLockMinutes`, `timelineWindow`, `timelineStep`, `historyMapLimit`, `tripPhotoOrder`, `includeTripMediaInTimeline`, `accentColor` unchanged.
+
+### Storage usage
+
+- **`GET /api/v1/storage/usage`** (signed-in) → `{ usage: StorageUsage }` with `totalBytes`, buckets `uploadsBytes`, `spicyBytes`, `chatBytes`, `cacheBytes`, `databaseBytes`, `otherBytes`, `computedAt`. Returns the cached row; scans + caches on first request if none exists.
+- **`POST /api/v1/storage/usage/recompute`** (signed-in, 30/h/user) → fresh recursive scan of `DATA_DIR`, upserts the singleton row, returns `{ usage }`. Concurrent callers share one in-flight scan.
+
+### Chat relay (all signed-in pair members; opaque payloads; 7-day TTL / 24 h orphan blobs)
+
+- **`POST /api/v1/chat/blobs`** (multipart `file`; rate limit `chat:blob:<user>` 300/h/user) — stores opaque ciphertext bytes (28 B–61 MB; 413 if larger) in `DATA_DIR/chat/<chb_id>.bin`; returns `201 { blob: { id, sizeBytes } }`.
+- **`GET /api/v1/chat/blobs/{id}`** — returns the opaque bytes as `application/octet-stream` with `Content-Disposition: attachment`, `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`; 404 for unknown/malformed ids.
+- **`POST /api/v1/chat/envelopes`** (rate limit `chat:envelope:<user>` 1200/h/user) — body `{ id (8–64 URL-safe chars), ciphertext (base64, 28 B–64 KiB), blobIds?: string[] (≤4, unique, owned by caller, unlinked), preview?: base64 encrypted notification line (≤1024 bytes; optional) }` → `201 { id, createdAt, replayed }`; idempotent on retry by same sender/device (no duplicate push), 409 for reused id by the other person or a blob linked elsewhere, 400 on bad sizes/ids/blobs/preview. Sender device gets an immediate receipt; enqueues a Chat push with the opaque preview unless the recipient has Chat open+visible; runs delivery sweep.
+- **`GET /api/v1/chat/envelopes?limit=&afterSeq=`** (rate-limited with ack, 1200/h/user) — oldest-first list of envelopes not yet acknowledged by the calling device: `{ envelopes: [{ seq, id, createdAt, sender, senderDeviceId, ciphertext (base64), blobIds }], hasMore }`; limit default 50, max 100.
+- **`POST /api/v1/chat/envelopes/ack`** — body `{ ids: string[] }` (1–200 valid envelope ids) → `{ acked }`; records this device's receipt and deletes envelopes (plus unreferenced blobs) once every active device of both people has a receipt.
+- **`POST /api/v1/chat/presence`** — body `{ active: boolean }` (rate limit `chat:presence:<user>` 7200/h/user); sets this device's ephemeral Chat-open presence (20 s TTL, in-memory), cancels pending Chat push jobs for the user when `active: true`; returns `{ active, cancelled }`.
+
+### Notifications / health / versions
+
+- No new push subscription endpoint; existing `/api/v1/push/*` and `/api/v1/health`, `/api/v1/version` unchanged. `/api/v1/health` still reports build info used by the update banner.
