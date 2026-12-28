@@ -873,6 +873,18 @@
 
 	// ---- sending ---------------------------------------------------------------------------
 
+	/** Keep the composer textarea focused so sending from the Send button doesn't close the keyboard. */
+	function keepComposerFocus(): void {
+		if (disposed || recording || voiceBlob) return;
+		const el = textareaEl;
+		if (!el || document.activeElement === el) return;
+		try {
+			el.focus({ preventScroll: true });
+		} catch {
+			el.focus();
+		}
+	}
+
 	async function sendMessage(): Promise<void> {
 		if (sending || voiceBusy) return;
 		const key = spicy.chatKey;
@@ -881,6 +893,8 @@
 		const voice = voiceBlob;
 		const att = attachment;
 		if (!voice && !att && !text) return;
+		// Focus is restored synchronously inside the click/Enter gesture (mobile keyboards stay open).
+		if (!voice) keepComposerFocus();
 		if (text.length > MAX_TEXT) {
 			composerError = `Messages can be up to ${MAX_TEXT} characters.`;
 			return;
@@ -1044,8 +1058,9 @@
 				await chatDeleteMessage(id).catch(() => {});
 				await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
 				await jumpToLatest().catch(() => {});
-				draft = savedDraft;
-				replyTarget = savedReply;
+				// Keep anything typed while the send was in flight instead of overwriting it.
+				if (!draft.trim()) draft = savedDraft;
+				if (!replyTarget) replyTarget = savedReply;
 				if (savedAttachment) {
 					attachment = {
 						...savedAttachment,
@@ -1715,10 +1730,10 @@
 								</div>
 							</div>
 
-							<!-- Reaction control: at the bubble's outer bottom corner — right for own messages,
-							     left for the other person's messages (mirrors the bubble side). -->
+							<!-- Reaction control: at the bubble's bottom corner facing the centre of the screen
+							     — left for own (right-side) bubbles, right for the other person's (left-side) bubbles. -->
 							<div
-								class="absolute bottom-0.5 z-10 flex items-center gap-0.5 {mine ? '-right-3' : '-left-3'}"
+								class="absolute bottom-0.5 z-10 flex items-center gap-0.5 {mine ? '-left-3' : '-right-3'}"
 							>
 								{#if hasReactions}
 									<button
@@ -2013,7 +2028,6 @@
 						value={draft}
 						oninput={onDraftInput}
 						onkeydown={onInputKeydown}
-						disabled={sending}
 						aria-label="Message"
 					></textarea>
 					<button
@@ -2022,6 +2036,7 @@
 						disabled={!canSend || sending}
 						aria-label="Send message"
 						title="Send"
+						onmousedown={(event) => event.preventDefault()}
 						onclick={() => void sendMessage()}
 					>
 						{#if sending}
