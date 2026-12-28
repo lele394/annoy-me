@@ -5,7 +5,8 @@
 </script>
 
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { tick, type Snippet } from 'svelte';
+	import { SHEET_ENTRY_KEY, trackSheetHistoryPop } from '#lib/client/sheet-history.ts';
 	import Icon from './Icon.svelte';
 
 	interface Props {
@@ -19,12 +20,51 @@
 	let panel = $state<HTMLDivElement | undefined>(undefined);
 	let wasOpen = false;
 	let lastFocused: HTMLElement | null = null;
+	/** Id of the history entry pushed for this open sheet (null when not open / already popped). */
+	let sheetEntryId: string | null = null;
 
 	function onKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape') {
 			event.stopPropagation();
 			onclose();
 		}
+	}
+
+	/** Push a same-URL history entry (keeping SvelteKit's own state) so Back lands on it. */
+	function pushSheetEntry(): void {
+		const id = `sheet-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+		const current = history.state;
+		const nextState =
+			current && typeof current === 'object' ? { ...(current as Record<string, unknown>) } : {};
+		nextState[SHEET_ENTRY_KEY] = id;
+		sheetEntryId = id;
+		history.pushState(nextState, '', location.href);
+	}
+
+	/** Remove this sheet's history entry when it closes normally (X, backdrop, Escape, parent). */
+	function releaseSheetEntry(): void {
+		if (!sheetEntryId) return;
+		const id = sheetEntryId;
+		sheetEntryId = null;
+		const state = history.state as Record<string, unknown> | null;
+		// Only pop it if it is still the current entry (a SvelteKit navigation may have replaced it).
+		if (state && state[SHEET_ENTRY_KEY] === id) {
+			trackSheetHistoryPop();
+			history.back();
+		}
+	}
+
+	/** Browser / phone Back while this sheet is open: close the sheet, keep the page. */
+	async function onPopState(): Promise<void> {
+		if (!sheetEntryId) return;
+		const state = history.state as Record<string, unknown> | null;
+		if (state && state[SHEET_ENTRY_KEY] === sheetEntryId) return; // our entry is still active
+		sheetEntryId = null; // the browser already popped it — don't touch history again
+		onclose();
+		await tick();
+		// Some sheets refuse to close while busy (saving/uploading): put the guard back so the
+		// next Back press is caught too.
+		if (open && wasOpen && !sheetEntryId) pushSheetEntry();
 	}
 
 	$effect(() => {
@@ -35,12 +75,16 @@
 			lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 			document.body.style.overflow = 'hidden';
 			window.addEventListener('keydown', onKeydown);
+			window.addEventListener('popstate', onPopState);
+			pushSheetEntry();
 			queueMicrotask(() => panel?.focus());
 		} else if (!open && wasOpen) {
 			wasOpen = false;
 			openSheetCount = Math.max(0, openSheetCount - 1);
 			if (openSheetCount === 0) document.body.style.overflow = '';
 			window.removeEventListener('keydown', onKeydown);
+			window.removeEventListener('popstate', onPopState);
+			releaseSheetEntry();
 			lastFocused?.focus?.();
 		}
 	});
@@ -54,6 +98,8 @@
 				}
 				if (openSheetCount === 0) document.body.style.overflow = '';
 				window.removeEventListener('keydown', onKeydown);
+				window.removeEventListener('popstate', onPopState);
+				releaseSheetEntry();
 			}
 		};
 	});

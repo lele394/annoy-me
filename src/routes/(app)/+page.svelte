@@ -336,7 +336,12 @@
 			const deepLink = page.url.searchParams.get('m');
 			if (deepLink) {
 				const seq = Number(deepLink);
-				if (Number.isInteger(seq) && seq > 0) await openBySeq(seq);
+				if (Number.isInteger(seq) && seq > 0) {
+					// Clean ?m= from the page entry BEFORE the detail sheet pushes its own history entry,
+					// so closing the sheet simply pops back to a clean Home URL.
+					await replaceState('/', {});
+					await openBySeq(seq);
+				}
 			}
 		} catch (err) {
 			offlineMode = true;

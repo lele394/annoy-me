@@ -7,6 +7,7 @@
 	import { formatClock, formatCoords, timeAgo } from '#lib/client/format.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
+	import { waitForSheetHistory } from '#lib/client/sheet-history.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import Icon from '#lib/components/Icon.svelte';
@@ -182,6 +183,9 @@
 				notes: newNotes
 			});
 			createOpen = false;
+			// Let the closing sheet pop its history guard first, then navigate (Back from the new
+			// trip lands on /history, not on a stale sheet entry).
+			await waitForSheetHistory();
 			toasts.show('Trip created', 'success');
 			await goto(`/trips/${res.trip.id}`);
 		} catch (err) {

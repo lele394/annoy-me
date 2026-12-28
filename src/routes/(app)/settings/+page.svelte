@@ -7,6 +7,7 @@
 	import { disablePush } from '#lib/client/push.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
+	import { waitForSheetHistory } from '#lib/client/sheet-history.ts';
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { update } from '#lib/client/update.svelte.ts';
@@ -306,11 +307,13 @@
 		resetError = null;
 		try {
 			const res = await api.post<InstallResetResponse>('/api/v1/admin/reset', { confirm: 'RESET' });
+			resetOpen = false;
+			// Close the sheet's history guard before the session teardown navigates to /join.
+			await waitForSheetHistory();
 			telemetry.stop();
 			freshInvites.clear();
 			session.clear();
 			await clearLocalData();
-			resetOpen = false;
 			toasts.show(`Install reset — old data saved in ${res.backupPath}`, 'success');
 			await goto('/join', { replace: true });
 		} catch (err) {
