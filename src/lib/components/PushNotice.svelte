@@ -53,7 +53,7 @@
 				return {
 					tile: 'bg-[var(--coral)] text-[var(--on-accent)]',
 					title: 'Get a buzz when they message you',
-					body: 'Turn on notifications on this device. Quiet notes stay quiet either way.',
+					body: 'Turn on notifications on this device.',
 					action: 'enable' as const,
 					helpLabel: ''
 				};

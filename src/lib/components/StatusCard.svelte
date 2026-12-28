@@ -22,8 +22,7 @@
 	<!-- header -->
 	<div class="flex items-start justify-between gap-3 px-5 pt-5">
 		<div>
-			<p class="eyebrow">how they're doing</p>
-			<h2 class="mt-1 flex items-center gap-2 text-[26px] leading-none">
+			<h2 class="flex items-center gap-2 text-[26px] leading-none">
 				<span
 					class="h-3.5 w-3.5 shrink-0 rounded-full border-2 border-[var(--pop-border)]"
 					style="background: {color};"
@@ -60,7 +59,6 @@
 				</span>
 				<div>
 					<p class="font-display text-[17px] leading-tight">Sharing is paused</p>
-					<p class="text-sm text-[var(--ink-soft)]">They're not sharing their location or status right now.</p>
 				</div>
 			</div>
 		{:else}
@@ -82,7 +80,6 @@
 						</p>
 					{:else}
 						<p class="font-display text-[17px] leading-tight">No location yet</p>
-						<p class="text-xs text-[var(--ink-soft)]">It appears here once their app shares a position.</p>
 					{/if}
 				</div>
 			</div>

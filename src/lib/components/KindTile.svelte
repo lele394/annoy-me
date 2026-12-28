@@ -13,7 +13,8 @@
 		silent: { icon: 'send', bg: 'var(--butter)' },
 		notify: { icon: 'bell', bg: 'var(--coral)' },
 		picture: { icon: 'image', bg: 'var(--sky)' },
-		drawing: { icon: 'pencil', bg: 'var(--mint)' }
+		drawing: { icon: 'pencil', bg: 'var(--mint)' },
+		voice: { icon: 'mic', bg: 'var(--butter)' }
 	};
 
 	let conf = $derived(CONF[kind]);

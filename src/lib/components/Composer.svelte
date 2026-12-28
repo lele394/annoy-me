@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import type { MeConfig, Message, PhotoLocation } from '#lib/shared/types.ts';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
 	import {
@@ -7,7 +8,8 @@
 		duplicateUploaderSentence,
 		parseDuplicateDetails
 	} from '#lib/shared/duplicates.ts';
-	import { formatCoords, formatDateTime } from '#lib/client/format.ts';
+	import { LIMITS, SILENT_NOTES_ENABLED } from '#lib/shared/constants.ts';
+	import { formatCoords, formatDateTime, formatDurationMs } from '#lib/client/format.ts';
 	import { currentDeviceLocation, prepareImage } from '#lib/client/images.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -18,7 +20,7 @@
 	import Sheet from './Sheet.svelte';
 	import Switch from './Switch.svelte';
 
-	type Tab = 'silent' | 'notify' | 'picture' | 'drawing';
+	type Tab = 'silent' | 'notify' | 'picture' | 'drawing' | 'voice';
 
 	interface CanvasApi {
 		exportPng: (size?: number) => Promise<Blob | null>;
@@ -33,7 +35,7 @@
 		initialTab?: Tab;
 	}
 
-	let { open, onclose, onsent, config, initialTab = 'silent' }: Props = $props();
+	let { open, onclose, onsent, config, initialTab = 'notify' }: Props = $props();
 
 	let wasOpen = false;
 	$effect(() => {
@@ -47,13 +49,16 @@
 	});
 
 	const TABS: Array<{ id: Tab; label: string; icon: string; bg: string }> = [
-		{ id: 'silent', label: 'Quiet', icon: 'send', bg: 'var(--butter)' },
 		{ id: 'notify', label: 'Notify', icon: 'bell', bg: 'var(--coral)' },
 		{ id: 'picture', label: 'Picture', icon: 'image', bg: 'var(--sky)' },
-		{ id: 'drawing', label: 'Draw', icon: 'pencil', bg: 'var(--mint)' }
+		{ id: 'drawing', label: 'Draw', icon: 'pencil', bg: 'var(--mint)' },
+		{ id: 'voice', label: 'Voice', icon: 'mic', bg: 'var(--butter)' },
+		...(SILENT_NOTES_ENABLED
+			? [{ id: 'silent' as const, label: 'Quiet', icon: 'send', bg: 'var(--butter)' }]
+			: [])
 	];
 
-	let tab = $state<Tab>('silent');
+	let tab = $state<Tab>('notify');
 	let silentText = $state('');
 	let notifyText = $state('');
 	let notifyPreview = $state(true);
@@ -83,12 +88,209 @@
 	let canvasRef = $state<CanvasApi | null>(null);
 	let drawHasInk = $state(false);
 
+	// ---- voice message (record with the microphone; upload as audio media)
+	const VOICE_MIME_CANDIDATES = [
+		'audio/mp4',
+		'audio/webm;codecs=opus',
+		'audio/webm',
+		'audio/ogg;codecs=opus'
+	];
+	let recording = $state(false);
+	let voiceStarting = $state(false);
+	let voiceBlob = $state<Blob | null>(null);
+	let voicePreviewUrl = $state<string | null>(null);
+	let voiceDurationMs = $state(0);
+	let voiceElapsedMs = $state(0);
+	let voiceError = $state<string | null>(null);
+	let mediaRecorder: MediaRecorder | null = null;
+	let recordStream: MediaStream | null = null;
+	let recordTimer: number | undefined;
+	let recordStartedAt = 0;
+	let recordToken = 0;
+
+	function pickVoiceMime(): string | undefined {
+		if (typeof MediaRecorder === 'undefined') return undefined;
+		return VOICE_MIME_CANDIDATES.find((mime) => MediaRecorder.isTypeSupported(mime));
+	}
+
+	function stopRecordTracks(): void {
+		if (recordTimer !== undefined) {
+			clearInterval(recordTimer);
+			recordTimer = undefined;
+		}
+		if (recordStream) {
+			for (const track of recordStream.getTracks()) track.stop();
+			recordStream = null;
+		}
+	}
+
+	function clearRecordedVoice(): void {
+		if (voicePreviewUrl) {
+			URL.revokeObjectURL(voicePreviewUrl);
+			voicePreviewUrl = null;
+		}
+		voiceBlob = null;
+		voiceDurationMs = 0;
+		voiceElapsedMs = 0;
+	}
+
+	/** Stop an in-progress recording without keeping it (tab switch / sheet close / unmount). */
+	function cancelActiveRecording(): void {
+		recordToken += 1;
+		const recorder = mediaRecorder;
+		mediaRecorder = null;
+		recording = false;
+		voiceStarting = false;
+		if (recorder && recorder.state !== 'inactive') {
+			try {
+				recorder.stop();
+			} catch {
+				// already stopped
+			}
+		}
+		stopRecordTracks();
+		voiceElapsedMs = 0;
+	}
+
+	function discardVoice(): void {
+		cancelActiveRecording();
+		clearRecordedVoice();
+		voiceError = null;
+	}
+
+	async function startRecording(): Promise<void> {
+		if (recording || voiceStarting || busy) return;
+		voiceError = null;
+		if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+			voiceError = "Recording isn't supported in this browser.";
+			return;
+		}
+		const token = ++recordToken;
+		voiceStarting = true;
+		let stream: MediaStream;
+		try {
+			stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+		} catch (err) {
+			if (token === recordToken) {
+				voiceStarting = false;
+				const name = err instanceof DOMException ? err.name : '';
+				voiceError =
+					name === 'NotAllowedError' || name === 'SecurityError'
+						? 'Microphone permission is needed to record.'
+						: name === 'NotFoundError'
+							? 'No microphone found.'
+							: "Couldn't start recording.";
+			}
+			return;
+		}
+		if (token !== recordToken || !open || tab !== 'voice') {
+			for (const track of stream.getTracks()) track.stop();
+			return;
+		}
+		recordStream = stream;
+		const chunks: Blob[] = [];
+		const mime = pickVoiceMime();
+		let recorder: MediaRecorder;
+		try {
+			recorder = mime
+				? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 64_000 })
+				: new MediaRecorder(stream);
+		} catch {
+			stopRecordTracks();
+			voiceStarting = false;
+			voiceError = "Couldn't start recording.";
+			return;
+		}
+		mediaRecorder = recorder;
+		recorder.ondataavailable = (event) => {
+			if (event.data && event.data.size > 0) chunks.push(event.data);
+		};
+		recorder.onerror = () => {
+			if (mediaRecorder === recorder) voiceError = 'Recording stopped unexpectedly.';
+		};
+		recorder.onstop = () => {
+			for (const track of stream.getTracks()) track.stop();
+			if (mediaRecorder !== recorder) return; // cancelled or replaced
+			mediaRecorder = null;
+			recording = false;
+			voiceStarting = false;
+			if (recordTimer !== undefined) {
+				clearInterval(recordTimer);
+				recordTimer = undefined;
+			}
+			if (recordStream === stream) recordStream = null;
+			const elapsed = Math.min(
+				LIMITS.maxVoiceDurationMs,
+				Math.max(0, Math.round(performance.now() - recordStartedAt))
+			);
+			const blob = new Blob(chunks, { type: recorder.mimeType || mime || 'audio/webm' });
+			if (blob.size === 0) {
+				voiceError = "Didn't catch any audio — try again.";
+				voiceElapsedMs = 0;
+				return;
+			}
+			clearRecordedVoice();
+			voiceBlob = blob;
+			voiceDurationMs = Math.max(1, elapsed);
+			voiceElapsedMs = voiceDurationMs;
+			voicePreviewUrl = URL.createObjectURL(blob);
+			// A new take is a new upload.
+			uploadedMediaId = null;
+			pendingClientId = null;
+		};
+		// A fresh take replaces the previous one once the recorder actually starts.
+		clearRecordedVoice();
+		recordStartedAt = performance.now();
+		voiceElapsedMs = 0;
+		try {
+			recorder.start();
+		} catch {
+			mediaRecorder = null;
+			stopRecordTracks();
+			voiceStarting = false;
+			voiceError = "Couldn't start recording.";
+			return;
+		}
+		recording = true;
+		voiceStarting = false;
+		recordTimer = window.setInterval(() => {
+			voiceElapsedMs = Math.min(LIMITS.maxVoiceDurationMs, performance.now() - recordStartedAt);
+			if (voiceElapsedMs >= LIMITS.maxVoiceDurationMs) stopRecording();
+		}, 100);
+	}
+
+	function stopRecording(): void {
+		if (!recording || !mediaRecorder) return;
+		voiceElapsedMs = Math.min(LIMITS.maxVoiceDurationMs, performance.now() - recordStartedAt);
+		try {
+			mediaRecorder.stop();
+		} catch {
+			// already stopped
+		}
+	}
+
+	onDestroy(() => {
+		cancelActiveRecording();
+		clearRecordedVoice();
+	});
+
 	let currentText = $derived(tab === 'silent' ? silentText : notifyText);
 	let trimmedText = $derived(currentText.trim());
 	let trimmedCaption = $derived(caption.trim());
 	let busy = $derived(stage !== 'idle');
+	let voiceBusy = $derived(recording || voiceStarting);
 
 	let valid = $derived.by(() => {
+		if (tab === 'voice') {
+			return (
+				voiceBlob !== null &&
+				!voiceBusy &&
+				voiceBlob.size > 0 &&
+				voiceBlob.size <= LIMITS.maxVoiceBytes &&
+				voiceDurationMs > 0 &&
+				voiceDurationMs <= LIMITS.maxVoiceDurationMs
+			);
+		}
 		if (tab === 'picture') {
 			return (
 				preparedBlob !== null &&
@@ -117,7 +319,9 @@
 								? 'Send notification'
 								: tab === 'drawing'
 									? 'Send drawing'
-									: 'Send picture'
+									: tab === 'voice'
+										? 'Send voice message'
+										: 'Send picture'
 	);
 
 	/** Human-readable explanation of what the location toggle will do for the chosen picture. */
@@ -154,7 +358,9 @@
 	}
 
 	function close() {
-		if (!busy) onclose();
+		if (busy) return;
+		if (tab === 'voice') cancelActiveRecording();
+		onclose();
 	}
 
 	function setText(value: string) {
@@ -164,6 +370,7 @@
 
 	function selectTab(next: Tab) {
 		if (busy) return;
+		if (tab === 'voice' && next !== 'voice') cancelActiveRecording();
 		tab = next;
 		error = null;
 	}
@@ -251,6 +458,11 @@
 			if (previewUrl) URL.revokeObjectURL(previewUrl);
 			previewUrl = null;
 			toasts.show('Picture sent 📸', 'success');
+		} else if (sentTab === 'voice') {
+			clearRecordedVoice();
+			voiceError = null;
+			uploadedMediaId = null;
+			toasts.show('Voice message sent 🎤', 'success');
 		} else {
 			caption = '';
 			uploadedMediaId = null;
@@ -269,7 +481,31 @@
 		if (!pendingClientId) pendingClientId = newUuid();
 		const clientId = pendingClientId;
 		try {
-			if (sentTab === 'picture' || sentTab === 'drawing') {
+			if (sentTab === 'voice') {
+				stage = 'uploading';
+				const blob = voiceBlob;
+				if (!blob) {
+					stage = 'idle';
+					error = 'Record something first.';
+					return;
+				}
+				if (!uploadedMediaId) {
+					const form = new FormData();
+					form.append('kind', 'voice');
+					form.append('durationMs', String(Math.max(1, Math.round(voiceDurationMs))));
+					const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
+					form.append('file', new File([blob], `voice.${ext}`, { type: blob.type || 'audio/webm' }));
+					const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
+					uploadedMediaId = uploaded.media.id;
+				}
+				stage = 'sending';
+				const result = await api.post<{ message: Message }>('/api/v1/messages', {
+					clientId,
+					kind: 'voice',
+					mediaId: uploadedMediaId
+				});
+				finish(sentTab, result.message);
+			} else if (sentTab === 'picture' || sentTab === 'drawing') {
 				// Picture location: EXIF GPS first, then the device's current location (if the toggle is on).
 				let photoLocation: PhotoLocation | null = null;
 				if (sentTab === 'picture' && keepLocation) {
@@ -396,8 +632,7 @@
 				oninput={(event) => (notifyText = event.currentTarget.value)}
 				disabled={busy}
 			></textarea>
-			<div class="mt-1.5 flex items-center justify-between text-xs text-[var(--ink-soft)]">
-				<span>Buzzes their phone.</span>
+			<div class="mt-1.5 flex justify-end text-xs text-[var(--ink-soft)]">
 				<span class="tabular-nums">{notifyText.length}/{config.maxTextLength}</span>
 			</div>
 			<div class="mt-3 flex items-center justify-between gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3.5 py-3">
@@ -491,9 +726,6 @@
 				>
 					<Pip size={92} pose="wink" soft />
 					<p class="font-display text-[17px] leading-tight">Pick a picture to send</p>
-					<p class="text-xs text-[var(--ink-soft)]">
-						Private to the two of you · max 12 MB · you choose what happens to its location below
-					</p>
 				</div>
 				<div class="mt-3 grid grid-cols-2 gap-2">
 					<button type="button" class="btn" disabled={busy} onclick={() => fileInput?.click()}>
@@ -549,7 +781,7 @@
 					{/if}
 				</div>
 			{/if}
-		{:else}
+		{:else if tab === 'drawing'}
 			<DrawingCanvas bind:this={canvasRef} onchange={onDrawChange} />
 			<label class="field-label mt-4" for="composer-draw-caption">Caption (optional)</label>
 			<input
@@ -576,6 +808,59 @@
 					tone="sky"
 				/>
 			</div>
+		{:else}
+			<div
+				class="flex flex-col items-center gap-3 rounded-[20px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-4 py-5 text-center"
+			>
+				<span
+					class="flex h-16 w-16 items-center justify-center rounded-full border-2 border-[var(--pop-border)] text-[var(--on-accent)] shadow-[3px_3px_0_0_var(--pop-shadow)] {recording
+						? 'animate-pulse bg-[var(--coral)]'
+						: 'bg-[var(--butter)]'}"
+					aria-hidden="true"
+				>
+					<Icon name="mic" size={28} />
+				</span>
+				{#if recording}
+					<p class="font-display text-[20px] leading-none tabular-nums" role="timer">
+						{formatDurationMs(voiceElapsedMs)}
+						<span class="text-sm text-[var(--ink-soft)]">/ {formatDurationMs(LIMITS.maxVoiceDurationMs)}</span>
+					</p>
+					<button type="button" class="btn btn-sm btn-coral" onclick={stopRecording}>
+						<Icon name="stop" size={16} /> Stop recording
+					</button>
+				{:else if voiceBlob && voicePreviewUrl}
+					<p class="font-display text-[17px] leading-tight">Voice message ready</p>
+					<!-- svelte-ignore a11y_media_has_caption -->
+					<audio controls src={voicePreviewUrl} class="w-full" aria-label="Voice message preview"></audio>
+					<div class="flex flex-wrap justify-center gap-2">
+						<button
+							type="button"
+							class="btn btn-sm"
+							disabled={voiceStarting}
+							onclick={() => void startRecording()}
+						>
+							<Icon name="mic" size={16} /> {voiceStarting ? 'Starting…' : 'Re-record'}
+						</button>
+						<button type="button" class="btn btn-sm btn-quiet" disabled={voiceStarting} onclick={discardVoice}>
+							<Icon name="trash" size={16} /> Discard
+						</button>
+					</div>
+				{:else}
+					<p class="font-display text-[17px] leading-tight">Record a voice message</p>
+					<button
+						type="button"
+						class="btn btn-sm btn-primary"
+						disabled={voiceStarting}
+						onclick={() => void startRecording()}
+					>
+						<Icon name="mic" size={16} /> {voiceStarting ? 'Starting…' : 'Record'}
+					</button>
+					<p class="text-xs text-[var(--ink-soft)]">Up to {formatDurationMs(LIMITS.maxVoiceDurationMs)}</p>
+				{/if}
+				{#if voiceError}
+					<p class="text-sm font-medium text-[var(--cherry)]" role="alert">{voiceError}</p>
+				{/if}
+			</div>
 		{/if}
 	</div>
 
@@ -591,7 +876,7 @@
 	<button
 		type="button"
 		class="btn btn-primary btn-lg btn-block mt-4"
-		disabled={!valid || busy || preparing}
+		disabled={!valid || busy || preparing || voiceBusy}
 		onclick={send}
 	>
 		{#if busy || preparing}
@@ -619,9 +904,6 @@
 				<p class="font-display text-[19px] leading-tight">{duplicate.headline}</p>
 			</div>
 			<p class="text-sm font-medium">{duplicate.sentence}</p>
-			<p class="text-xs leading-relaxed text-[var(--ink-soft)]">
-				The same picture is already saved in your shared history or trips, so it was not uploaded again.
-			</p>
 			<button type="button" class="btn btn-primary btn-block" onclick={() => (duplicate = null)}>
 				OK
 			</button>

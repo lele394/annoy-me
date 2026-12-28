@@ -200,7 +200,11 @@
 			if (viewer || clusterImages || editOpen || uploading) return;
 			const doc = document.documentElement;
 			const atBottom = y + window.innerHeight >= doc.scrollHeight - 160;
-			const atTop = y <= 140;
+			// Bias the top trigger by the wall's own offset: the trip header, map and notes sit above
+			// the wall, so scrolling back up reaches the start of the wall long before the page top.
+			// (History timeline keeps its page-top trigger; this bias is trip-page only.)
+			const wallTop = wallEl ? wallEl.getBoundingClientRect().top + y : 0;
+			const atTop = y <= wallTop + 140;
 			if (atBottom && armedDown && !sliding && win.end < orderedImages.length) {
 				armedDown = false;
 				void slideDown();
@@ -569,7 +573,7 @@
 			<Pip size={112} pose="sleepy" soft />
 			<h1 class="mt-2 text-[24px] leading-tight">Trip not found</h1>
 			<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-				It may have been deleted. Head back to your trips to see what's still around.
+				It may have been deleted.
 			</p>
 			<a class="btn btn-primary mt-4" href="/history?tab=trips"><Icon name="suitcase" size={18} /> All trips</a>
 		</div>
@@ -590,8 +594,7 @@
 		<header>
 			<div class="flex items-start justify-between gap-3">
 				<div class="min-w-0">
-					<p class="eyebrow">{trip.kind === 'duo' ? 'duo trip' : 'personal trip'}</p>
-					<h1 class="mt-1 break-words text-[30px] leading-[1.05]">{trip.title}</h1>
+					<h1 class="break-words text-[30px] leading-[1.05]">{trip.title}</h1>
 				</div>
 				{#if trip.canEdit}
 					<button
@@ -634,11 +637,7 @@
 					/>
 				</div>
 				<p class="mt-2 text-center text-[11px] leading-relaxed text-[var(--ink-soft)]">
-					Map data © OpenStreetMap contributors · Tiles by OpenFreeMap · {locatedImages.length} of {trip.images.length}
-					item{trip.images.length === 1 ? '' : 's'} on the map
-				</p>
-				<p class="mt-1 text-center text-xs text-[var(--ink-soft)]">
-					Tap a pin to see its photo — pins with a number hold several photos taken at the same spot.
+					Map data © OpenStreetMap contributors · Tiles by OpenFreeMap
 				</p>
 				{#if untaggedCount > 0}
 					<p
@@ -655,10 +654,6 @@
 			>
 				<p class="font-display text-[15px] leading-tight">
 					{trip.images.length} image{trip.images.length === 1 ? '' : 's'} with no geo-tag
-				</p>
-				<p class="mt-1 text-xs leading-relaxed text-[var(--ink-soft)]">
-					Pins come only from each photo's own GPS info, never from where you are when uploading — and videos don't
-					carry a usable geo-tag — so there's nothing on the map.
 				</p>
 			</div>
 		{/if}
@@ -677,17 +672,7 @@
 				{#if trip.notes.trim()}
 					<p class="whitespace-pre-wrap break-words text-[15px] leading-relaxed">{trip.notes}</p>
 				{:else}
-					<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-						{trip.canEdit
-							? 'Nothing written yet — tap Edit and jot down what you did on this trip.'
-							: 'No notes yet.'}
-					</p>
-				{/if}
-				{#if !trip.canEdit}
-					<p class="mt-3 flex items-start gap-1.5 text-xs leading-snug text-[var(--ink-soft)]">
-						<Icon name="lock" size={13} class="mt-0.5 shrink-0" />
-						This is a personal trip — only {otherName} can edit it or add photos.
-					</p>
+					<p class="text-sm leading-relaxed text-[var(--ink-soft)]">No notes yet.</p>
 				{/if}
 			</div>
 		</section>
@@ -695,18 +680,7 @@
 		<!-- Photos & videos -->
 		<section class="mt-6" aria-labelledby="trip-photos-heading">
 			<div class="flex flex-wrap items-end justify-between gap-2">
-				<div>
-					<h2 id="trip-photos-heading" class="text-[24px] leading-none">Photos &amp; videos</h2>
-					<p class="mt-1.5 text-sm text-[var(--ink-soft)]">
-						{#if trip.kind === 'duo'}
-							Both of you can add photos and videos to this duo trip.
-						{:else if trip.canEdit}
-							Only you can add photos and videos to this personal trip.
-						{:else}
-							Personal trip — only {otherName} can add photos and videos.
-						{/if}
-					</p>
-				</div>
+				<h2 id="trip-photos-heading" class="text-[24px] leading-none">Photos &amp; videos</h2>
 			</div>
 
 			{#if trip.canEdit}
@@ -762,8 +736,7 @@
 					<div class="min-w-0">
 						<p class="font-display text-[15px] leading-tight">Save location with these photos</p>
 						<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
-							From each photo's own GPS tags when the file has them — never your current location. Videos stay off
-							the map. Off = no location saved.
+							From each photo's own GPS tags. Off = no location saved.
 						</p>
 					</div>
 					<Switch
@@ -776,7 +749,7 @@
 				</div>
 				{#if uploading}
 					<p class="mt-2 text-center text-xs text-[var(--ink-soft)]" role="status" aria-live="polite">
-						Adding {Math.min(uploadDone + 1, uploadTotal)} of {uploadTotal}… keep this screen open.
+						Adding {Math.min(uploadDone + 1, uploadTotal)} of {uploadTotal}…
 					</p>
 				{/if}
 				{#if photoMetaReport && metaReportSummary}
@@ -810,8 +783,7 @@
 						</p>
 						<p class="mt-0.5 text-[var(--ink-soft)]">
 							Date-time found in {metaReportSummary.withTakenAt} of {metaReportSummary.photos}
-							{metaReportSummary.photos === 1 ? 'photo' : 'photos'}. This metadata is read locally from the
-							original file and sent separately from the image.
+							{metaReportSummary.photos === 1 ? 'photo' : 'photos'}.
 						</p>
 						<ul class="mt-2 space-y-1">
 							{#each photoMetaReport.entries.slice(0, 6) as entry, index (index)}
@@ -851,11 +823,6 @@
 				<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
 					<Pip size={104} pose="wink" soft />
 					<h3 class="mt-2 text-[21px] leading-tight">No photos or videos in this trip yet</h3>
-					<p class="mt-1 max-w-[270px] text-sm leading-relaxed text-[var(--ink-soft)]">
-						{trip.canEdit
-							? 'Add the first one — photos with GPS info in the file show up as pins on the map; videos and the rest join the wall by the day they were taken.'
-							: 'Nothing here yet. Check back later.'}
-					</p>
 				</div>
 			{:else}
 				<div bind:this={wallEl}>
@@ -865,8 +832,7 @@
 						role="status"
 						aria-live="polite"
 					>
-						Showing {win.start + 1}–{win.end} of {orderedImages.length} · scroll for the next {stepSize} (the top
-						{stepSize} unload)
+						Showing {win.start + 1}–{win.end} of {orderedImages.length}
 					</p>
 				{/if}
 				{#each visibleDays as day (day.key)}
@@ -927,10 +893,7 @@
 		</section>
 
 		{#if trip.canEdit}
-			<div class="mt-8 flex items-center justify-between gap-3 rounded-[20px] border-2 border-dashed border-[var(--hairline)] px-4 py-3.5">
-				<p class="text-xs leading-relaxed text-[var(--ink-soft)]">
-					Deleting the trip removes its photos for both of you. Gone for good.
-				</p>
+			<div class="mt-8 flex items-center justify-end gap-3 rounded-[20px] border-2 border-dashed border-[var(--hairline)] px-4 py-3.5">
 				<button
 					type="button"
 					class="btn btn-danger btn-sm shrink-0"
@@ -941,8 +904,6 @@
 				</button>
 			</div>
 		{/if}
-
-		<p class="mt-8 text-center text-xs text-[var(--ink-soft)]">made for two · self-hosted with love</p>
 	{/if}
 </main>
 
@@ -973,10 +934,6 @@
 					oninput={(event) => (editNotes = event.currentTarget.value)}
 					disabled={savingEdit}
 				></textarea>
-				<p class="mt-1.5 text-xs leading-relaxed text-[var(--ink-soft)]">
-					No length limit — write as much as you like.
-					{trip.kind === 'duo' ? 'Both of you can edit this trip.' : 'Only you can edit this personal trip.'}
-				</p>
 			</div>
 			{#if editError}
 				<p
@@ -1008,10 +965,7 @@
 	onclose={() => (clusterImages = null)}
 >
 	{#if clusterImages}
-		<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-			{clusterImages.length} photos taken at (roughly) the same spot. Tap one to open it.
-		</p>
-		<div class="mt-3 grid grid-cols-3 gap-2">
+		<div class="grid grid-cols-3 gap-2">
 			{#each clusterImages as image (image.id)}
 				<button
 					type="button"
@@ -1118,10 +1072,6 @@
 						Map ↗
 					</a>
 				</div>
-			{:else}
-				<p class="text-xs text-[var(--ink-soft)]">
-					This {mediaNoun(viewer.media.mime)} has no geo-tag — it stays off the map.
-				</p>
 			{/if}
 
 			<LikeSummary likes={viewer.likes} viewerRole={myRole} {otherName} {myColor} {otherColor} />
@@ -1151,8 +1101,7 @@
 			</div>
 
 			{#if trip.canEdit}
-				<div class="flex items-center justify-between gap-3 border-t-2 border-dashed border-[var(--hairline)] pt-4">
-					<p class="text-xs text-[var(--ink-soft)]">Gone for good once deleted.</p>
+				<div class="flex items-center justify-end gap-3 border-t-2 border-dashed border-[var(--hairline)] pt-4">
 					<button
 						type="button"
 						class="btn btn-danger btn-sm"
@@ -1197,10 +1146,6 @@
 					{/each}
 				</ul>
 			{/if}
-			<p class="text-xs leading-relaxed text-[var(--ink-soft)]">
-				The same picture{duplicatePopup.count === 1 ? ' is' : 's are'} already saved in your shared history or trips, so
-				{duplicatePopup.count === 1 ? 'it was' : 'they were'} not uploaded again.
-			</p>
 			<button type="button" class="btn btn-primary btn-block" onclick={() => (duplicatePopup = null)}>OK</button>
 		</div>
 	{/if}

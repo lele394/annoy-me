@@ -13,9 +13,7 @@
 		{page.status === 404 ? 'Lost, are we?' : 'Something went sideways'}
 	</h1>
 	<p class="mx-auto mt-2 max-w-[300px] text-sm leading-relaxed text-[var(--ink-soft)]">
-		{page.status === 404
-			? "This page doesn't exist. Maybe Pip doodled over it."
-			: 'An unexpected error happened. Give it another try in a moment.'}
+		{page.status === 404 ? "This page doesn't exist." : 'Something went wrong — try again in a moment.'}
 	</p>
 	<a class="btn btn-primary mt-5 self-center" href="/">Take me home</a>
 </main>

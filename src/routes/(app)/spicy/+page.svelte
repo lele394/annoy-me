@@ -90,8 +90,7 @@
 	{#if spicy.unlocked}
 		<header class="flex items-start justify-between gap-3 pt-2">
 			<div>
-				<p class="eyebrow">just for the two of you</p>
-				<h1 class="mt-1 flex items-center gap-2.5 text-[32px] leading-none">
+				<h1 class="flex items-center gap-2.5 text-[32px] leading-none">
 					<span
 						class="flex h-10 w-10 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--coral)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
 						aria-hidden="true"
@@ -122,10 +121,6 @@
 				</button>
 			</div>
 		</header>
-		<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
-			Private photos and shared notes, encrypted on your devices before they reach the server. Only your master
-			password and your 6-digit code unlock them. No notifications are sent from here.
-		</p>
 
 		<!-- sub tabs -->
 		<div class="mt-4 grid grid-cols-2 gap-2" role="tablist" aria-label="Spicy view">
@@ -160,10 +155,6 @@
 		{:else}
 			<SpicyNotes />
 		{/if}
-
-		<p class="mt-8 text-center text-xs leading-relaxed text-[var(--ink-soft)]">
-			Encrypted end-to-end with AES-256-GCM · keys derived on your devices · the server stores ciphertext only
-		</p>
 	{:else}
 		<SpicyGate />
 	{/if}
@@ -172,8 +163,7 @@
 <!-- Change this device's 6-digit unlock code (keypad, no keyboard) -->
 <Sheet open={codeOpen} title="Change 6-digit code" onclose={closeCodeSheet}>
 	<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-		Your 6-digit code unlocks Spicy on this device. The new code replaces the old one here right away; your
-		master password doesn't change.
+		New code for this device only — your master password stays the same.
 	</p>
 	<p
 		class="mt-3 rounded-[16px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-3.5 py-2.5 text-sm font-semibold"

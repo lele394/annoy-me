@@ -26,6 +26,7 @@ interface MediaRow {
 	sha256: string;
 	storage_key: string;
 	created_at: number;
+	duration_ms: number | null;
 }
 
 function mediaToApi(row: MediaRow): MessageMedia {
@@ -37,7 +38,8 @@ function mediaToApi(row: MediaRow): MessageMedia {
 		sizeBytes: row.size_bytes,
 		thumbUrl: `/api/v1/media/${row.id}?variant=thumb`,
 		fullUrl: `/api/v1/media/${row.id}`,
-		originalUrl: `/api/v1/media/${row.id}?variant=original`
+		originalUrl: `/api/v1/media/${row.id}?variant=original`,
+		durationMs: row.duration_ms ?? null
 	};
 }
 
@@ -97,6 +99,42 @@ export function sniffVideo(buffer: Uint8Array): SniffedVideo | null {
 	return null;
 }
 
+export type SniffedAudio = {
+	format: 'webm' | 'mp4' | 'ogg';
+	mime: 'audio/webm' | 'audio/mp4' | 'audio/ogg';
+};
+
+/**
+ * Detect allowed voice-recording containers by magic bytes only: WebM/Opus (Chrome, Firefox),
+ * MP4/M4A (Safari) and Ogg (Firefox fallback). The caller decides that the upload is a voice
+ * message (`kind=voice`), because WebM and MP4 are also video containers.
+ */
+export function sniffAudio(buffer: Uint8Array): SniffedAudio | null {
+	if (buffer.length < 12) return null;
+	// WebM: EBML header (1A 45 DF A3) with the "webm" DocType in the first 64 bytes.
+	if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
+		const head = Buffer.from(buffer.subarray(0, Math.min(buffer.length, 64))).toString('latin1');
+		return head.includes('webm') ? { format: 'webm', mime: 'audio/webm' } : null;
+	}
+	// Ogg: "OggS" capture pattern.
+	if (buffer[0] === 0x4f && buffer[1] === 0x67 && buffer[2] === 0x67 && buffer[3] === 0x53) {
+		return { format: 'ogg', mime: 'audio/ogg' };
+	}
+	// ISO BMFF: [size:4] "ftyp" [major brand:4] … (Safari records audio/mp4 with mp42 / M4A / isom).
+	if (buffer[4] === 0x66 && buffer[5] === 0x74 && buffer[6] === 0x79 && buffer[7] === 0x70) {
+		const major = Buffer.from(buffer.subarray(8, 12)).toString('latin1');
+		if (['avif', 'avis', 'heic', 'heix', 'mif1', 'msf1'].includes(major)) return null;
+		return { format: 'mp4', mime: 'audio/mp4' };
+	}
+	return null;
+}
+
+const AUDIO_FULL_EXT: Record<string, string> = {
+	'audio/webm': 'webm',
+	'audio/mp4': 'm4a',
+	'audio/ogg': 'ogg'
+};
+
 const VIDEO_FULL_EXT: Record<string, string> = {
 	'video/mp4': 'mp4',
 	'video/quicktime': 'mov',
@@ -112,11 +150,13 @@ const IMAGE_FULL_EXT: Record<string, string> = {
 /**
  * Storage filenames for a media row. Images: `-full.jpg` (JPEG, good quality) + `-thumb.webp`.
  * Older image rows: `-full.webp` + `-thumb.webp`. Videos: the original video file as
- * `-full.<mp4|mov|webm>` + the client-generated poster frame as `-thumb.webp`.
+ * `-full.<mp4|mov|webm>` + the client-generated poster frame as `-thumb.webp`. Voice recordings:
+ * the original audio file as `-full.<webm|m4a|ogg>` (no thumbnail).
  */
 function storagePaths(storageKey: string, mime = 'image/jpeg'): { full: string; thumb: string } {
 	const base = path.join(config.uploadsDir, ...storageKey.split('/'));
-	const ext = VIDEO_FULL_EXT[mime] ?? IMAGE_FULL_EXT[mime] ?? 'jpg';
+	const ext =
+		AUDIO_FULL_EXT[mime] ?? VIDEO_FULL_EXT[mime] ?? IMAGE_FULL_EXT[mime] ?? 'jpg';
 	return { full: `${base}-full.${ext}`, thumb: `${base}-thumb.webp` };
 }
 
@@ -264,7 +304,8 @@ export async function createMediaFromUpload(
 		size_bytes: full.data.length,
 		sha256,
 		storage_key: storageKey,
-		created_at: Date.now()
+		created_at: Date.now(),
+		duration_ms: null
 	};
 	// Another upload of the same picture may have finished while this one was being encoded.
 	const raced = findDuplicateImage(sha256);
@@ -361,7 +402,8 @@ export async function createVideoMediaFromUpload(
 		size_bytes: video.length,
 		sha256: sha256hexBytes(video),
 		storage_key: storageKey,
-		created_at: Date.now()
+		created_at: Date.now(),
+		duration_ms: null
 	};
 	try {
 		db()
@@ -383,6 +425,81 @@ export async function createVideoMediaFromUpload(
 	} catch (err) {
 		await fsp.rm(paths.full, { force: true }).catch(() => {});
 		await fsp.rm(paths.thumb, { force: true }).catch(() => {});
+		throw err;
+	}
+	return mediaToApi(row);
+}
+
+/**
+ * Store a voice recording: the original audio bytes (WebM / MP4-M4A / Ogg, ≤ 10 MiB) plus the
+ * recording length reported by the browser. No transcode and no thumbnail — the file is streamed
+ * back as-is with Range support.
+ */
+export async function createVoiceMediaFromUpload(
+	buffer: Buffer,
+	durationMs: number,
+	senderId: string
+): Promise<MessageMedia> {
+	const maxMb = Math.round(LIMITS.maxVoiceBytes / (1024 * 1024));
+	if (buffer.length > LIMITS.maxVoiceBytes) {
+		throw new ApiError(413, 'payload_too_large', `That voice message is too large (max ${maxMb} MB).`);
+	}
+	const sniffed = sniffAudio(buffer);
+	if (!sniffed) {
+		throw new ApiError(
+			415,
+			'unsupported_media_type',
+			'Only WebM, MP4/M4A and Ogg voice recordings are accepted.'
+		);
+	}
+	const duration = Math.round(durationMs);
+	const maxMinutes = Math.round(LIMITS.maxVoiceDurationMs / 60_000);
+	if (!Number.isFinite(duration) || duration <= 0 || duration > LIMITS.maxVoiceDurationMs) {
+		throw new ApiError(
+			400,
+			'validation_error',
+			`A voice message must be between 1 second and ${maxMinutes} minutes long.`
+		);
+	}
+	const id = newId('med', 16);
+	const now = new Date();
+	const yyyy = String(now.getUTCFullYear());
+	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+	const storageKey = `${yyyy}/${mm}/${id}`;
+	const paths = storagePaths(storageKey, sniffed.mime);
+	await writeAtomic(paths.full, buffer);
+	const row: MediaRow = {
+		id,
+		sender_id: senderId,
+		mime: sniffed.mime,
+		width: 0,
+		height: 0,
+		size_bytes: buffer.length,
+		sha256: sha256hexBytes(buffer),
+		storage_key: storageKey,
+		created_at: Date.now(),
+		duration_ms: duration
+	};
+	try {
+		db()
+			.prepare(
+				`INSERT INTO media (id, sender_id, mime, width, height, size_bytes, sha256, storage_key, created_at, duration_ms)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			)
+			.run(
+				row.id,
+				row.sender_id,
+				row.mime,
+				row.width,
+				row.height,
+				row.size_bytes,
+				row.sha256,
+				row.storage_key,
+				row.created_at,
+				row.duration_ms
+			);
+	} catch (err) {
+		await fsp.rm(paths.full, { force: true }).catch(() => {});
 		throw err;
 	}
 	return mediaToApi(row);

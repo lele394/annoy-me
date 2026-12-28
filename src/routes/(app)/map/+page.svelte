@@ -153,8 +153,7 @@
 	</a>
 	<header class="flex items-end justify-between gap-3 pt-2">
 		<div>
-			<p class="eyebrow">live location</p>
-			<h1 class="mt-1 text-[32px] leading-none">Live map</h1>
+			<h1 class="text-[32px] leading-none">Live map</h1>
 		</div>
 		{#if other && !otherPaused}
 			<span class="pill {presence.active ? 'pill-mint' : 'pill-soft'} mb-1">{presence.text}</span>
@@ -187,15 +186,8 @@
 			</span>
 			<div class="min-w-0">
 				<p class="font-display text-[21px] leading-tight">{distanceLabel} apart</p>
-				<p class="text-xs leading-snug text-[var(--ink-soft)]">
-					Straight-line distance between your last spots.
-				</p>
 			</div>
 		</div>
-	{:else if !loading && (selfMarker || otherMarker)}
-		<p class="mt-3 rounded-[16px] border-2 border-dashed border-[var(--hairline)] px-3.5 py-2.5 text-xs leading-snug text-[var(--ink-soft)]">
-			Distance between you shows here once you both have a shared spot.
-		</p>
 	{/if}
 
 	{#if loading && !self && !other}
@@ -264,20 +256,15 @@
 		</div>
 
 		<!-- Ask the other person to share a fresh spot -->
-		<div class="mt-3 flex items-center justify-between gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-3">
-			<p class="min-w-0 text-xs leading-snug text-[var(--ink-soft)]">
-				Sends {otherName} a notification to share a fresh spot.
-			</p>
-			<button
-				type="button"
-				class="btn btn-sm btn-sky shrink-0"
-				disabled={requesting || requested}
-				onclick={requestUpdate}
-			>
-				<Icon name={requested ? 'check' : 'bell'} size={15} />
-				{requesting ? 'Sending…' : requested ? 'Request sent' : 'Request update!'}
-			</button>
-		</div>
+		<button
+			type="button"
+			class="btn btn-sm btn-sky mt-3 w-full"
+			disabled={requesting || requested}
+			onclick={requestUpdate}
+		>
+			<Icon name={requested ? 'check' : 'bell'} size={15} />
+			{requesting ? 'Sending…' : requested ? 'Request sent' : 'Request update!'}
+		</button>
 
 		<!-- Your own sharing controls -->
 		{#if self}
@@ -287,8 +274,7 @@
 						<div class="min-w-0">
 							<p class="font-display text-[17px] leading-tight">Sharing is on</p>
 							<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-								Updates every {me?.config.locationIntervalMinutes ?? 5} min while this app is open. {otherName} can
-								see your location.
+								Updates every {me?.config.locationIntervalMinutes ?? 5} min while the app is open.
 							</p>
 						</div>
 						<button type="button" class="btn btn-sm btn-sky shrink-0" onclick={shareNow}>
@@ -317,7 +303,7 @@
 						<div class="min-w-0 flex-1">
 							<p class="font-display text-[17px] leading-tight">Your location is off</p>
 							<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-								{otherName} can't see your location. Turn it on in Settings → Sharing to share again.
+								{otherName} can't see your location.
 							</p>
 						</div>
 					</div>
@@ -328,6 +314,6 @@
 	{/if}
 
 	<p class="mt-5 text-center text-[11px] leading-relaxed text-[var(--ink-soft)]">
-		Map data © OpenStreetMap contributors · Tiles by OpenFreeMap. Locations refresh only while each person's app is open.
+		Map data © OpenStreetMap contributors · Tiles by OpenFreeMap
 	</p>
 </main>

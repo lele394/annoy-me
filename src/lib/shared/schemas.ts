@@ -10,7 +10,7 @@ const trimmed = (min: number, max: number) =>
 
 export const PlatformSchema = z.enum(['ios', 'android', 'other']);
 export const RoleSchema = z.enum(['owner', 'partner']);
-export const MessageKindSchema = z.enum(['silent', 'notify', 'picture', 'drawing']);
+export const MessageKindSchema = z.enum(['silent', 'notify', 'picture', 'drawing', 'voice']);
 
 export const RedeemSchema = z.object({
 	code: z.string().min(10).max(200),

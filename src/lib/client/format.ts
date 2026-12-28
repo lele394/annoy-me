@@ -103,7 +103,17 @@ export function kindLabel(kind: MessageKind): string {
 			return 'Picture';
 		case 'drawing':
 			return 'Drawing';
+		case 'voice':
+			return 'Voice message';
 	}
+}
+
+/** "0:07" / "1:23" — voice message length (minutes:seconds). */
+export function formatDurationMs(ms: number): string {
+	const totalSec = Math.max(0, Math.round((Number.isFinite(ms) ? ms : 0) / 1000));
+	const min = Math.floor(totalSec / 60);
+	const sec = totalSec % 60;
+	return `${min}:${String(sec).padStart(2, '0')}`;
 }
 
 export function isoDaysAgo(days: number, nowMs = Date.now()): string {

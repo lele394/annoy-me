@@ -1,8 +1,8 @@
 <script lang="ts">
 	import type { Message, Role } from '#lib/shared/types.ts';
-	import { dayLabel, formatClock, formatCoords, kindLabel } from '#lib/client/format.ts';
+	import { dayLabel, formatClock, formatCoords, formatDurationMs, kindLabel } from '#lib/client/format.ts';
 	import { DEFAULT_ACCENTS } from '#lib/shared/accents.ts';
-	import { imageExtension } from '#lib/shared/media.ts';
+	import { audioExtension, imageExtension, isAudioMime } from '#lib/shared/media.ts';
 	import Icon from './Icon.svelte';
 	import KindTile from './KindTile.svelte';
 	import LikeSummary from './LikeSummary.svelte';
@@ -78,15 +78,44 @@
 	</div>
 
 	{#if message.media}
-		<figure
-			class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
-		>
-			<img
-				src={message.media.fullUrl}
-				alt={message.body ?? 'Photo shared with you'}
-				class="block max-h-[58dvh] w-full object-contain"
-			/>
-		</figure>
+		{#if isAudioMime(message.media.mime)}
+			<div
+				class="rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--butter-soft)] p-3.5 shadow-[3px_3px_0_0_var(--pop-shadow)]"
+			>
+				<div class="flex items-center gap-3">
+					<span
+						class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+						aria-hidden="true"
+					>
+						<Icon name="mic" size={21} />
+					</span>
+					<div class="min-w-0 flex-1">
+						<p class="font-display text-[17px] leading-tight">Voice message</p>
+						{#if message.media.durationMs}
+							<p class="text-xs text-[var(--ink-soft)]">{formatDurationMs(message.media.durationMs)}</p>
+						{/if}
+					</div>
+				</div>
+				<!-- svelte-ignore a11y_media_has_caption -->
+				<audio
+					src={message.media.fullUrl}
+					controls
+					preload="metadata"
+					class="mt-3 w-full"
+					aria-label="Voice message recording"
+				></audio>
+			</div>
+		{:else}
+			<figure
+				class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
+			>
+				<img
+					src={message.media.fullUrl}
+					alt={message.body ?? 'Photo shared with you'}
+					class="block max-h-[58dvh] w-full object-contain"
+				/>
+			</figure>
+		{/if}
 	{/if}
 
 	{#if message.body}
@@ -167,17 +196,17 @@
 			<a
 				class="btn btn-sm"
 				href={message.media.originalUrl}
-				download={`annoy-${message.seq}.${imageExtension(message.media.mime)}`}
+				download={`annoy-${message.seq}.${isAudioMime(message.media.mime) ? audioExtension(message.media.mime) : imageExtension(message.media.mime)}`}
 				rel="noopener"
 			>
-				<Icon name="download" size={16} /> Save image
+				<Icon name="download" size={16} />
+				{isAudioMime(message.media.mime) ? 'Save voice message' : 'Save image'}
 			</a>
 		</div>
 	{/if}
 
 	{#if canDelete && ondelete}
-		<div class="flex items-center justify-between gap-3 border-t-2 border-dashed border-[var(--hairline)] pt-4">
-			<p class="text-xs text-[var(--ink-soft)]">Gone for good once deleted.</p>
+		<div class="flex items-center justify-end border-t-2 border-dashed border-[var(--hairline)] pt-4">
 			<button type="button" class="btn btn-danger btn-sm" disabled={busy} onclick={() => ondelete(message)}>
 				<Icon name="trash" size={16} /> {busy ? 'Deleting…' : 'Delete'}
 			</button>

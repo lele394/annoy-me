@@ -395,10 +395,7 @@
 			<!-- Fixed colours: the overlay sits on the canvas, whose colour is the same in light and dark themes. -->
 			<div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 px-6 text-center">
 				<span class="font-display text-[16px] font-semibold {bg === 'dark' ? 'text-white' : 'text-[#1F1B2D]'}">
-					Doodle something for them
-				</span>
-				<span class="text-xs {bg === 'dark' ? 'text-white/70' : 'text-[#6A6478]'}">
-					Draw with your finger — they get it as a picture.
+					Draw something
 				</span>
 			</div>
 		{/if}

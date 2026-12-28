@@ -113,6 +113,92 @@ describe('sniffImage', () => {
 	});
 });
 
+describe('voice recordings', () => {
+	/** Minimal header-only containers: enough for sniffing/storage (nothing decodes them). */
+	function fakeAudio(format: 'webm' | 'mp4' | 'ogg', extra = 0): Buffer {
+		let bytes: Buffer;
+		if (format === 'webm') {
+			bytes = Buffer.concat([
+				Buffer.from([0x1a, 0x45, 0xdf, 0xa3]),
+				Buffer.alloc(16, 1),
+				Buffer.from('webm'),
+				Buffer.alloc(16, 2)
+			]);
+		} else if (format === 'mp4') {
+			bytes = Buffer.concat([
+				Buffer.from([0, 0, 0, 24]),
+				Buffer.from('ftypmp42'),
+				Buffer.alloc(32, 3)
+			]);
+		} else {
+			bytes = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(40, 4)]);
+		}
+		return extra > 0 ? Buffer.concat([bytes, Buffer.alloc(extra, 5)]) : bytes;
+	}
+
+	it('sniffs WebM, MP4/M4A and Ogg and rejects everything else', () => {
+		expect(media.sniffAudio(fakeAudio('webm'))).toEqual({ format: 'webm', mime: 'audio/webm' });
+		expect(media.sniffAudio(fakeAudio('mp4'))).toEqual({ format: 'mp4', mime: 'audio/mp4' });
+		expect(media.sniffAudio(fakeAudio('ogg'))).toEqual({ format: 'ogg', mime: 'audio/ogg' });
+		expect(media.sniffAudio(Buffer.from('<html>not audio</html>'))).toBeNull();
+		expect(media.sniffAudio(Buffer.from('RIFFxxxxWEBPxxxx'))).toBeNull();
+		expect(media.sniffAudio(Buffer.from('short'))).toBeNull();
+		// HEIC/AVIF still images are ISO BMFF too, but not recordings.
+		expect(
+			media.sniffAudio(Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypheic'), Buffer.alloc(20)]))
+		).toBeNull();
+	});
+
+	it('stores a voice recording as audio media with its duration and no thumbnail', async () => {
+		const created = await media.createVoiceMediaFromUpload(fakeAudio('webm', 64), 4200, 'usr_partner');
+		expect(created).toMatchObject({
+			mime: 'audio/webm',
+			width: 0,
+			height: 0,
+			durationMs: 4200,
+			sizeBytes: fakeAudio('webm', 64).length,
+			fullUrl: `/api/v1/media/${created.id}`,
+			originalUrl: `/api/v1/media/${created.id}?variant=original`
+		});
+		const row = media.getMediaRow(created.id)!;
+		expect(row.mime).toBe('audio/webm');
+		expect(row.duration_ms).toBe(4200);
+		const fullPath = media.mediaFilePath(row, 'full');
+		const thumbPath = media.mediaFilePath(row, 'thumb');
+		expect(fullPath.endsWith('-full.webm')).toBe(true);
+		expect(fs.existsSync(fullPath)).toBe(true);
+		expect(fs.existsSync(thumbPath)).toBe(false);
+
+		const mp4 = await media.createVoiceMediaFromUpload(fakeAudio('mp4', 32), 1500, 'usr_owner');
+		expect(mp4.mime).toBe('audio/mp4');
+		expect(media.mediaFilePath(media.getMediaRow(mp4.id)!, 'full').endsWith('-full.m4a')).toBe(true);
+		const ogg = await media.createVoiceMediaFromUpload(fakeAudio('ogg', 32), 900, 'usr_owner');
+		expect(ogg.mime).toBe('audio/ogg');
+		expect(media.mediaFilePath(media.getMediaRow(ogg.id)!, 'full').endsWith('-full.ogg')).toBe(true);
+	});
+
+	it('validates the recording bytes, duration and size', async () => {
+		await expect(
+			media.createVoiceMediaFromUpload(Buffer.from('not audio at all'), 1000, 'usr_partner')
+		).rejects.toMatchObject({ status: 415, code: 'unsupported_media_type' });
+		await expect(
+			media.createVoiceMediaFromUpload(fakeAudio('webm'), 0, 'usr_partner')
+		).rejects.toMatchObject({ status: 400, code: 'validation_error' });
+		await expect(
+			media.createVoiceMediaFromUpload(fakeAudio('webm'), 5 * 60 * 1000 + 1, 'usr_partner')
+		).rejects.toMatchObject({ status: 400, code: 'validation_error' });
+		await expect(
+			media.createVoiceMediaFromUpload(fakeAudio('webm'), Number.NaN, 'usr_partner')
+		).rejects.toMatchObject({ status: 400, code: 'validation_error' });
+		// 10 MB + 1 byte is rejected before sniffing/storing.
+		const huge = Buffer.concat([fakeAudio('webm'), Buffer.alloc(10 * 1024 * 1024)]);
+		await expect(media.createVoiceMediaFromUpload(huge, 1000, 'usr_partner')).rejects.toMatchObject({
+			status: 413,
+			code: 'payload_too_large'
+		});
+	});
+});
+
 describe('createMediaFromUpload', () => {
 	it('normalises to a good-quality JPEG, KEEPS EXIF, and creates a WebP thumbnail', async () => {
 		const input = await jpegWithMetadata(3200, 1600, true, 1);

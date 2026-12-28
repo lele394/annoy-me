@@ -55,8 +55,12 @@ export function buildMessageHint(
 		body = preview && message.body ? clip(message.body) : 'Sent you something 🙃';
 	} else if (message.kind === 'picture') {
 		body = preview && message.body ? clip(message.body) : '📷 Sent you a picture';
-	} else {
+	} else if (message.kind === 'drawing') {
 		body = preview && message.body ? clip(message.body) : '✏️ Sent you a drawing';
+	} else if (message.kind === 'voice') {
+		body = preview && message.body ? clip(message.body) : '🎤 Sent you a voice message';
+	} else {
+		body = 'Sent you something 🙃';
 	}
 	return {
 		v: 1,

@@ -67,7 +67,9 @@
 		flame:
 			'<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.4-.5-2-1-3-1.1-2.1-.2-4.1 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.2.4-2.3 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
 		key: '<circle cx="8" cy="15" r="4"/><path d="M11 12L20 3M16 7l3 3M13.5 9.5l2.5 2.5"/>',
-		note: '<path d="M6 3h9l5 5v13H6z"/><path d="M15 3v5h5"/><path d="M9 12h6M9 16h5"/>'
+		note: '<path d="M6 3h9l5 5v13H6z"/><path d="M15 3v5h5"/><path d="M9 12h6M9 16h5"/>',
+		mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21M9 21h6"/>',
+		stop: '<rect x="6" y="6" width="12" height="12" rx="2.5"/>'
 	};
 
 	interface Props {

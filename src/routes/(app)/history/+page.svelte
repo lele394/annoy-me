@@ -911,8 +911,7 @@
 <main class="screen page-pad">
 	<header class="flex items-end justify-between gap-3 pt-2">
 		<div>
-			<p class="eyebrow">your memory wall</p>
-			<h1 class="mt-1 text-[32px] leading-none">History</h1>
+			<h1 class="text-[32px] leading-none">History</h1>
 		</div>
 		<span class="pill pill-soft mb-1">
 			{#if view === 'trips'}
@@ -924,18 +923,6 @@
 			{/if}
 		</span>
 	</header>
-	<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
-		{#if view === 'trips'}
-			Trips you've taken — on your own or together — each with its own photo &amp; video wall, notes and map.
-		{:else if includeTripItems}
-			Every picture and doodle you send each other — plus the photos and videos from your trips — grouped by day.
-			Pictures with a saved location are pinned on a map too.
-		{:else}
-			Every picture and doodle you send each other, grouped by day — pictures with a saved location are
-			pinned on a map too.
-		{/if}
-	</p>
-
 	<!-- view switch -->
 	<div class="mt-4 grid grid-cols-3 gap-2" role="tablist" aria-label="History view">
 		<button
@@ -981,11 +968,7 @@
 
 	{#if view === 'trips'}
 		<!-- Trips tab -->
-		<div class="mt-4 flex items-center justify-between gap-3">
-			<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-				Create a trip for a getaway or a day out. Add photos and videos — photos with a location light up on the trip's
-				map.
-			</p>
+		<div class="mt-4 flex items-center justify-end gap-3">
 			<button type="button" class="btn btn-sm btn-coral shrink-0" onclick={openCreate}>
 				<Icon name="plus" size={16} /> New trip
 			</button>
@@ -1021,10 +1004,6 @@
 			<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
 				<Pip size={112} pose="happy" />
 				<h2 class="mt-2 text-[22px] leading-tight">No trips yet</h2>
-				<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-					Create a trip for a getaway or a day out. Add photos and videos — photos with a location light up on the
-					trip's map.
-				</p>
 				<button type="button" class="btn btn-primary mt-4" onclick={openCreate}>
 					<Icon name="suitcase" size={18} /> Create a trip
 				</button>
@@ -1169,15 +1148,6 @@
 							Nothing liked by {otherName} yet
 						{/if}
 					</h2>
-					<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-						{#if activeLikeFilter === 'both'}
-							Tap Favorite on a picture, video or doodle you both like and it will show up here.
-						{:else if activeLikeFilter === 'me'}
-							Tap Favorite on a picture, video or doodle and it will show up here.
-						{:else}
-							When {otherName} taps Favorite on something, it will show up here.
-						{/if}
-					</p>
 					<button type="button" class="btn mt-4" onclick={clearLikeFilters}>
 						<Icon name="chevron-left" size={16} /> Show all memories
 					</button>
@@ -1186,13 +1156,6 @@
 				<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
 					<Pip size={116} pose="wink" soft />
 					<h2 class="mt-2 text-[22px] leading-tight">Nothing here yet</h2>
-					<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-						{#if includeTripItems}
-							Send a picture or a doodle from Home — or add photos and videos to a trip — and it will live here.
-						{:else}
-							Send a picture or a doodle from Home and it will live here — with its location, if you keep it.
-						{/if}
-					</p>
 					<a class="btn btn-primary mt-4" href="/"><Icon name="image" size={18} /> Send a picture</a>
 				</div>
 			{/if}
@@ -1204,8 +1167,7 @@
 						role="status"
 						aria-live="polite"
 					>
-						Showing {win.start + 1}–{win.end} of {allTiles.length}{activeHasMore ? '+' : ''} · scroll for the next
-						{timelineStep} (the top {timelineStep} unload)
+						Showing {win.start + 1}–{win.end} of {allTiles.length}{activeHasMore ? '+' : ''}
 					</p>
 				{/if}
 				{#each days as day (day.key)}
@@ -1296,26 +1258,18 @@
 		<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
 			<Pip size={116} pose="wink" soft />
 			<h2 class="mt-2 text-[22px] leading-tight">No pictures yet</h2>
-			<p class="mt-1 max-w-[270px] text-sm leading-relaxed text-[var(--ink-soft)]">
-				Pictures with a saved location show up as pins on this map.
-			</p>
 			<a class="btn btn-primary mt-4" href="/"><Icon name="image" size={18} /> Send a picture</a>
 		</div>
 	{:else if locatedCount === 0}
 		<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
 			<Pip size={116} pose="sleepy" soft />
 			<h2 class="mt-2 text-[22px] leading-tight">No locations saved yet</h2>
-			<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-				Switch on "Save location with this picture" when sending a photo — it uses the photo's own GPS, or your
-				current location if the photo has none.
-			</p>
 			<a class="btn btn-primary mt-4" href="/"><Icon name="image" size={18} /> Send a picture</a>
 		</div>
 	{:else}
 		<div class="relative isolate mt-4 h-[56dvh] max-h-[600px] min-h-[340px]">
 			<PhotoMap photos={mappedPhotos} selectedSeq={selectedSeq} onselect={selectPhoto} />
 		</div>
-		<p class="mt-3 text-center text-xs text-[var(--ink-soft)]">Tap a pin or a picture to open it.</p>
 		<!-- Photo rail: swipe through the mapped pictures; tap a card to open the detail sheet -->
 		<div
 			class="photo-rail mt-3 flex snap-x gap-2.5 overflow-x-auto px-0.5 pb-2"
@@ -1354,13 +1308,7 @@
 			{/each}
 		</div>
 		<p class="mt-2 text-center text-[11px] leading-relaxed text-[var(--ink-soft)]">
-			Map data © OpenStreetMap contributors · Tiles by OpenFreeMap ·
-			{#if locatedCount > mappedPhotos.length}
-				newest {mappedPhotos.length} of {locatedCount} located pictures (change the limit in Settings)
-			{:else}
-				{locatedCount} of {pictures.length} picture{pictures.length === 1 ? '' : 's'} {pictures.length === 1 ? 'has' : 'have'} a
-				location
-			{/if}
+			Map data © OpenStreetMap contributors · Tiles by OpenFreeMap
 		</p>
 	{/if}
 </main>
@@ -1469,10 +1417,6 @@
 						Map ↗
 					</a>
 				</div>
-			{:else}
-				<p class="text-xs text-[var(--ink-soft)]">
-					This {mediaNoun(tripItemDetail.media.mime)} has no geo-tag — it stays off the map.
-				</p>
 			{/if}
 
 			<LikeSummary
@@ -1550,7 +1494,7 @@
 						<Icon name="user" size={18} /> Personal
 					</span>
 					<span class="mt-1.5 block text-xs leading-snug {newKind === 'personal' ? 'opacity-90' : 'text-[var(--ink-soft)]'}">
-						Just yours — only you can add photos and edit it.
+						Only you
 					</span>
 				</button>
 				<button
@@ -1567,14 +1511,14 @@
 						<Icon name="users" size={18} /> Duo
 					</span>
 					<span class="mt-1.5 block text-xs leading-snug {newKind === 'duo' ? 'opacity-90' : 'text-[var(--ink-soft)]'}">
-						Both of you can add photos and edit it.
+						Both of you
 					</span>
 				</button>
 			</div>
 		</fieldset>
 
 		<div>
-			<label class="field-label" for="trip-notes">What happened? <span class="normal-case tracking-normal opacity-70">(optional — you can edit it later)</span></label>
+			<label class="field-label" for="trip-notes">What happened? <span class="normal-case tracking-normal opacity-70">(optional)</span></label>
 			<textarea
 				id="trip-notes"
 				class="input textarea"

@@ -113,7 +113,6 @@
 	<div class="flex flex-col items-center text-center">
 		<Pip size={132} pose={deadInvite ? 'sleepy' : 'happy'} class="animate-pop-in" />
 		<p class="mt-1 font-display text-[28px] font-semibold leading-none tracking-tight">annoy me</p>
-		<p class="mt-1.5 text-sm text-[var(--ink-soft)]">a tiny private place for two</p>
 	</div>
 
 	<div class="card-pop mt-6 p-5 animate-pop-in">
@@ -123,24 +122,19 @@
 				{error}
 			</p>
 			<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
-				Links are single-use and expire after a day. Ask for a fresh one, or paste a newer link below.
+				Links are single-use and last 24 hours.
 			</p>
 			<a class="btn btn-primary btn-lg btn-block mt-5" href="/join">
 				<Icon name="link" size={18} /> Use another link
 			</a>
 		{:else}
 			{#if inviteKind === 'device'}
-				<p class="eyebrow">you're already in</p>
-				<h1 class="mt-1 text-[26px] leading-tight">Add this device.</h1>
+				<h1 class="text-[26px] leading-tight">Add this device.</h1>
 				<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
-					This link adds this device to your account. It can't change your name or settings.
+					Adds this device to your account.
 				</p>
 			{:else}
-				<p class="eyebrow">you're invited</p>
-				<h1 class="mt-1 text-[26px] leading-tight">You've got an invite.</h1>
-				<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
-					No account. No password. Pick a name for this device and you're in — there's only ever one of you.
-				</p>
+				<h1 class="text-[26px] leading-tight">You've got an invite.</h1>
 			{/if}
 
 			<form class="mt-5 space-y-4" onsubmit={join}>

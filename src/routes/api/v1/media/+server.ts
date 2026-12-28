@@ -4,12 +4,15 @@ import { checkRateLimit } from '#lib/server/rate-limit.ts';
 import {
 	createMediaFromUpload,
 	createVideoMediaFromUpload,
+	createVoiceMediaFromUpload,
 	sniffVideo
 } from '#lib/server/services/media.ts';
 import { LIMITS } from '#lib/shared/constants.ts';
 
 /**
  * Upload media as multipart/form-data:
+ *  - voice messages: field `kind=voice`, field `durationMs` (recording length) + field `file`
+ *    (WebM/MP4-M4A/Ogg audio, ≤ 10 MB) → original audio bytes, streamed back with Range support;
  *  - images: field `file` (JPEG/PNG/WebP, ≤ 12 MB) → normalised to a good-quality JPEG (long edge
  *    ≤ 2560, metadata stripped) + WebP thumbnail. Deduplicated by the SHA-256 of the normalised
  *    JPEG: a repeat upload (by either person) is skipped with `409 duplicate_media` and
@@ -17,7 +20,8 @@ import { LIMITS } from '#lib/shared/constants.ts';
  *    derivative (≤ 1200 px, cached on the server) from `GET /media/{id}`;
  *  - videos (for Trips): field `file` (MP4/MOV/WebM, ≤ 90 MiB) + field `poster` (a JPEG/PNG/WebP
  *    frame generated from the video by the browser) → original video bytes + WebP poster.
- * The kind is sniffed from the `file` bytes, not trusted from the client's content type.
+ * Except for `kind=voice`, the kind is sniffed from the `file` bytes, not trusted from the
+ * client's content type.
  */
 export const POST = api(async (event) => {
 	const auth = requireAuth(event);
@@ -38,6 +42,15 @@ export const POST = api(async (event) => {
 		throw new ApiError(413, 'payload_too_large', `That file is too large (max ${mb} MB for videos).`);
 	}
 	const buffer = Buffer.from(await file.arrayBuffer());
+	if (form.get('kind') === 'voice') {
+		const durationRaw = form.get('durationMs');
+		const durationMs = typeof durationRaw === 'string' && durationRaw.trim() !== '' ? Number(durationRaw) : Number.NaN;
+		if (!Number.isFinite(durationMs)) {
+			throw new ApiError(400, 'validation_error', 'A voice message needs its recording duration (durationMs).');
+		}
+		const media = await createVoiceMediaFromUpload(buffer, durationMs, auth.user.id);
+		return json({ media }, 201);
+	}
 	if (sniffVideo(buffer)) {
 		const poster = form.get('poster');
 		if (!(poster instanceof File)) {

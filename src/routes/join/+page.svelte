@@ -119,7 +119,6 @@
 	<div class="flex flex-col items-center text-center">
 		<Pip size={128} pose="wink" class="animate-pop-in" />
 		<p class="mt-1 font-display text-[28px] font-semibold leading-none tracking-tight">annoy me</p>
-		<p class="mt-1.5 text-sm text-[var(--ink-soft)]">a tiny private place for two</p>
 	</div>
 
 	<div class="card-pop mt-6 p-5">
@@ -132,11 +131,9 @@
 				Checking this install…
 			</div>
 		{:else if firstAccount}
-			<p class="eyebrow">fresh start</p>
-			<h1 class="mt-1 text-[26px] leading-tight">You're first. This is your account.</h1>
+			<h1 class="text-[26px] leading-tight">You're first. This is your account.</h1>
 			<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
-				This install is just for two. Pick a name and name this device — you'll get a 24-hour invite
-				link for your person right after.
+				Pick a name and name this device. You'll get a 24-hour invite link right after.
 			</p>
 			<form class="mt-5 space-y-4" onsubmit={createFirstAccount}>
 				<div>
@@ -185,16 +182,10 @@
 					{/if}
 				</button>
 			</form>
-			<p class="mt-3 text-xs leading-relaxed text-[var(--ink-soft)]">
-				After this, nobody can create another account here — your person joins with your invite link.
-			</p>
 		{:else}
-			<p class="eyebrow">invite only</p>
-			<h1 class="mt-1 text-[26px] leading-tight">You need an invite link</h1>
+			<h1 class="text-[26px] leading-tight">You need an invite link</h1>
 			<p class="mt-2 text-sm leading-relaxed text-[var(--ink-soft)]">
-				This little app is just for two. If someone sent you an invite link, open it — or paste it
-				below. If your session was cleared (for example after deleting the Home Screen icon on
-				iPhone), ask for a fresh link.
+				Open the invite link someone sent you, or paste it below.
 			</p>
 			{#if notice}
 				<p

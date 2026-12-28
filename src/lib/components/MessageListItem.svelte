@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { Message, Role } from '#lib/shared/types.ts';
-	import { formatClock, kindLabel } from '#lib/client/format.ts';
+	import { formatClock, formatDurationMs, kindLabel } from '#lib/client/format.ts';
 	import Icon from './Icon.svelte';
 	import KindTile from './KindTile.svelte';
 
@@ -19,6 +19,11 @@
 	let unread = $derived(!own && message.readAt === null);
 	let senderName = $derived(own ? 'You' : otherName);
 	let snippet = $derived.by(() => {
+		if (message.kind === 'voice') {
+			if (message.body?.trim()) return message.body;
+			const duration = message.media?.durationMs;
+			return duration ? formatDurationMs(duration) : 'Voice message';
+		}
 		if (message.kind === 'picture' || message.kind === 'drawing') {
 			return message.body?.trim()
 				? message.body

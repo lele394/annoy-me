@@ -1,11 +1,21 @@
 export const ROLES = ['owner', 'partner'] as const;
 export const PLATFORMS = ['ios', 'android', 'other'] as const;
-export const MESSAGE_KINDS = ['silent', 'notify', 'picture', 'drawing'] as const;
+export const MESSAGE_KINDS = ['silent', 'notify', 'picture', 'drawing', 'voice'] as const;
+
+/**
+ * Quiet notes ("silent" messages) are stashed for now: the kind, API, database support and UI
+ * code stay in place for old messages, but Voice replaces them in the "Send something" choices
+ * until this flag is turned back on.
+ */
+export const SILENT_NOTES_ENABLED = false;
 
 export const LIMITS = {
 	maxTextLength: 2000,
 	maxCaptionLength: 500,
 	maxUploadBytes: 12 * 1024 * 1024,
+	/** Voice messages: original audio recording (WebM / MP4 / Ogg) and its maximum length. */
+	maxVoiceBytes: 10 * 1024 * 1024,
+	maxVoiceDurationMs: 5 * 60 * 1000,
 	/**
 	 * Videos (Trips only) keep the original bytes — no server transcode. 90 MiB leaves headroom for
 	 * the poster + multipart overhead under Cloudflare's 100 MB per-request limit.

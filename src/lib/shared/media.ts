@@ -5,6 +5,19 @@ export function isVideoMime(mime: string | null | undefined): boolean {
 	return typeof mime === 'string' && mime.toLowerCase().startsWith('video/');
 }
 
+/** True for voice-message recordings (audio/webm, audio/mp4, audio/ogg). */
+export function isAudioMime(mime: string | null | undefined): boolean {
+	return typeof mime === 'string' && mime.toLowerCase().startsWith('audio/');
+}
+
+/** File extension for a voice recording mime type ("webm" | "m4a" | "ogg"). */
+export function audioExtension(mime: string | null | undefined): 'webm' | 'm4a' | 'ogg' {
+	const value = (mime ?? '').toLowerCase();
+	if (value === 'audio/mp4' || value === 'audio/x-m4a' || value === 'audio/m4a') return 'm4a';
+	if (value === 'audio/ogg') return 'ogg';
+	return 'webm';
+}
+
 /** "photo" or "video" for a media mime type. */
 export function mediaNoun(mime: string | null | undefined): 'photo' | 'video' {
 	return isVideoMime(mime) ? 'video' : 'photo';

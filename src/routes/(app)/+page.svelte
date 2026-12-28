@@ -13,6 +13,7 @@
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import { dayLabel, timeAgo } from '#lib/client/format.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
+	import { SILENT_NOTES_ENABLED } from '#lib/shared/constants.ts';
 	import { formatDistance, haversineMeters } from '#lib/shared/distance.ts';
 	import Composer from '#lib/components/Composer.svelte';
 	import CountdownCard from '#lib/components/CountdownCard.svelte';
@@ -35,7 +36,7 @@
 		StatusResponse
 	} from '#lib/shared/types.ts';
 
-	type ComposeKind = 'silent' | 'notify' | 'picture' | 'drawing';
+	type ComposeKind = 'silent' | 'notify' | 'picture' | 'drawing' | 'voice';
 
 	const SEND_TILES: Array<{
 		id: ComposeKind;
@@ -44,10 +45,12 @@
 		icon: string;
 		bg: string;
 	}> = [
-		{ id: 'silent', label: 'Quiet note', hint: 'no buzz', icon: 'send', bg: 'var(--butter)' },
 		{ id: 'notify', label: 'Notify', hint: 'buzz their phone', icon: 'bell', bg: 'var(--coral)' },
 		{ id: 'picture', label: 'Picture', hint: 'share a moment', icon: 'image', bg: 'var(--sky)' },
-		{ id: 'drawing', label: 'Draw', hint: 'doodle for them', icon: 'pencil', bg: 'var(--mint)' }
+		{ id: 'drawing', label: 'Draw', hint: 'doodle for them', icon: 'pencil', bg: 'var(--mint)' },
+		{ id: 'voice', label: 'Voice', hint: 'record a message', icon: 'mic', bg: 'var(--butter)' },
+		// Quiet notes are stashed behind SILENT_NOTES_ENABLED; the composer still has the code.
+		{ id: 'silent', label: 'Quiet note', hint: 'no buzz', icon: 'send', bg: 'var(--butter)' }
 	];
 
 	let me = $derived(session.me);
@@ -67,7 +70,13 @@
 	}
 	/** True until user two has joined via the 24-hour invite link — Home shows the invite card. */
 	let waitingForPerson = $derived(Boolean(me?.partner && !me.partner.claimed));
-	let sendTiles = $derived(SEND_TILES.filter((tile) => tile.id !== 'drawing' || config?.drawingEnabled));
+	let sendTiles = $derived(
+		SEND_TILES.filter(
+			(tile) =>
+				(tile.id !== 'silent' || SILENT_NOTES_ENABLED) &&
+				(tile.id !== 'drawing' || config?.drawingEnabled)
+		)
+	);
 
 	// ---- the shared thread (both people's messages)
 	let messages = $state<Message[]>([]); // newest first
@@ -114,7 +123,7 @@
 
 	// ---- ui
 	let composerOpen = $state(false);
-	let composerTab = $state<ComposeKind>('silent');
+	let composerTab = $state<ComposeKind>('notify');
 	let showInstall = $state(false);
 	let installing = $state(false);
 	let creatingInvite = $state(false);
@@ -572,8 +581,7 @@
 	<!-- header -->
 	<header class="flex items-start justify-between gap-3 pt-2">
 		<div>
-			<p class="eyebrow">hey there</p>
-			<h1 class="mt-1 text-[30px] leading-none">
+			<h1 class="text-[30px] leading-none">
 				annoy <span style="color: {otherColor};">{otherName}</span>
 			</h1>
 		</div>
@@ -597,8 +605,7 @@
 						Invite your person
 					</h2>
 					<p class="mt-1 text-sm leading-relaxed text-[var(--ink-soft)]">
-						You're in. Send this one-time link to your person so they can join and pick their own name.
-						It's valid for 24 hours.
+						Send this one-time link to your person so they can join. Valid for 24 hours.
 					</p>
 				</div>
 			</div>
@@ -619,18 +626,14 @@
 							<Icon name="share" size={15} /> Share…
 						</button>
 					</div>
-					<p class="mt-2 text-[11px] text-[var(--ink-soft)]">
-						Shown only once. Lost it or it expired? Make a new link below — the newest link replaces the
-						old one.
-					</p>
+					<p class="mt-2 text-[11px] text-[var(--ink-soft)]">Shown only once.</p>
 				</div>
 			{:else if activeServerInvite}
 				<div
 					class="mt-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-3.5 py-3 text-xs leading-relaxed text-[var(--ink-soft)]"
 				>
-					<span class="font-semibold text-[var(--ink)]">A link is already active</span> — it expires
-					{inviteExpiryLabel(activeServerInvite.expiresAt)}. A link can only be shown once, so if you need
-					to send it again, make a new one below.
+					<span class="font-semibold text-[var(--ink)]">A link is already active</span> — expires
+					{inviteExpiryLabel(activeServerInvite.expiresAt)}. Make a new link below to send it again.
 				</div>
 			{/if}
 
@@ -792,7 +795,6 @@
 	<section class="mt-7" aria-labelledby="send-heading">
 		<div class="flex items-end justify-between gap-2">
 			<h2 id="send-heading" class="text-[24px] leading-none">Send something</h2>
-			<span class="text-xs text-[var(--ink-soft)]">pick your weapon</span>
 		</div>
 		<div class="mt-3 grid grid-cols-2 gap-2.5">
 			{#each sendTiles as tile (tile.id)}
@@ -831,13 +833,9 @@
 				</button>
 			{/if}
 		</div>
-		<p class="mt-2 text-sm text-[var(--ink-soft)]">
-			{#if offlineMode}
-				Saved messages — reconnect to sync.
-			{:else}
-				Everything you two send each other lands here.
-			{/if}
-		</p>
+		{#if offlineMode}
+			<p class="mt-2 text-sm text-[var(--ink-soft)]">Saved messages — reconnect to sync.</p>
+		{/if}
 
 		<div class="mt-3">
 			{#if initialLoading}
@@ -856,9 +854,6 @@
 				<div class="card-pop flex flex-col items-center px-6 py-8 text-center">
 					<Pip size={116} pose="sleepy" />
 					<h3 class="mt-2 text-[22px] leading-tight">Nothing here yet</h3>
-					<p class="mt-1 max-w-[260px] text-sm leading-relaxed text-[var(--ink-soft)]">
-						Send the first note — quiet, loud, a picture or a doodle — and it will show up here.
-					</p>
 				</div>
 			{:else}
 				{#each messages as message, index (message.seq)}
@@ -885,7 +880,6 @@
 		</div>
 	</section>
 
-	<p class="mt-8 text-center text-xs text-[var(--ink-soft)]">made for two · self-hosted with love</p>
 </main>
 
 <Sheet open={detail !== null} title="Message" onclose={closeDetail}>

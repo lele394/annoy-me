@@ -2,7 +2,7 @@
 
 export type Role = 'owner' | 'partner';
 export type Platform = 'ios' | 'android' | 'other';
-export type MessageKind = 'silent' | 'notify' | 'picture' | 'drawing';
+export type MessageKind = 'silent' | 'notify' | 'picture' | 'drawing' | 'voice';
 export type AppState = 'foreground' | 'background';
 /** `person` = invite to join as this person (allowed once ever); `device` = add a device to an existing account. */
 export type InviteKind = 'person' | 'device';
@@ -83,9 +83,12 @@ export interface MessageMedia {
 	fullUrl: string;
 	/**
 	 * Stored original: the good-quality JPEG kept on the server for pictures (legacy rows: WebP),
-	 * or the original video file. Used by "Save image" / "Save video".
+	 * the original video file, or the original voice recording. Used by "Save image" / "Save video"
+	 * / "Save voice message".
 	 */
 	originalUrl: string;
+	/** Voice recordings only: length of the recording in milliseconds (null for pictures/videos). */
+	durationMs: number | null;
 }
 
 export type PhotoLocationSource = 'exif' | 'device';

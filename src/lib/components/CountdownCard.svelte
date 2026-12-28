@@ -202,8 +202,7 @@
 	<section class="card-pop mt-5 overflow-hidden" aria-labelledby="countdown-heading">
 		<div class="flex items-start justify-between gap-3 px-5 pt-4">
 			<div class="min-w-0">
-				<p class="eyebrow">countdown · until we see each other again</p>
-				<h2 id="countdown-heading" class="mt-0.5 break-words font-display text-[20px] leading-tight">
+				<h2 id="countdown-heading" class="break-words font-display text-[20px] leading-tight">
 					{countdown.label || 'Until we see each other again'}
 				</h2>
 			</div>
@@ -222,7 +221,7 @@
 				>
 					<p class="font-display text-[24px] leading-tight">It's time! 🎉</p>
 					<p class="mt-1 text-sm leading-relaxed text-[var(--ink-soft)]">
-						You made it to {formatTargetDateTime(countdown.targetAt)}. Hope it's a good one.
+						{formatTargetDateTime(countdown.targetAt)}
 					</p>
 				</div>
 			{:else}
@@ -282,9 +281,6 @@
 				<p id="countdown-empty-heading" class="font-display text-[17px] leading-tight">
 					When do you see each other again?
 				</p>
-				<p class="text-xs leading-snug text-[var(--ink-soft)]">
-					Set a shared countdown — you'll both see it here.
-				</p>
 			</div>
 			<button type="button" class="btn btn-sm btn-primary shrink-0" onclick={openNew}>Set</button>
 		</div>
@@ -293,12 +289,7 @@
 
 <Sheet open={sheetOpen} title={wasEditing ? 'Edit countdown' : 'Set a countdown'} onclose={closeSheet}>
 	<form onsubmit={submit}>
-		<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-			Counts down to the moment you see each other again. You both see the same countdown, and either of you can
-			change or clear it.
-		</p>
-
-		<label class="field-label mt-4" for="countdown-label">Label (optional)</label>
+		<label class="field-label" for="countdown-label">Label (optional)</label>
 		<input
 			id="countdown-label"
 			class="input"
@@ -377,10 +368,6 @@
 					</button>
 				{/each}
 			</div>
-			<p class="mt-2 text-xs leading-snug text-[var(--ink-soft)]">
-				Minutes and hours are exact durations. Days, weeks and months follow the calendar: 1 month from 31 Jan
-				lands on 28 Feb (29 Feb in a leap year), and a day keeps the same time on the clock.
-			</p>
 		{:else}
 			<label class="field-label mt-3" for="countdown-date">Date and time (your time)</label>
 			<input

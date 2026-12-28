@@ -189,9 +189,9 @@
 		<p class="text-sm text-[var(--ink-soft)]">
 			{#if loaded}
 				<span class="font-display font-semibold text-[var(--ink)]">{notes.length}</span>
-				{notes.length === 1 ? 'note' : 'notes'} · encrypted end-to-end
+				{notes.length === 1 ? 'note' : 'notes'}
 			{:else}
-				Decrypting on this device…
+				Decrypting…
 			{/if}
 		</p>
 		<button type="button" class="btn btn-sm btn-coral shrink-0" onclick={openNew}>
@@ -222,10 +222,6 @@
 		<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
 			<Pip size={104} pose="happy" soft />
 			<h2 class="mt-2 text-[22px] leading-tight">No notes yet</h2>
-			<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-				Write the first note for the two of you. It's encrypted on this device before it's saved — the server
-				only holds ciphertext, and nothing here sends a notification.
-			</p>
 			<button type="button" class="btn btn-primary mt-4" onclick={openNew}>
 				<Icon name="note" size={18} /> New note
 			</button>
@@ -289,11 +285,7 @@
 <!-- Note editor -->
 <Sheet open={editorOpen} title={editingId ? 'Edit Spicy note' : 'New Spicy note'} onclose={closeEditor}>
 	<form onsubmit={saveNote}>
-		<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-			Encrypted on this device before it's saved. Either of you can read, edit or delete it — and nothing here
-			sends a notification.
-		</p>
-		<label class="field-label mt-4" for="spicy-note-text">Note</label>
+		<label class="field-label" for="spicy-note-text">Note</label>
 		<textarea
 			id="spicy-note-text"
 			class="input textarea !min-h-[170px]"
@@ -306,10 +298,9 @@
 			}}
 			disabled={saving}
 		></textarea>
-		<div class="mt-1.5 flex items-center justify-between gap-2 text-xs text-[var(--ink-soft)]">
-			<span>Only the two of you can read it.</span>
-			<span class="tabular-nums">{draft.length}/{LIMITS.spicyNotePlainMax}</span>
-		</div>
+		<p class="mt-1.5 text-right text-xs tabular-nums text-[var(--ink-soft)]">
+			{draft.length}/{LIMITS.spicyNotePlainMax}
+		</p>
 		{#if formError}
 			<p
 				class="mt-3 rounded-[16px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-2.5 text-sm font-medium"

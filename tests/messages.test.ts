@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { config } from '../src/lib/server/config.ts';
 import { db } from '../src/lib/server/db/index.ts';
 import { ApiError } from '../src/lib/server/http.ts';
+import { MessageKindSchema } from '../src/lib/shared/schemas.ts';
 import { authFor, makeClientId, seedPair } from './helpers.ts';
 
 let messages: typeof import('../src/lib/server/services/messages.ts');
@@ -683,5 +684,112 @@ describe('interaction retention (last N interactions, images saved forever)', ()
 		} finally {
 			cfg.messageRetentionCount = previous;
 		}
+	});
+});
+
+describe('voice messages', () => {
+	function fakeWebm(extra = 0): Buffer {
+		return Buffer.concat([
+			Buffer.from([0x1a, 0x45, 0xdf, 0xa3]),
+			Buffer.alloc(16, 1),
+			Buffer.from('webm'),
+			Buffer.alloc(16 + extra, 2)
+		]);
+	}
+
+	it('attaches an audio recording as a voice message, not as a picture or in history/likes', async () => {
+		const partner = authFor('partner');
+		const owner = authFor('owner');
+		const recording = await media.createVoiceMediaFromUpload(fakeWebm(32), 4200, partner.user.id);
+		expect(recording.mime).toBe('audio/webm');
+		expect(recording.durationMs).toBe(4200);
+
+		// Requires audio media…
+		expectApiError(
+			() => messages.createMessage(partner, { clientId: makeClientId(), kind: 'voice' }),
+			400,
+			'validation_error'
+		);
+		// …and refuses an image uploaded as a voice message.
+		const image = await media.createMediaFromUpload(await tinyPng(), partner.user.id);
+		expectApiError(
+			() => messages.createMessage(partner, { clientId: makeClientId(), kind: 'voice', mediaId: image.id }),
+			400,
+			'validation_error'
+		);
+		// Audio media cannot masquerade as a picture or drawing either.
+		for (const kind of ['picture', 'drawing'] as const) {
+			expectApiError(
+				() => messages.createMessage(partner, { clientId: makeClientId(), kind, mediaId: recording.id }),
+				400,
+				'validation_error'
+			);
+		}
+
+		const created = messages.createMessage(partner, {
+			clientId: makeClientId(),
+			kind: 'voice',
+			mediaId: recording.id,
+			preview: true
+		});
+		expect(created.replayed).toBe(false);
+		expect(created.message).toMatchObject({
+			sender: 'partner',
+			kind: 'voice',
+			body: null,
+			preview: true,
+			media: { id: recording.id, mime: 'audio/webm', durationMs: 4200 },
+			location: null,
+			readAt: null
+		});
+		expect(created.message.favorite).toBe(false);
+		expect(created.message.likes).toEqual({ owner: false, partner: false });
+
+		// The same recording can only be attached once.
+		expectApiError(
+			() => messages.createMessage(partner, { clientId: makeClientId(), kind: 'voice', mediaId: recording.id }),
+			409,
+			'conflict'
+		);
+
+		// Voice messages are part of the shared thread and push, but stay out of photo history and likes.
+		const ownerPage = messages.listMessages(owner, { limit: 100 });
+		expect(ownerPage.messages.some((m) => m.seq === created.message.seq && m.kind === 'voice')).toBe(true);
+		const history = messages.listPhotoHistory({ limit: 100 });
+		expect(history.photos.some((p) => p.seq === created.message.seq)).toBe(false);
+		expectApiError(() => messages.setMessageFavorite(owner, created.message.seq, true), 400, 'validation_error');
+
+		// Location is rejected on voice messages.
+		expectApiError(
+			() =>
+				messages.createMessage(owner, {
+					clientId: makeClientId(),
+					kind: 'voice',
+					mediaId: recording.id,
+					location: { lat: 1, lon: 2, source: 'device' }
+				}),
+			400,
+			'validation_error'
+		);
+
+		// The schema accepts the new kind.
+		expect(MessageKindSchema.safeParse('voice').success).toBe(true);
+		expect(MessageKindSchema.safeParse('video').success).toBe(false);
+	});
+
+	it('keeps voice messages when old text interactions are pruned', async () => {
+		const partner = authFor('partner');
+		const recording = await media.createVoiceMediaFromUpload(fakeWebm(48), 2000, partner.user.id);
+		const voice = messages.createMessage(partner, {
+			clientId: makeClientId(),
+			kind: 'voice',
+			mediaId: recording.id
+		}).message;
+		for (let i = 0; i < 3; i += 1) {
+			messages.createMessage(partner, { clientId: makeClientId(), kind: 'notify', body: `old ${i}` });
+		}
+		messages.pruneOldInteractions(db(), 1);
+		expect(messages.getMessageFor(partner, voice.seq)?.kind).toBe('voice');
+		expect(fs.existsSync(media.mediaFilePath(media.getMediaRow(recording.id)!, 'full'))).toBe(true);
 	});
 });

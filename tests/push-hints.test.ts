@@ -61,6 +61,15 @@ describe('buildMessageHint', () => {
 		).toBe('my masterpiece');
 	});
 
+	it('handles voice messages', () => {
+		expect(
+			buildMessageHint({ seq: 4, kind: 'voice', body: null, preview: true }, 'Sam').body
+		).toBe('🎤 Sent you a voice message');
+		expect(
+			buildMessageHint({ seq: 4, kind: 'voice', body: null, preview: false }, 'Sam')
+		).toMatchObject({ kind: 'voice', title: 'Sam', tag: 'msg-4', url: '/?m=4' });
+	});
+
 	it('clips long text to at most 180 characters', () => {
 		const long = 'a'.repeat(500);
 		const hint = buildMessageHint({ seq: 9, kind: 'notify', body: long, preview: true }, 'Sam');

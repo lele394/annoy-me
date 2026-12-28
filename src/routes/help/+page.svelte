@@ -34,17 +34,13 @@
 </svelte:head>
 
 <main class="screen page-pad pb-16">
-	<div class="flex items-center justify-between pt-2">
+	<div class="flex items-center pt-2">
 		<a class="btn btn-sm btn-quiet -ml-2" href="/"><Icon name="chevron-left" size={18} /> Back</a>
-		<span class="pill pill-soft">help</span>
 	</div>
 
 	<div class="mt-3 flex flex-col items-center text-center">
 		<Pip size={104} pose="wink" />
 		<h1 class="mt-2 text-[30px] leading-tight">Installing &amp; notifications</h1>
-		<p class="mt-2 max-w-[330px] text-sm leading-relaxed text-[var(--ink-soft)]">
-			Annoy Me is a Progressive Web App — a website that installs like an app. No App Store, no accounts.
-		</p>
 	</div>
 
 	<!-- platform tabs -->
@@ -163,8 +159,7 @@
 		</dl>
 	</section>
 
-	<div class="mt-6 flex flex-col items-center gap-2">
+	<div class="mt-6 flex flex-col items-center">
 		<a class="btn btn-primary" href="/"><Icon name="heart" size={18} /> Take me to the app</a>
-		<p class="text-xs text-[var(--ink-soft)]">Still stuck? Check the server logs (or ask whoever runs the server).</p>
 	</div>
 </main>

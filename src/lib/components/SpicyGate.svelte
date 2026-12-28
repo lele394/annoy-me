@@ -179,14 +179,12 @@
 				<Icon name="lock" size={22} />
 			</span>
 			<div class="min-w-0">
-				<p class="eyebrow">secure context needed</p>
-				<h2 id="spicy-https-heading" class="mt-0.5 font-display text-[22px] leading-tight">Spicy needs HTTPS</h2>
+				<h2 id="spicy-https-heading" class="font-display text-[22px] leading-tight">Spicy needs HTTPS</h2>
 			</div>
 		</div>
 		<p class="mt-3 text-sm leading-relaxed text-[var(--ink-soft)]">
-			Encryption runs in your browser with the Web Crypto API, which only works over
-			<span class="font-semibold text-[var(--ink)]">https://</span> (or localhost). Open the app from its HTTPS
-			address to unlock Spicy here.
+			Open the app from its <span class="font-semibold text-[var(--ink)]">https://</span> address (or localhost) to
+			unlock Spicy here.
 		</p>
 	</section>
 {:else if spicy.keyLoading && !spicy.keyInfo}
@@ -218,15 +216,13 @@
 					<Icon name="flame" size={22} />
 				</span>
 				<div class="min-w-0">
-					<p class="eyebrow">not set up yet</p>
-					<h2 id="spicy-setup-heading" class="mt-0.5 font-display text-[22px] leading-tight">
+					<h2 id="spicy-setup-heading" class="font-display text-[22px] leading-tight">
 						Spicy isn't set up yet
 					</h2>
 				</div>
 			</div>
 			<p class="mt-3 text-sm leading-relaxed text-[var(--ink-soft)]">
-				First set a master password in <span class="font-semibold text-[var(--ink)]">Settings → Spicy</span>. It derives
-				the encryption keys on your devices — the server never sees it and only stores ciphertext.
+				Set a master password in <span class="font-semibold text-[var(--ink)]">Settings → Spicy</span> first.
 			</p>
 			<a class="btn btn-primary btn-block mt-4" href="/settings">
 				<Icon name="key" size={18} /> Open Settings → Spicy
@@ -250,11 +246,9 @@
 		</div>
 		<p class="mt-3 text-sm leading-relaxed text-[var(--ink-soft)]">
 			{#if chooseStep === 'new'}
-				Tap a new 6-digit code below — it's checked the moment the 6th digit goes in, so no keyboard pops up.
-				This code unlocks Spicy on this device; it never leaves the device. The master password is the way back if
-				you forget it.
+				Tap a new 6-digit code for this device.
 			{:else}
-				Tap the same 6 digits again to confirm the code for this device.
+				Tap the same 6 digits again to confirm.
 			{/if}
 		</p>
 		<SpicyKeypad disabled={busy} clearSignal={chooseReset} oncomplete={submitChoose} />
@@ -325,8 +319,8 @@
 		</div>
 		<p class="mt-3 text-sm leading-relaxed text-[var(--ink-soft)]">
 			{spicy.deviceCache
-				? 'Enter the master password to unlock. You will then choose a new 6-digit code for this device.'
-				: 'Enter the master password you set in Settings. It unwraps the key that decrypts your Spicy photos and notes on this device — then you pick a 6-digit code for quick unlocking.'}
+				? 'Enter your master password, then choose a new 6-digit code for this device.'
+				: 'Enter your master password, then choose a 6-digit code for this device.'}
 		</p>
 		<form class="mt-4" onsubmit={submitMaster} autocomplete="off">
 			<label class="field-label" for="spicy-master-password">Master password</label>
@@ -361,10 +355,6 @@
 			<button type="button" class="btn btn-quiet btn-block mt-2" disabled={busy} onclick={switchToCode}>
 				Use the 6-digit code instead
 			</button>
-		{:else}
-			<p class="mt-3 text-center text-xs leading-relaxed text-[var(--ink-soft)]">
-				It's the same master password as on your other devices — set in Settings → Spicy.
-			</p>
 		{/if}
 	</section>
 {/if}

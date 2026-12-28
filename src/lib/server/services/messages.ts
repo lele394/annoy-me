@@ -20,6 +20,8 @@ const DRAWING_ENABLED = true;
 
 /** Message kinds that are images (saved with media): kept forever, never counted by the interaction retention. */
 export const IMAGE_KINDS: readonly MessageKind[] = ['picture', 'drawing'];
+/** Voice messages (audio recordings) are media messages too — kept forever like pictures/drawings. */
+export const VOICE_KINDS: readonly MessageKind[] = ['voice'];
 /** Message kinds that are plain interactions (quiet notes + notifications): capped by MESSAGE_RETENTION_COUNT. */
 export const TEXT_KINDS: readonly MessageKind[] = ['silent', 'notify'];
 
@@ -211,7 +213,8 @@ function validateMessageInput(auth: AuthContext, input: CreateMessageInput) {
 	}
 	const trimmedBody = (input.body ?? '').trim();
 	const mediaId = input.mediaId ?? null;
-	const kindNoun = input.kind === 'drawing' ? 'drawing' : 'picture';
+	const kindNoun =
+		input.kind === 'drawing' ? 'drawing' : input.kind === 'voice' ? 'voice message' : 'picture';
 
 	let location: PhotoLocation | null = null;
 	if (input.location) {
@@ -245,7 +248,7 @@ function validateMessageInput(auth: AuthContext, input: CreateMessageInput) {
 		};
 	}
 
-	// picture / drawing
+	// picture / drawing / voice
 	if (!mediaId) {
 		throw new ApiError(400, 'validation_error', `A ${kindNoun} is required for this message.`);
 	}
@@ -264,8 +267,21 @@ function validateMessageInput(auth: AuthContext, input: CreateMessageInput) {
 			`The ${kindNoun} could not be found. Try uploading it again.`
 		);
 	}
-	if (media.mime.startsWith('video/')) {
-		throw new ApiError(400, 'validation_error', `A ${kindNoun} must be an image — videos can only be added to trips.`);
+	if (input.kind === 'voice') {
+		if (!media.mime.startsWith('audio/')) {
+			throw new ApiError(400, 'validation_error', 'A voice message must be an audio recording.');
+		}
+	} else {
+		if (media.mime.startsWith('audio/')) {
+			throw new ApiError(
+				400,
+				'validation_error',
+				`A ${kindNoun} must be an image — voice recordings can only be sent as voice messages.`
+			);
+		}
+		if (media.mime.startsWith('video/')) {
+			throw new ApiError(400, 'validation_error', `A ${kindNoun} must be an image — videos can only be added to trips.`);
+		}
 	}
 	const attached = db()
 		.prepare('SELECT seq FROM messages WHERE media_id = ?')

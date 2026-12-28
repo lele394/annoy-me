@@ -596,9 +596,9 @@
 		<p class="text-sm text-[var(--ink-soft)]">
 			{#if itemsLoaded}
 				<span class="font-display font-semibold text-[var(--ink)]">{items.length}{hasMore ? '+' : ''}</span>
-				{items.length === 1 ? 'photo' : 'photos'} · encrypted end-to-end
+				{items.length === 1 ? 'photo' : 'photos'}
 			{:else}
-				Decrypting on this device…
+				Decrypting…
 			{/if}
 		</p>
 		<button type="button" class="btn btn-sm btn-coral shrink-0" onclick={openAdd}>
@@ -682,15 +682,6 @@
 						Nothing liked by {otherName} yet
 					{/if}
 				</h2>
-				<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-					{#if activeLikeFilter === 'both'}
-						Flame a Spicy photo you both like and it will show up here.
-					{:else if activeLikeFilter === 'me'}
-						Tap Like on a Spicy photo and it will show up here.
-					{:else}
-						When {otherName} taps Like on a Spicy photo, it will show up here.
-					{/if}
-				</p>
 				<button type="button" class="btn mt-4" onclick={clearLikeFilters}>
 					<Icon name="chevron-left" size={16} /> Show all photos
 				</button>
@@ -699,10 +690,6 @@
 			<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
 				<Pip size={104} pose="wink" soft />
 				<h2 class="mt-2 text-[22px] leading-tight">No Spicy photos yet</h2>
-				<p class="mt-1 max-w-[280px] text-sm leading-relaxed text-[var(--ink-soft)]">
-					Add photos for a private wall of your own. They're re-encoded and encrypted on this device before
-					upload — the server only ever holds ciphertext, and nothing here sends a notification.
-				</p>
 				<button type="button" class="btn btn-primary mt-4" onclick={openAdd}>
 					<Icon name="plus" size={18} /> Add photos
 				</button>
@@ -933,9 +920,6 @@
 					<Icon name="trash" size={16} /> {deleting ? 'Deleting…' : 'Delete'}
 				</button>
 			</div>
-			<p class="text-xs leading-relaxed text-[var(--ink-soft)]">
-				Decrypted only on this device. Either of you can delete it for both; nothing in Spicy sends a notification.
-			</p>
 		</div>
 	{/if}
 </Sheet>
@@ -962,13 +946,8 @@
 		aria-hidden="true"
 		onchange={onAddPicked}
 	/>
-	<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-		Photos are re-encoded on this device (location and metadata stripped), encrypted with your key and
-		uploaded as ciphertext. The server can't see them — and nothing here sends a notification.
-	</p>
-
 	{#if pending.length === 0}
-		<div class="mt-4 grid grid-cols-2 gap-2">
+		<div class="grid grid-cols-2 gap-2">
 			<button type="button" class="btn" onclick={() => addFileInput?.click()}>
 				<Icon name="image" size={18} /> Choose photos
 			</button>

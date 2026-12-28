@@ -5,7 +5,7 @@ import { config } from '#lib/server/config.ts';
 import { api, ApiError } from '#lib/server/http.ts';
 import { requireAuth } from '#lib/server/guards.ts';
 import { getImageDerivative, getMediaRow, mediaFilePath } from '#lib/server/services/media.ts';
-import { isVideoMime, parseByteRange } from '#lib/shared/media.ts';
+import { isAudioMime, isVideoMime, parseByteRange } from '#lib/shared/media.ts';
 import { derivativeCacheKey } from '#lib/shared/media-cache.ts';
 
 type Variant = 'thumb' | 'full' | 'original';
@@ -41,9 +41,10 @@ async function readStored(file: string, contentType: string, etag: string): Prom
  *  - `variant=thumb` (default for tiles): stored WebP thumbnail (480 px); for videos the poster;
  *  - default (`full`): pictures → WebP derivative (long edge ≤ MEDIA_DERIVATIVE_MAX_EDGE, default
  *    1200 px) built on the fly from the stored JPEG and served from the derivative cache once it
- *    is hot; videos → the original video stream with HTTP Range support;
+ *    is hot; videos and voice recordings → the original file streamed with HTTP Range support;
  *  - `variant=original`: the stored original (good-quality JPEG for new pictures, legacy WebP for
- *    older ones, the original file for videos) — used by "Save image" / "Save video".
+ *    older ones, the original file for videos and voice recordings) — used by "Save image" /
+ *    "Save video" / "Save voice message".
  */
 export const GET = api(async (event) => {
 	requireAuth(event);
@@ -52,10 +53,14 @@ export const GET = api(async (event) => {
 	if (!row) throw new ApiError(404, 'not_found', 'Media not found.');
 	const variant = parseVariant(event.url.searchParams.get('variant'));
 
-	// Videos: stream the original file with byte-range support (Safari needs 206 responses to
-	// play and seek). `variant=thumb` is the WebP poster frame below.
-	if (isVideoMime(row.mime) && variant !== 'thumb') {
-		const etag = `"${row.sha256.slice(0, 20)}-video"`;
+	if (isAudioMime(row.mime) && variant === 'thumb') {
+		throw new ApiError(404, 'not_found', 'Media not found.');
+	}
+
+	// Videos and voice recordings: stream the original file with byte-range support (Safari needs
+	// 206 responses to play and seek audio/video). `variant=thumb` is the WebP poster frame below.
+	if ((isVideoMime(row.mime) || isAudioMime(row.mime)) && variant !== 'thumb') {
+		const etag = `"${row.sha256.slice(0, 20)}-${isAudioMime(row.mime) ? 'audio' : 'video'}"`;
 		const cacheHeaders = { etag, 'cache-control': 'private, max-age=86400, immutable' };
 		let size: number;
 		try {
