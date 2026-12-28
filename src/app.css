@@ -571,7 +571,9 @@
 	   room for the dock. */
 	.chat-page {
 		padding-top: 0;
-		padding-bottom: calc(122px + env(safe-area-inset-bottom));
+		/* Matches the composer's sticky bottom offset: snug above the dock (12px gap) with no jump
+		   between the docked (short history) and scrolled-to-bottom positions. */
+		padding-bottom: calc(92px + env(safe-area-inset-bottom));
 	}
 	.chat-top-banner {
 		padding-top: calc(10px + env(safe-area-inset-top));
@@ -584,6 +586,23 @@
 	}
 	.chat-list {
 		overflow-anchor: none;
+	}
+
+	/* Fixed scrim behind the bottom chrome (composer z-20, dock z-40) and above the bubbles, so
+	   messages scrolling under the input/dock fade into the paper instead of leaking around them. */
+	.chat-bottom-blocker {
+		position: fixed;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		height: calc(122px + env(safe-area-inset-bottom));
+		z-index: 15;
+		background: linear-gradient(
+			to bottom,
+			transparent 0,
+			var(--paper) 26px,
+			var(--paper) 100%
+		);
 	}
 
 	/* Chat composer: auto-growing textarea (JS sets height; caps around 20+ lines then scrolls). */

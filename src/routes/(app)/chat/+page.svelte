@@ -26,7 +26,7 @@
 	<title>Chat · Annoy Me</title>
 </svelte:head>
 
-<main class="screen chat-page {spicy.unlocked ? '' : 'flex min-h-dvh flex-col'}">
+<main class="screen chat-page flex min-h-dvh flex-col">
 	<!-- Sticky top banner (classic chat header): partner avatar/name + contextual status line + lock. -->
 	<header
 		class="chat-top-banner sticky top-0 z-30 -mx-5 mb-1 border-b-2 border-dashed border-[var(--hairline)] bg-[var(--paper)]/95 px-5 pb-2.5 backdrop-blur"

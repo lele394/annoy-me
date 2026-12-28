@@ -1213,8 +1213,8 @@
 	});
 </script>
 
-<div class="chat-panel">
-	<div bind:this={listEl} class="chat-list" data-chat-list>
+<div class="chat-panel flex flex-1 flex-col">
+	<div bind:this={listEl} class="chat-list flex-1" data-chat-list>
 		{#if loadingInitial}
 			<div class="mt-4 space-y-3" aria-hidden="true">
 				<div class="skeleton h-14 w-2/3 !rounded-[20px]"></div>
@@ -1467,10 +1467,14 @@
 		{/if}
 	</div>
 
-	<!-- Composer: sticky above the bottom nav; textarea auto-grows up to ~42dvh then scrolls. -->
+	<!-- Bottom view blocker: sits above the messages (z-15) but below the composer (z-20) and the
+	     dock (z-40), so bubbles scrolling down fade out and never show through under the chrome. -->
+	<div class="chat-bottom-blocker" aria-hidden="true"></div>
+
+	<!-- Composer: docked above the bottom nav (or sticky while scrolling); textarea auto-grows. -->
 	<div
 		bind:this={composerEl}
-		class="chat-composer sticky bottom-[calc(86px+env(safe-area-inset-bottom))] z-20 mt-3"
+		class="chat-composer sticky bottom-[calc(92px+env(safe-area-inset-bottom))] z-20 mt-3 shrink-0"
 	>
 		<div class="rounded-[24px] border-2 border-[var(--pop-border)] bg-[var(--card)] p-2.5 shadow-[3px_3px_0_0_var(--pop-shadow)]">
 			{#if hasNewer && !sending && !recording && !voiceBlob}
@@ -1630,19 +1634,40 @@
 					</div>
 				{/if}
 
-				<textarea
-					bind:this={textareaEl}
-					id="chat-input"
-					rows="1"
-					class="chat-input block w-full resize-none border-0 bg-transparent px-1.5 py-2 text-[16px] leading-relaxed text-[var(--ink)] placeholder:text-[var(--ink-soft)] focus:outline-none disabled:opacity-60"
-					placeholder="Message…"
-					maxlength={MAX_TEXT}
-					value={draft}
-					oninput={onDraftInput}
-					onkeydown={onInputKeydown}
-					disabled={sending}
-					aria-label="Message"
-				></textarea>
+				<!-- Input + compact icon-only send button on one row, so Send stays visible next to
+				     the field when a mobile keyboard covers the toolbar below. -->
+				<div class="flex items-end gap-1.5">
+					<textarea
+						bind:this={textareaEl}
+						id="chat-input"
+						rows="1"
+						class="chat-input block min-w-0 flex-1 resize-none border-0 bg-transparent px-1.5 py-2 text-[16px] leading-relaxed text-[var(--ink)] placeholder:text-[var(--ink-soft)] focus:outline-none disabled:opacity-60"
+						placeholder="Message…"
+						maxlength={MAX_TEXT}
+						value={draft}
+						oninput={onDraftInput}
+						onkeydown={onInputKeydown}
+						disabled={sending}
+						aria-label="Message"
+					></textarea>
+					<button
+						type="button"
+						class="btn btn-primary !h-11 !min-h-[44px] !w-11 shrink-0 !rounded-[14px] !p-0"
+						disabled={!canSend || sending}
+						aria-label="Send message"
+						title="Send"
+						onclick={() => void sendMessage()}
+					>
+						{#if sending}
+							<span
+								class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+								aria-hidden="true"
+							></span>
+						{:else}
+							<Icon name="send" size={18} />
+						{/if}
+					</button>
+				</div>
 				<div class="mt-1 flex items-center justify-between gap-2">
 					<div class="flex items-center gap-0.5">
 						<button
@@ -1670,23 +1695,6 @@
 							</span>
 						{/if}
 					</div>
-					<button
-						type="button"
-						class="btn btn-primary btn-sm !min-h-[40px] !px-4"
-						disabled={!canSend || sending}
-						aria-label="Send message"
-						onclick={() => void sendMessage()}
-					>
-						{#if sending}
-							<span
-								class="inline-block h-3.5 w-3.5 animate-spin rounded-full border-[3px] border-current border-t-transparent"
-								aria-hidden="true"
-							></span>
-						{:else}
-							<Icon name="send" size={16} />
-						{/if}
-						Send
-					</button>
 				</div>
 			{/if}
 
