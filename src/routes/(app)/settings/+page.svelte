@@ -19,7 +19,9 @@
 		resolveAccentColor
 	} from '#lib/shared/accents.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
+	import { complementaryInk, contrastInk } from '#lib/shared/hls.ts';
 	import { APP_BUILD, formatBuild } from '#lib/shared/version.ts';
+	import ColorPicker from '#lib/components/ColorPicker.svelte';
 	import E2ESettingsCard from '#lib/components/E2ESettingsCard.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Pip from '#lib/components/Pip.svelte';
@@ -76,8 +78,11 @@
 	let timelineStepValue = $derived(me?.config.timelineStep ?? LIMITS.timelineStepDefault);
 	let timelineWindowInput = $state('50');
 	let timelineStepInput = $state('25');
-	/** Colour picker draft ("#rrggbb") — saved when a preset is tapped or the custom form is submitted. */
+	/** Colour picker draft ("#rrggbb") — the saved accent, or the colour last chosen in the picker. */
 	let accentInput = $state('#6b9bff');
+	/** Custom colour picker sheet (HLS circle + luminance slider) + its live draft. */
+	let accentPickerOpen = $state(false);
+	let accentDraft = $state('#6b9bff');
 
 	// ---- sharing (own settings, both people)
 	let sharing = $state<SharingSettings | null>(null);
@@ -547,17 +552,17 @@
 		}
 	}
 
-	/** Save the person's accent colour (preset tap or custom form). */
-	async function saveAccent(next: string) {
-		if (savingAccent || !me) return;
+	/** Save the person's accent colour (preset tap or the custom colour picker sheet). */
+	async function saveAccent(next: string): Promise<boolean> {
+		if (savingAccent || !me) return false;
 		const normalized = normalizeAccentColor(next);
 		if (!normalized) {
 			toasts.show('Pick a colour like #6b9bff.', 'error');
-			return;
+			return false;
 		}
 		if (normalized === me.user.accentColor) {
 			accentInput = normalized;
-			return;
+			return true;
 		}
 		savingAccent = true;
 		try {
@@ -566,17 +571,33 @@
 			});
 			session.setMe({ ...me, user: res.user, config: res.config });
 			accentInput = res.user.accentColor;
+			accentDraft = res.user.accentColor;
 			toasts.show('Your color was saved', 'success');
+			return true;
 		} catch (err) {
 			toasts.show(errorMessage(err, "Couldn't save your color."), 'error');
+			return false;
 		} finally {
 			savingAccent = false;
 		}
 	}
 
-	async function saveCustomAccent(event: SubmitEvent) {
-		event.preventDefault();
-		await saveAccent(accentInput);
+	/** Open the custom colour picker sheet at the currently saved accent colour. */
+	function openAccentPicker(): void {
+		if (savingAccent) return;
+		accentDraft = resolveAccentColor(myRole, me?.user.accentColor);
+		accentPickerOpen = true;
+	}
+
+	function closeAccentPicker(): void {
+		if (savingAccent) return;
+		accentPickerOpen = false;
+	}
+
+	/** Sheet primary action: save the picked custom colour (closes only when the save succeeded). */
+	async function savePickedAccent(): Promise<void> {
+		const ok = await saveAccent(accentDraft);
+		if (ok) accentPickerOpen = false;
 	}
 
 	async function signOut() {
@@ -1045,29 +1066,33 @@
 					</button>
 				{/each}
 			</div>
-			<form class="mt-3 flex items-end gap-2" onsubmit={saveCustomAccent}>
-				<div class="min-w-0 flex-1">
-					<label class="field-label" for="accent-color">Custom color</label>
-					<div class="flex items-center gap-2">
-						<input
-							id="accent-color"
-							class="h-[50px] w-[58px] shrink-0 cursor-pointer rounded-[16px] border-2 border-[var(--field-border)] bg-[var(--card)] p-1 shadow-[2px_2px_0_0_color-mix(in_srgb,var(--pop-shadow)_35%,transparent)]"
-							type="color"
-							value={accentInput}
-							oninput={(event) => (accentInput = event.currentTarget.value)}
-							disabled={savingAccent}
-						/>
-						<span class="font-mono text-sm tabular-nums text-[var(--ink-soft)]">{accentInput}</span>
-					</div>
-				</div>
+			<div class="mt-3">
+				<p class="field-label">Custom color</p>
 				<button
-					type="submit"
-					class="btn"
-					disabled={savingAccent || normalizeAccentColor(accentInput) === me?.user.accentColor}
+					type="button"
+					class="flex w-full items-center gap-3 rounded-[16px] border-2 border-[var(--field-border)] bg-[var(--card)] p-2 pr-3 text-left shadow-[2px_2px_0_0_color-mix(in_srgb,var(--pop-shadow)_35%,transparent)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none disabled:cursor-not-allowed disabled:opacity-60"
+					aria-label="Custom color {accentInput}, open the color picker"
+					aria-haspopup="dialog"
+					aria-expanded={accentPickerOpen}
+					disabled={savingAccent}
+					onclick={openAccentPicker}
 				>
-					{savingAccent ? 'Saving…' : 'Save'}
+					<span
+						class="flex h-12 w-12 shrink-0 items-center justify-center rounded-[12px] border-2 border-[var(--pop-border)]"
+						style="background: {accentInput}; color: {complementaryInk(accentInput)};"
+						aria-hidden="true"
+					>
+						<Icon name="droplet" size={20} />
+					</span>
+					<span class="min-w-0 flex-1">
+						<span class="block font-display text-[15px] leading-tight">Pick a custom color</span>
+						<span class="mt-0.5 block font-mono text-xs tabular-nums text-[var(--ink-soft)]">
+							{accentInput}
+						</span>
+					</span>
+					<Icon name="chevron-right" size={18} class="shrink-0 text-[var(--ink-soft)]" />
 				</button>
-			</form>
+			</div>
 		</div>
 	</section>
 
@@ -1305,6 +1330,37 @@
 		the server admin for one).
 	</p>
 </main>
+
+<!-- Custom user color picker: HLS circle + luminance slider + selected-colour preview. Saving here
+     updates the person's accent colour directly; Cancel / Escape / Back discards the draft. -->
+<Sheet open={accentPickerOpen} title="Custom color" onclose={closeAccentPicker}>
+	<ColorPicker
+		value={accentDraft}
+		oninput={(hex) => (accentDraft = hex)}
+		disabled={savingAccent}
+	/>
+	<div class="mt-4 grid grid-cols-2 gap-2">
+		<button type="button" class="btn btn-quiet" disabled={savingAccent} onclick={closeAccentPicker}>
+			Cancel
+		</button>
+		<button
+			type="button"
+			class="btn btn-primary"
+			disabled={savingAccent || normalizeAccentColor(accentDraft) === me?.user.accentColor}
+			onclick={() => void savePickedAccent()}
+		>
+			{#if savingAccent}
+				<span
+					class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+					aria-hidden="true"
+				></span>
+			{:else}
+				<Icon name="check" size={17} />
+			{/if}
+			{savingAccent ? 'Saving…' : 'Save color'}
+		</button>
+	</div>
+</Sheet>
 
 <Sheet open={resetOpen} title="Reset this install?" onclose={() => (resetOpen = false)}>
 	<p class="text-sm leading-relaxed text-[var(--ink-soft)]">

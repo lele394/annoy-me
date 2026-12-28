@@ -372,6 +372,61 @@
 		min-height: 118px;
 	}
 
+	/* Colour picker (ColorPicker.svelte): luminance range slider in the sticker style — 44 px
+	   touch height, ink-framed gradient track, round thumb filled with the selected colour. */
+	.hls-slider {
+		-webkit-appearance: none;
+		appearance: none;
+		display: block;
+		width: 100%;
+		height: 44px;
+		margin: 0;
+		background: transparent;
+		cursor: pointer;
+	}
+	.hls-slider:disabled {
+		cursor: not-allowed;
+		opacity: 0.55;
+	}
+	.hls-slider::-webkit-slider-runnable-track {
+		height: 18px;
+		border-radius: 999px;
+		border: 2px solid var(--pop-border);
+		background: var(--hls-track, linear-gradient(to right, #000000, #888888, #ffffff));
+		box-shadow: 2px 2px 0 0 var(--pop-shadow);
+	}
+	.hls-slider::-webkit-slider-thumb {
+		-webkit-appearance: none;
+		appearance: none;
+		width: 28px;
+		height: 28px;
+		margin-top: -5px;
+		border-radius: 999px;
+		border: 3px solid #ffffff;
+		background: var(--hls-thumb, #ffffff);
+		box-shadow: 0 0 0 2px var(--pop-border), 2px 2px 0 0 var(--pop-shadow);
+		cursor: grab;
+	}
+	.hls-slider::-webkit-slider-thumb:active {
+		cursor: grabbing;
+	}
+	.hls-slider::-moz-range-track {
+		height: 18px;
+		border-radius: 999px;
+		border: 2px solid var(--pop-border);
+		background: var(--hls-track, linear-gradient(to right, #000000, #888888, #ffffff));
+		box-shadow: 2px 2px 0 0 var(--pop-shadow);
+	}
+	.hls-slider::-moz-range-thumb {
+		width: 28px;
+		height: 28px;
+		border-radius: 999px;
+		border: 3px solid #ffffff;
+		background: var(--hls-thumb, #ffffff);
+		box-shadow: 0 0 0 2px var(--pop-border), 2px 2px 0 0 var(--pop-shadow);
+		cursor: grab;
+	}
+
 	/* Masked input that is not a password field (keeps password managers from prompting). */
 	.secret-input {
 		-webkit-text-security: disc;
@@ -667,6 +722,11 @@
 		overflow: hidden;
 		background: var(--paper);
 		overscroll-behavior: contain;
+	}
+	/* The fixed studio shell is a stacking context; lift it above the dock while any Sheet (e.g. the
+	   custom colour picker) is open so the sheet backdrop and panel are never covered by the dock. */
+	html.sheet-open .draw-page {
+		z-index: 80;
 	}
 	/* Mobile keyboard open while typing a caption: hide the dock, drop the dock padding and tuck
 	   the notification-preview row away so the caption + Send sit right above the keyboard. */

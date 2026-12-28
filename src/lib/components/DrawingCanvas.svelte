@@ -8,7 +8,10 @@
 		rgbaToHex,
 		type Rgba
 	} from '#lib/shared/flood-fill.ts';
+	import { complementaryInk, contrastInk } from '#lib/shared/hls.ts';
+	import ColorPicker from './ColorPicker.svelte';
 	import Icon from './Icon.svelte';
+	import Sheet from './Sheet.svelte';
 
 	type Tool = 'pen' | 'eraser' | 'fill' | 'picker';
 	type Background = 'light' | 'dark';
@@ -73,6 +76,9 @@
 	let frameSize = $state(280);
 	/** Recently used custom colours (newest first), kept on this device. */
 	let recentColors = $state<string[]>([]);
+	/** Custom-colour picker sheet (HLS circle + luminance slider), opened from the custom swatch. */
+	let customOpen = $state(false);
+	let pickerValue = $state('#1f1b2d');
 
 	let active = false;
 	let activePointer: number | null = null;
@@ -110,14 +116,6 @@
 				? 'Press the canvas to pick a colour'
 				: 'Finger, mouse or stylus'
 	);
-
-	/** Ink or white text for a swatch fill (keeps checks / icons readable on custom colours). */
-	function textOn(hex: string): string {
-		const rgba = hexToRgba(hex);
-		if (!rgba) return WHITE;
-		const luminance = (0.299 * rgba.r + 0.587 * rgba.g + 0.114 * rgba.b) / 255;
-		return luminance > 0.62 ? INK : WHITE;
-	}
 
 	onMount(() => {
 		try {
@@ -458,18 +456,23 @@
 		chooseColor(value);
 	}
 
-	/** Live colour from the native colour well: becomes the brush colour right away. */
-	function onNativeColorInput(event: Event): void {
-		const value = normalizeHexColor((event.currentTarget as HTMLInputElement).value);
-		if (!value) return;
-		chooseColor(value);
+	function openCustomPicker(): void {
+		if (disabled) return;
+		// Start from the active custom colour; if a preset is active, start from the latest custom
+		// colour (or a bright default) so the wheel opens vivid instead of near-black on Ink.
+		pickerValue = isCustomColor ? color : (recentColors[0] ?? '#a77bff');
+		customOpen = true;
 	}
 
-	function onNativeColorChange(event: Event): void {
-		const value = normalizeHexColor((event.currentTarget as HTMLInputElement).value);
-		if (!value) return;
-		rememberCustom(value);
-		chooseColor(value);
+	function closeCustomPicker(): void {
+		customOpen = false;
+	}
+
+	/** Sheet primary action: make the picked colour the brush/custom colour and remember it. */
+	function applyCustomPicker(): void {
+		chooseColor(pickerValue);
+		rememberCustom(pickerValue);
+		customOpen = false;
 	}
 
 	function pickRecent(value: string): void {
@@ -541,7 +544,7 @@
 				<button
 					type="button"
 					class="draw-swatch flex shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform active:scale-95 disabled:opacity-50"
-					style="background: {swatch.value}; color: {textOn(swatch.value)};"
+					style="background: {swatch.value}; color: {contrastInk(swatch.value)};"
 					aria-label="{swatch.name} brush"
 					aria-pressed={selected}
 					disabled={disabled}
@@ -551,30 +554,24 @@
 				</button>
 			{/each}
 
-			<!-- Custom colour: the native colour well opens straight from this swatch. -->
-			<label
-				class="draw-swatch relative flex shrink-0 cursor-pointer items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform focus-within:outline-[3px] focus-within:outline-offset-2 focus-within:outline-[var(--focus)] active:scale-95"
+			<!-- Custom colour: opens the HLS picker sheet. The drop stays on the swatch even when a
+			     custom colour is active — coloured 180° around the hue wheel from the fill so it
+			     stays readable (with an ink/white fallback for greys). -->
+			<button
+				type="button"
+				class="draw-swatch relative flex shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform active:scale-95 disabled:opacity-50"
 				style="background: {customSelected
 					? color
-					: 'var(--card)'}; color: {customSelected ? textOn(color) : 'var(--ink-soft)'};"
+					: 'var(--card)'}; color: {customSelected ? complementaryInk(color) : 'var(--ink-soft)'};"
+				aria-label="Custom colour"
 				title="Custom colour"
+				aria-haspopup="dialog"
+				aria-expanded={customOpen}
+				disabled={disabled}
+				onclick={openCustomPicker}
 			>
-				{#if customSelected}
-					<Icon name="check" size={16} stroke={3} />
-				{:else}
-					<Icon name="droplet" size={17} />
-				{/if}
-				<input
-					type="color"
-					class="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
-					value={normalizeHexColor(color) ?? '#000000'}
-					aria-label="Custom colour"
-					title="Custom colour"
-					{disabled}
-					oninput={onNativeColorInput}
-					onchange={onNativeColorChange}
-				/>
-			</label>
+				<Icon name="droplet" size={17} />
+			</button>
 
 			{#if recentColors.length > 0}
 				<span class="h-6 w-px shrink-0 bg-[var(--hairline)]" aria-hidden="true"></span>
@@ -585,7 +582,7 @@
 				<button
 					type="button"
 					class="draw-swatch flex shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform active:scale-95 disabled:opacity-50"
-					style="background: {recent}; color: {textOn(recent)};"
+					style="background: {recent}; color: {contrastInk(recent)};"
 					aria-label="Recent colour {recent.toUpperCase()}"
 					title="Recent colour {recent.toUpperCase()}"
 					aria-pressed={selected}
@@ -667,3 +664,15 @@
 		data-draw-pick-dot
 	></div>
 {/if}
+
+<!-- Custom colour picker: HLS circle + luminance slider + selected-colour preview. Nothing changes
+     in the palette or the history until "Use colour" is pressed. -->
+<Sheet open={customOpen} title="Custom colour" onclose={closeCustomPicker}>
+	<ColorPicker value={pickerValue} oninput={(hex) => (pickerValue = hex)} disabled={disabled} />
+	<div class="mt-4 grid grid-cols-2 gap-2">
+		<button type="button" class="btn btn-quiet" onclick={closeCustomPicker}>Cancel</button>
+		<button type="button" class="btn btn-primary" onclick={applyCustomPicker}>
+			<Icon name="check" size={17} /> Use colour
+		</button>
+	</div>
+</Sheet>

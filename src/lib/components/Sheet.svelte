@@ -30,6 +30,12 @@
 		}
 	}
 
+	/** `html.sheet-open` lifts fixed shells (e.g. the Draw studio) above the nav dock while a sheet is open. */
+	function syncOpenClass(): void {
+		if (typeof document === 'undefined') return;
+		document.documentElement.classList.toggle('sheet-open', openSheetCount > 0);
+	}
+
 	/** Push a same-URL history entry (keeping SvelteKit's own state) so Back lands on it. */
 	function pushSheetEntry(): void {
 		const id = `sheet-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -72,6 +78,7 @@
 		if (open && !wasOpen) {
 			wasOpen = true;
 			openSheetCount += 1;
+			syncOpenClass();
 			lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 			document.body.style.overflow = 'hidden';
 			window.addEventListener('keydown', onKeydown);
@@ -82,6 +89,7 @@
 			wasOpen = false;
 			openSheetCount = Math.max(0, openSheetCount - 1);
 			if (openSheetCount === 0) document.body.style.overflow = '';
+			syncOpenClass();
 			window.removeEventListener('keydown', onKeydown);
 			window.removeEventListener('popstate', onPopState);
 			releaseSheetEntry();
@@ -97,6 +105,7 @@
 					wasOpen = false;
 				}
 				if (openSheetCount === 0) document.body.style.overflow = '';
+				syncOpenClass();
 				window.removeEventListener('keydown', onKeydown);
 				window.removeEventListener('popstate', onPopState);
 				releaseSheetEntry();
