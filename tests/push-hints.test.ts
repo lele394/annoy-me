@@ -53,6 +53,36 @@ describe('buildMessageHint', () => {
 		).toBe('📷 Sent you a picture');
 	});
 
+	it('handles video picture messages like photos (caption when previewed, video fallback otherwise)', () => {
+		expect(
+			buildMessageHint(
+				{ seq: 5, kind: 'picture', body: 'a little clip', preview: true, mediaMime: 'video/mp4' },
+				'Sam'
+			).body
+		).toBe('a little clip');
+		expect(
+			buildMessageHint(
+				{ seq: 5, kind: 'picture', body: null, preview: true, mediaMime: 'video/mp4' },
+				'Sam'
+			)
+		).toEqual({
+			v: 1,
+			type: 'message',
+			seq: 5,
+			kind: 'picture',
+			title: 'Sam',
+			body: '🎥 Sent you a video',
+			tag: 'msg-5',
+			url: '/?m=5'
+		});
+		expect(
+			buildMessageHint(
+				{ seq: 5, kind: 'picture', body: 'a little clip', preview: false, mediaMime: 'video/webm' },
+				'Sam'
+			).body
+		).toBe('🎥 Sent you a video');
+	});
+
 	it('handles drawings', () => {
 		expect(
 			buildMessageHint({ seq: 3, kind: 'drawing', body: null, preview: true }, 'Sam').body

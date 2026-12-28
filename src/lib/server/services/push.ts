@@ -6,6 +6,7 @@ import { newId } from '../ids';
 import { ApiError } from '../http';
 import { logger } from '../logger';
 import { USER_IDS } from '#lib/shared/constants.ts';
+import { isVideoMime } from '#lib/shared/media.ts';
 import type { MessageKind, Platform } from '#lib/shared/types.ts';
 import type { AuthContext } from './auth';
 
@@ -49,7 +50,14 @@ function clip(text: string, max = 180): string {
 
 /** Build the doorbell payload for a message. `silent` never reaches this function. */
 export function buildMessageHint(
-	message: { seq: number; kind: MessageKind; body: string | null; preview: boolean },
+	message: {
+		seq: number;
+		kind: MessageKind;
+		body: string | null;
+		preview: boolean;
+		/** Media MIME type when known, so `picture` messages can say "video" vs "picture". */
+		mediaMime?: string | null;
+	},
 	senderName: string
 ): PushHint {
 	const preview = message.preview && Boolean(message.body);
@@ -57,7 +65,10 @@ export function buildMessageHint(
 	if (message.kind === 'notify') {
 		body = preview && message.body ? clip(message.body) : 'Sent you something 🙃';
 	} else if (message.kind === 'picture') {
-		body = preview && message.body ? clip(message.body) : '📷 Sent you a picture';
+		const fallback = isVideoMime(message.mediaMime)
+			? '🎥 Sent you a video'
+			: '📷 Sent you a picture';
+		body = preview && message.body ? clip(message.body) : fallback;
 	} else if (message.kind === 'drawing') {
 		body = preview && message.body ? clip(message.body) : '✏️ Sent you a drawing';
 	} else if (message.kind === 'voice') {
@@ -289,6 +300,7 @@ interface DueJobRow {
 	kind: MessageKind | null;
 	body: string | null;
 	preview: number | null;
+	media_mime: string | null;
 	sender_name: string | null;
 	endpoint: string;
 	p256dh: string;
@@ -318,7 +330,8 @@ function hintForJob(job: DueJobRow): PushHint {
 			seq: job.message_seq ?? 0,
 			kind: job.kind ?? 'notify',
 			body: job.body,
-			preview: job.preview === 1
+			preview: job.preview === 1,
+			mediaMime: job.media_mime
 		},
 		job.sender_name ?? 'Annoy Me'
 	);
@@ -330,10 +343,11 @@ export async function processPushJobs(now = Date.now()): Promise<number> {
 	const due = db()
 		.prepare(
 			`SELECT j.id AS job_id, j.message_seq, j.subscription_id, j.attempts, j.hint_json,
-			        m.kind, m.body, m.preview, u.display_name AS sender_name,
+			        m.kind, m.body, m.preview, md.mime AS media_mime, u.display_name AS sender_name,
 			        s.endpoint, s.p256dh, s.auth, s.failure_count
 			 FROM push_jobs j
 			 LEFT JOIN messages m ON m.seq = j.message_seq
+			 LEFT JOIN media md ON md.id = m.media_id
 			 LEFT JOIN users u ON u.id = m.sender_id
 			 JOIN push_subscriptions s ON s.id = j.subscription_id
 			 WHERE j.status = 'pending' AND j.next_attempt_at <= ?

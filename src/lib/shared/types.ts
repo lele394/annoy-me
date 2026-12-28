@@ -79,8 +79,8 @@ export interface MessageMedia {
 	/** Small WebP tile (480 px long edge) — always WebP, also for videos (poster frame). */
 	thumbUrl: string;
 	/**
-	 * Display URL: pictures → WebP derivative (long edge ≤ 1200 px, built on the fly from the
-	 * stored JPEG); videos → original video stream with Range support.
+	 * Display URL: photos → WebP derivative (long edge ≤ 1200 px, built on the fly from the stored
+	 * JPEG); videos and voice recordings → the original stream with Range support.
 	 */
 	fullUrl: string;
 	/**
@@ -119,11 +119,11 @@ export interface Message {
 	preview: boolean;
 	createdAt: string;
 	readAt: string | null;
-	/** Only set on picture messages sent with location enabled (null otherwise). */
+	/** Only set on photo messages sent with location enabled (null for videos, drawings, notes and voice). */
 	location: PhotoLocation | null;
-	/** True when the signed-in caller likes this picture/drawing (their own like). */
+	/** True when the signed-in caller likes this picture/video/drawing (their own like). */
 	favorite: boolean;
-	/** Who likes this picture/drawing — both people's likes (pictures and drawings only). */
+	/** Who likes this picture/video/drawing — both people's likes (pictures and drawings only). */
 	likes: Likes;
 }
 

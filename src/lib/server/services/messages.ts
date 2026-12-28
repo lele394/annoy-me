@@ -18,7 +18,10 @@ import { enqueuePushJobs } from './push.ts';
 
 const DRAWING_ENABLED = true;
 
-/** Message kinds that are images (saved with media): kept forever, never counted by the interaction retention. */
+/**
+ * Message kinds that carry saved media (pictures — photos or videos — and drawings): kept forever,
+ * never counted by the interaction retention.
+ */
 export const IMAGE_KINDS: readonly MessageKind[] = ['picture', 'drawing'];
 /** Voice messages (audio recordings) are media messages too — kept forever like pictures/drawings. */
 export const VOICE_KINDS: readonly MessageKind[] = ['voice'];
@@ -271,29 +274,46 @@ function validateMessageInput(auth: AuthContext, input: CreateMessageInput) {
 		if (!media.mime.startsWith('audio/')) {
 			throw new ApiError(400, 'validation_error', 'A voice message must be an audio recording.');
 		}
-	} else {
+	} else if (input.kind === 'drawing') {
 		if (media.mime.startsWith('audio/')) {
 			throw new ApiError(
 				400,
 				'validation_error',
-				`A ${kindNoun} must be an image — voice recordings can only be sent as voice messages.`
+				'A drawing must be an image — voice recordings can only be sent as voice messages.'
 			);
 		}
 		if (media.mime.startsWith('video/')) {
-			throw new ApiError(400, 'validation_error', `A ${kindNoun} must be an image — videos can only be added to trips.`);
+			throw new ApiError(400, 'validation_error', 'A drawing must be an image.');
+		}
+	} else {
+		// Picture messages carry a photo (image/*) or a video (video/*), never a voice recording.
+		if (media.mime.startsWith('audio/')) {
+			throw new ApiError(
+				400,
+				'validation_error',
+				'A picture must be a photo or video — voice recordings can only be sent as voice messages.'
+			);
+		}
+		if (!media.mime.startsWith('image/') && !media.mime.startsWith('video/')) {
+			throw new ApiError(400, 'validation_error', 'A picture must be a photo or video.');
+		}
+		// Photos can save a location (EXIF or the sender's device); videos have no location.
+		if (location && media.mime.startsWith('video/')) {
+			throw new ApiError(400, 'validation_error', 'Only photos can carry a location — videos are sent without one.');
 		}
 	}
+	const mediaNoun = input.kind === 'picture' && media.mime.startsWith('video/') ? 'video' : kindNoun;
 	const attached = db()
 		.prepare('SELECT seq FROM messages WHERE media_id = ?')
 		.get(mediaId) as { seq: number } | undefined;
 	if (attached) {
-		throw new ApiError(409, 'conflict', `That ${kindNoun} has already been sent.`);
+		throw new ApiError(409, 'conflict', `That ${mediaNoun} has already been sent.`);
 	}
 	const inTrip = db()
 		.prepare('SELECT trip_id FROM trip_images WHERE media_id = ?')
 		.get(mediaId) as { trip_id: string } | undefined;
 	if (inTrip) {
-		throw new ApiError(409, 'conflict', `That ${kindNoun} is already in a trip.`);
+		throw new ApiError(409, 'conflict', `That ${mediaNoun} is already in a trip.`);
 	}
 	return {
 		body: trimmedBody.length ? trimmedBody : null,

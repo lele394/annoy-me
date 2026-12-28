@@ -46,7 +46,7 @@
 		bg: string;
 	}> = [
 		{ id: 'notify', label: 'Notify', hint: 'buzz their phone', icon: 'bell', bg: 'var(--coral)' },
-		{ id: 'picture', label: 'Picture', hint: 'share a moment', icon: 'image', bg: 'var(--sky)' },
+		{ id: 'picture', label: 'Picture', hint: 'photo or video', icon: 'image', bg: 'var(--sky)' },
 		{ id: 'drawing', label: 'Draw', hint: 'doodle for them', icon: 'pencil', bg: 'var(--mint)' },
 		{ id: 'voice', label: 'Voice', hint: 'record a message', icon: 'mic', bg: 'var(--butter)' },
 		// Quiet notes are stashed behind SILENT_NOTES_ENABLED; the composer still has the code.

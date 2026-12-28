@@ -1,6 +1,6 @@
 // Shared helpers for media kinds (photos vs videos) — safe on the client and the server.
 
-/** True for video media (MP4 / MOV / WebM); trip videos are stored with their video mime type. */
+/** True for video media (MP4 / MOV / WebM); trip and Picture-message videos keep their video mime type. */
 export function isVideoMime(mime: string | null | undefined): boolean {
 	return typeof mime === 'string' && mime.toLowerCase().startsWith('video/');
 }

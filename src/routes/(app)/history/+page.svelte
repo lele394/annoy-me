@@ -195,8 +195,8 @@
 		}
 	}
 
-	// The timeline lists pictures and drawings; the map shows only the newest N located pictures
-	// (Settings → History, default 30). Drawings never carry a location.
+	// The timeline lists pictures (photos and videos) and drawings; the map shows only the newest N
+	// located photos (Settings → History, default 30). Drawings and videos never carry a location.
 	let mapLimit = $derived(me?.config.historyMapLimit ?? 30);
 	let pictures = $derived(photos.filter((photo) => photo.kind === 'picture'));
 	let locatedPhotos = $derived(pictures.filter((photo) => photo.location !== null));
@@ -248,7 +248,8 @@
 		const tiles: TimelineTile[] = [];
 		for (const photo of activePhotos) {
 			const sender = photo.sender === myRole ? 'you' : otherName;
-			const kindWord = photo.kind === 'drawing' ? 'Doodle' : 'Picture';
+			const video = photo.kind === 'picture' && isVideoMime(photo.media?.mime);
+			const kindWord = photo.kind === 'drawing' ? 'Doodle' : video ? 'Video' : 'Picture';
 			const when = tripDayLabel(Date.parse(photo.createdAt), nowMs);
 			tiles.push({
 				key: `m-${photo.seq}`,
@@ -258,7 +259,7 @@
 				tripItem: null,
 				thumbUrl: photo.media?.thumbUrl ?? null,
 				mediaKind: photo.kind === 'drawing' ? 'drawing' : 'picture',
-				isVideo: false,
+				isVideo: video,
 				unread: photo.sender !== myRole && !photo.readAt,
 				likes: photo.likes ?? emptyLikes(),
 				owner: photo.sender,
@@ -861,7 +862,13 @@
 	async function deleteDetail() {
 		const message = detail;
 		if (!message || deleting) return;
-		if (!window.confirm('Delete this picture for good?')) return;
+		const noun =
+			message.kind === 'drawing'
+				? 'doodle'
+				: isVideoMime(message.media?.mime)
+					? 'video'
+					: 'picture';
+		if (!window.confirm(`Delete this ${noun} for good?`)) return;
 		deleting = true;
 		try {
 			await api.del(`/api/v1/messages/${message.seq}`);
@@ -872,7 +879,7 @@
 			detail = null;
 			clampTimelineWindow();
 		} catch (err) {
-			toasts.show(errorMessage(err, "Couldn't delete that picture."), 'error');
+			toasts.show(errorMessage(err, `Couldn't delete that ${noun}.`), 'error');
 		} finally {
 			deleting = false;
 		}
@@ -1123,17 +1130,17 @@
 					<span class="text-xs text-[var(--ink-soft)]" role="status">Loading…</span>
 				{:else if activeLikeFilter === 'both'}
 					<span class="text-xs text-[var(--ink-soft)]">
-						Showing pictures, doodles &amp; trip media liked by both of you
+						Showing pictures, videos, doodles &amp; trip media liked by both of you
 						<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
 					</span>
 				{:else if activeLikeFilter === 'me'}
 					<span class="text-xs text-[var(--ink-soft)]">
-						Showing pictures, doodles &amp; trip media liked by you
+						Showing pictures, videos, doodles &amp; trip media liked by you
 						<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
 					</span>
 				{:else if activeLikeFilter === 'other'}
 					<span class="text-xs text-[var(--ink-soft)]">
-						Showing pictures, doodles &amp; trip media liked by {otherName}
+						Showing pictures, videos, doodles &amp; trip media liked by {otherName}
 						<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
 					</span>
 				{/if}
@@ -1145,7 +1152,7 @@
 					<Pip size={116} pose="happy" soft />
 					<h2 class="mt-2 text-[22px] leading-tight">
 						{#if activeLikeFilter === 'both'}
-							No pictures liked by both yet
+							No pictures or videos liked by both yet
 						{:else if activeLikeFilter === 'me'}
 							You haven't liked anything yet
 						{:else}
@@ -1160,7 +1167,7 @@
 				<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
 					<Pip size={116} pose="wink" soft />
 					<h2 class="mt-2 text-[22px] leading-tight">Nothing here yet</h2>
-					<a class="btn btn-primary mt-4" href="/"><Icon name="image" size={18} /> Send a picture</a>
+					<a class="btn btn-primary mt-4" href="/"><Icon name="image" size={18} /> Send a picture or video</a>
 				</div>
 			{/if}
 		{:else}
@@ -1261,8 +1268,8 @@
 	{:else if pictures.length === 0}
 		<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
 			<Pip size={116} pose="wink" soft />
-			<h2 class="mt-2 text-[22px] leading-tight">No pictures yet</h2>
-			<a class="btn btn-primary mt-4" href="/"><Icon name="image" size={18} /> Send a picture</a>
+			<h2 class="mt-2 text-[22px] leading-tight">No pictures or videos yet</h2>
+			<a class="btn btn-primary mt-4" href="/"><Icon name="image" size={18} /> Send a picture or video</a>
 		</div>
 	{:else if locatedCount === 0}
 		<div class="card-pop mt-5 flex flex-col items-center px-6 py-8 text-center">
@@ -1319,7 +1326,11 @@
 
 <Sheet
 	open={detail !== null}
-	title={detail?.kind === 'drawing' ? 'Doodle' : 'Picture'}
+	title={detail?.kind === 'drawing'
+		? 'Doodle'
+		: isVideoMime(detail?.media?.mime)
+			? 'Video'
+			: 'Picture'}
 	onclose={() => (detail = null)}
 >
 	{#if detail}

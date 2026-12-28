@@ -18,8 +18,9 @@ import { LIMITS } from '#lib/shared/constants.ts';
  *    JPEG: a repeat upload (by either person) is skipped with `409 duplicate_media` and
  *    `details.uploadedBy` saying who already uploaded it. The app receives a smaller WebP
  *    derivative (≤ 1200 px, cached on the server) from `GET /media/{id}`;
- *  - videos (for Trips): field `file` (MP4/MOV/WebM, ≤ 90 MiB) + field `poster` (a JPEG/PNG/WebP
- *    frame generated from the video by the browser) → original video bytes + WebP poster.
+ *  - videos (Trips and Picture messages): field `file` (MP4/MOV/WebM, ≤ 90 MiB) + field `poster`
+ *    (a JPEG/PNG/WebP frame generated from the video by the browser) → original video bytes + WebP
+ *    poster.
  * Except for `kind=voice`, the kind is sniffed from the `file` bytes, not trusted from the
  * client's content type.
  */

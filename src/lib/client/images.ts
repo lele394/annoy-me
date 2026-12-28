@@ -232,7 +232,7 @@ export async function readTripImageMeta(file: File): Promise<TripImageMeta> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Videos (Trips only — original bytes are uploaded, a poster frame is captured from the video)
+// Videos (Trips and Picture messages — original bytes are uploaded, a poster frame is captured)
 // ---------------------------------------------------------------------------------------------
 
 export interface VideoPoster {

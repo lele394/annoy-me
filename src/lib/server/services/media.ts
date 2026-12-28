@@ -342,10 +342,10 @@ export async function createMediaFromUpload(
 }
 
 /**
- * Store a trip video: the original video bytes (MP4 / MOV / WebM, ≤ 90 MiB, no server transcode)
- * plus a poster frame image sent by the client (generated from the video in the browser)
- * re-encoded to WebP ≤ 1280 px. The poster is the thumbnail everywhere (tiles, pins,
- * `<video poster>`).
+ * Store a video (for a trip or a Picture message): the original video bytes (MP4 / MOV / WebM,
+ * ≤ 90 MiB, no server transcode) plus a poster frame image sent by the client (generated from the
+ * video in the browser) re-encoded to WebP ≤ 1280 px. The poster is the thumbnail everywhere
+ * (tiles, pins, `<video poster>`).
  */
 export async function createVideoMediaFromUpload(
 	video: Buffer,

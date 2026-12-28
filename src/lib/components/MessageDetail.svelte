@@ -2,7 +2,7 @@
 	import type { Message, Role } from '#lib/shared/types.ts';
 	import { dayLabel, formatClock, formatCoords, formatDurationMs, kindLabel } from '#lib/client/format.ts';
 	import { DEFAULT_ACCENTS } from '#lib/shared/accents.ts';
-	import { audioExtension, imageExtension, isAudioMime } from '#lib/shared/media.ts';
+	import { audioExtension, imageExtension, isAudioMime, isVideoMime, videoExtension } from '#lib/shared/media.ts';
 	import Icon from './Icon.svelte';
 	import KindTile from './KindTile.svelte';
 	import LikeSummary from './LikeSummary.svelte';
@@ -37,6 +37,8 @@
 	}: Props = $props();
 
 	let favoriting = $state(false);
+	let video = $derived(message.kind === 'picture' && isVideoMime(message.media?.mime));
+	let label = $derived(video ? 'Video' : kindLabel(message.kind));
 	let canFavorite = $derived(
 		(message.kind === 'picture' || message.kind === 'drawing') && Boolean(message.media)
 	);
@@ -63,9 +65,9 @@
 
 <div class="space-y-4">
 	<div class="flex items-center gap-3">
-		<KindTile kind={message.kind} />
+		<KindTile kind={message.kind} {video} />
 		<div>
-			<p class="font-display text-lg leading-tight">{kindLabel(message.kind)}</p>
+			<p class="font-display text-lg leading-tight">{label}</p>
 			<p class="flex items-center gap-1.5 text-xs text-[var(--ink-soft)]">
 				<span
 					class="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--pop-border)]"
@@ -105,6 +107,21 @@
 					aria-label="Voice message recording"
 				></audio>
 			</div>
+		{:else if video}
+			<figure
+				class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-black shadow-[3px_3px_0_0_var(--pop-shadow)]"
+			>
+				<!-- svelte-ignore a11y_media_has_caption -->
+				<video
+					src={message.media.fullUrl}
+					poster={message.media.thumbUrl}
+					controls
+					playsinline
+					preload="metadata"
+					class="block max-h-[58dvh] w-full bg-black object-contain"
+					aria-label={message.body ?? 'Video shared with you'}
+				></video>
+			</figure>
 		{:else}
 			<figure
 				class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
@@ -196,11 +213,15 @@
 			<a
 				class="btn btn-sm"
 				href={message.media.originalUrl}
-				download={`annoy-${message.seq}.${isAudioMime(message.media.mime) ? audioExtension(message.media.mime) : imageExtension(message.media.mime)}`}
+				download={`annoy-${message.seq}.${isAudioMime(message.media.mime)
+					? audioExtension(message.media.mime)
+					: video
+						? videoExtension(message.media.mime)
+						: imageExtension(message.media.mime)}`}
 				rel="noopener"
 			>
 				<Icon name="download" size={16} />
-				{isAudioMime(message.media.mime) ? 'Save voice message' : 'Save image'}
+				{isAudioMime(message.media.mime) ? 'Save voice message' : video ? 'Save video' : 'Save image'}
 			</a>
 		</div>
 	{/if}

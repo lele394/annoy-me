@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Message, Role } from '#lib/shared/types.ts';
 	import { formatClock, formatDurationMs, kindLabel } from '#lib/client/format.ts';
+	import { isVideoMime } from '#lib/shared/media.ts';
 	import Icon from './Icon.svelte';
 	import KindTile from './KindTile.svelte';
 
@@ -18,6 +19,8 @@
 	let own = $derived(message.sender === viewerRole);
 	let unread = $derived(!own && message.readAt === null);
 	let senderName = $derived(own ? 'You' : otherName);
+	let video = $derived(message.kind === 'picture' && isVideoMime(message.media?.mime));
+	let label = $derived(video ? 'Video' : kindLabel(message.kind));
 	let snippet = $derived.by(() => {
 		if (message.kind === 'voice') {
 			if (message.body?.trim()) return message.body;
@@ -28,7 +31,9 @@
 			return message.body?.trim()
 				? message.body
 				: message.kind === 'picture'
-					? 'Sent a picture'
+					? video
+						? 'Sent a video'
+						: 'Sent a picture'
 					: 'Sent a drawing';
 		}
 		return message.body ?? '';
@@ -39,9 +44,9 @@
 	type="button"
 	onclick={() => onopen(message)}
 	class="card-pop-sm flex w-full items-center gap-3 px-3.5 py-3 text-left transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
-	aria-label={`${unread ? 'Unread ' : ''}${senderName}: ${kindLabel(message.kind)} at ${formatClock(message.createdAt)}`}
+	aria-label={`${unread ? 'Unread ' : ''}${senderName}: ${label} at ${formatClock(message.createdAt)}`}
 >
-	<KindTile kind={message.kind} />
+	<KindTile kind={message.kind} {video} />
 	<span class="min-w-0 flex-1">
 		<span class="flex items-center gap-2">
 			<span
@@ -50,7 +55,7 @@
 				aria-hidden="true"
 			></span>
 			<span class="truncate font-display text-[15px] font-semibold leading-tight">{senderName}</span>
-			<span class="shrink-0 text-xs leading-tight text-[var(--ink-soft)]">· {kindLabel(message.kind)}</span>
+			<span class="shrink-0 text-xs leading-tight text-[var(--ink-soft)]">· {label}</span>
 			{#if unread}
 				<span
 					class="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--pop-border)] bg-[var(--coral)]"

@@ -10,7 +10,7 @@
 	} from '#lib/shared/duplicates.ts';
 	import { LIMITS, SILENT_NOTES_ENABLED } from '#lib/shared/constants.ts';
 	import { formatCoords, formatDateTime, formatDurationMs } from '#lib/client/format.ts';
-	import { currentDeviceLocation, prepareImage } from '#lib/client/images.ts';
+	import { createVideoPoster, currentDeviceLocation, isVideoFile, prepareImage } from '#lib/client/images.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { newUuid } from '#lib/client/uuid.ts';
@@ -67,13 +67,18 @@
 	let picturePreview = $state(true);
 	let previewUrl = $state<string | null>(null);
 	let selectedFile = $state<File | null>(null);
+	/** True when the chosen Picture-tab file is a video (original bytes + poster instead of JPEG + EXIF). */
+	let selectedIsVideo = $state(false);
+	/** JPEG prepared for upload (photos only; null for videos). */
 	let preparedBlob = $state<Blob | null>(null);
+	/** Poster frame captured from the chosen video in the browser (videos only; null for photos). */
+	let videoPoster = $state<Blob | null>(null);
 	let preparing = $state(false);
 	/** GPS coordinates found in the chosen picture's EXIF tags on this phone (null = none). */
 	let exifGps = $state<{ lat: number; lon: number } | null>(null);
 	/** Capture date-time read from the picture's EXIF tags on this phone (ms; null = none). */
 	let exifTakenAt = $state<number | null>(null);
-	/** Picture location toggle: on = keep/attach location, off = strip all location data. */
+	/** Picture location toggle: on = keep/attach location, off = strip all location data (photos only). */
 	let keepLocation = $state(true);
 
 	let stage = $state<'idle' | 'preparing' | 'locating' | 'uploading' | 'sending'>('idle');
@@ -85,6 +90,7 @@
 
 	let fileInput = $state<HTMLInputElement | undefined>(undefined);
 	let cameraInput = $state<HTMLInputElement | undefined>(undefined);
+	let recordInput = $state<HTMLInputElement | undefined>(undefined);
 	let canvasRef = $state<CanvasApi | null>(null);
 	let drawHasInk = $state(false);
 
@@ -292,11 +298,16 @@
 			);
 		}
 		if (tab === 'picture') {
-			return (
-				preparedBlob !== null &&
-				!preparing &&
-				trimmedCaption.length <= config.maxCaptionLength
-			);
+			if (preparing || trimmedCaption.length > config.maxCaptionLength) return false;
+			if (selectedIsVideo) {
+				return (
+					selectedFile !== null &&
+					videoPoster !== null &&
+					selectedFile.size > 0 &&
+					selectedFile.size <= LIMITS.maxVideoUploadBytes
+				);
+			}
+			return preparedBlob !== null;
 		}
 		if (tab === 'drawing') {
 			return drawHasInk && trimmedCaption.length <= config.maxCaptionLength;
@@ -312,7 +323,9 @@
 				: stage === 'locating'
 					? 'Finding location…'
 					: preparing
-						? 'Preparing photo…'
+						? selectedIsVideo
+							? 'Preparing video…'
+							: 'Preparing photo…'
 						: tab === 'silent'
 							? 'Send quietly'
 							: tab === 'notify'
@@ -321,14 +334,16 @@
 									? 'Send drawing'
 									: tab === 'voice'
 										? 'Send voice message'
-										: 'Send picture'
+										: selectedIsVideo
+											? 'Send video'
+											: 'Send picture'
 	);
 
-	/** Human-readable explanation of what the location toggle will do for the chosen picture. */
+	/** Human-readable explanation of what the location toggle will do for the chosen photo. */
 	let locationHint = $derived.by(() => {
-		if (!keepLocation) return 'Location data is stripped from this picture.';
+		if (!keepLocation) return 'Location data is stripped from this photo.';
 		if (exifGps) {
-			return `Found in the photo: ${exifGps.lat.toFixed(4)}, ${exifGps.lon.toFixed(4)} — it will be saved with the picture.`;
+			return `Found in the photo: ${exifGps.lat.toFixed(4)}, ${exifGps.lon.toFixed(4)} — it will be saved with the photo.`;
 		}
 		if (typeof navigator !== 'undefined' && !('geolocation' in navigator)) {
 			return "No location in the photo, and this device can't share its location here — it will be sent without a location.";
@@ -338,22 +353,22 @@
 
 	/** Only show the iPhone picker tip on iOS when the file we received had no geotag. */
 	let showIosPickerHint = $derived.by(() => {
-		if (exifGps || typeof navigator === 'undefined') return false;
+		if (exifGps || selectedIsVideo || typeof navigator === 'undefined') return false;
 		const ua = navigator.userAgent || '';
 		return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 	});
 
 	function toggleLocation(next: boolean) {
 		keepLocation = next;
-		// The picture's meaning changes → make a retry a fresh message.
+		// The photo's meaning changes → make a retry a fresh message.
 		pendingClientId = null;
 		error = null;
-		// Re-prepare the chosen picture so its EXIF either keeps or drops the GPS tags.
-		if (selectedFile) {
+		// Re-prepare the chosen photo so its EXIF either keeps or drops the GPS tags.
+		if (selectedFile && !selectedIsVideo) {
 			const token = ++fileToken;
 			preparing = true;
 			stage = 'preparing';
-			void prepareChosen(selectedFile, token);
+			void prepareChosen(selectedFile, token, false);
 		}
 	}
 
@@ -378,28 +393,52 @@
 	let fileToken = 0;
 
 	/**
-	 * Prepare the JPEG and read its EXIF (GPS) together: the Send button only becomes enabled once
-	 * both are ready, so a quick tap can never send a geotagged photo without its location. The
-	 * original EXIF is re-attached to the JPEG (GPS removed when the location switch is OFF) so the
-	 * server stores and serves the file with its metadata.
+	 * Prepare the chosen Picture-tab file. Photos: read EXIF (GPS + date) and build the JPEG
+	 * together, so the Send button only becomes enabled once both are ready and a quick tap can
+	 * never send a geotagged photo without its location (original EXIF re-attached; GPS removed
+	 * when the location switch is OFF). Videos: keep the original bytes and capture a poster frame
+	 * in the browser (`createVideoPoster`); videos never carry EXIF/location.
 	 */
-	async function prepareChosen(file: File, token: number) {
+	async function prepareChosen(file: File, token: number, video: boolean) {
 		try {
-			const prepared = await prepareImage(file, {
-				maxBytes: config.maxUploadBytes,
-				keepLocation
-			});
-			if (token !== fileToken) return;
-			preparedBlob = prepared.blob;
-			exifGps = prepared.meta.gps;
-			exifTakenAt = prepared.meta.takenAt;
-			uploadedMediaId = null;
-		} catch {
-			if (token === fileToken) {
-				error = "Couldn't read that image — try another one.";
+			if (video) {
+				if (file.size > LIMITS.maxVideoUploadBytes) {
+					throw new Error('video too large');
+				}
+				const poster = await createVideoPoster(file);
+				if (token !== fileToken) return;
+				videoPoster = poster.blob;
 				preparedBlob = null;
 				exifGps = null;
 				exifTakenAt = null;
+				uploadedMediaId = null;
+			} else {
+				const prepared = await prepareImage(file, {
+					maxBytes: config.maxUploadBytes,
+					keepLocation
+				});
+				if (token !== fileToken) return;
+				preparedBlob = prepared.blob;
+				videoPoster = null;
+				exifGps = prepared.meta.gps;
+				exifTakenAt = prepared.meta.takenAt;
+				uploadedMediaId = null;
+			}
+		} catch {
+			if (token === fileToken) {
+				if (video) {
+					const mb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
+					error =
+						file.size > LIMITS.maxVideoUploadBytes
+							? `That video is too large (max ${mb} MB).`
+							: "Couldn't read that video — try another one (MP4, MOV or WebM).";
+					videoPoster = null;
+				} else {
+					error = "Couldn't read that image — try another one.";
+					preparedBlob = null;
+					exifGps = null;
+					exifTakenAt = null;
+				}
 			}
 		} finally {
 			if (token === fileToken) {
@@ -417,8 +456,11 @@
 		error = null;
 		if (previewUrl) URL.revokeObjectURL(previewUrl);
 		previewUrl = URL.createObjectURL(file);
+		const video = isVideoFile(file);
 		selectedFile = file;
+		selectedIsVideo = video;
 		preparedBlob = null;
+		videoPoster = null;
 		exifGps = null;
 		exifTakenAt = null;
 		uploadedMediaId = null;
@@ -427,7 +469,7 @@
 		preparing = true;
 		stage = 'preparing';
 		const token = ++fileToken;
-		await prepareChosen(file, token);
+		await prepareChosen(file, token, video);
 	}
 
 	function onDrawChange(hasInk: boolean) {
@@ -449,15 +491,18 @@
 			notifyText = '';
 			toasts.show('Sent — go annoy them 💥', 'success');
 		} else if (sentTab === 'picture') {
+			const sentVideo = selectedIsVideo;
 			caption = '';
 			selectedFile = null;
+			selectedIsVideo = false;
 			preparedBlob = null;
+			videoPoster = null;
 			exifGps = null;
 			exifTakenAt = null;
 			uploadedMediaId = null;
 			if (previewUrl) URL.revokeObjectURL(previewUrl);
 			previewUrl = null;
-			toasts.show('Picture sent 📸', 'success');
+			toasts.show(sentVideo ? 'Video sent 🎥' : 'Picture sent 📸', 'success');
 		} else if (sentTab === 'voice') {
 			clearRecordedVoice();
 			voiceError = null;
@@ -506,33 +551,52 @@
 				});
 				finish(sentTab, result.message);
 			} else if (sentTab === 'picture' || sentTab === 'drawing') {
-				// Picture location: EXIF GPS first, then the device's current location (if the toggle is on).
+				const videoMessage = sentTab === 'picture' && selectedIsVideo;
+				// Photo location: EXIF GPS first, then the device's current location (if the toggle is
+				// on). Videos have no GPS tags, so they are always sent without a location.
 				let photoLocation: PhotoLocation | null = null;
-				if (sentTab === 'picture' && keepLocation) {
+				if (sentTab === 'picture' && !videoMessage && keepLocation) {
 					if (exifGps) {
 						photoLocation = { lat: exifGps.lat, lon: exifGps.lon, accuracyM: null, source: 'exif' };
 					} else {
 						stage = 'locating';
 						photoLocation = await currentDeviceLocation();
 						if (!photoLocation) {
-							toasts.show("Couldn't get your location — sending the picture without it.", 'default');
+							toasts.show("Couldn't get your location — sending the photo without it.", 'default');
 						}
 					}
 				}
 				stage = 'uploading';
-				let blob: Blob | null = null;
-				if (sentTab === 'picture') blob = preparedBlob;
-				else blob = (await canvasRef?.exportPng()) ?? null;
-				if (!blob) {
+				let imageBlob: Blob | null = null;
+				if (sentTab === 'picture' && !videoMessage) imageBlob = preparedBlob;
+				else if (sentTab === 'drawing') imageBlob = (await canvasRef?.exportPng()) ?? null;
+				if (sentTab === 'picture' && videoMessage) {
+					if (!selectedFile || !videoPoster) {
+						stage = 'idle';
+						error = 'Pick a video first.';
+						return;
+					}
+				} else if (!imageBlob) {
 					stage = 'idle';
-					error = sentTab === 'picture' ? 'Pick a picture first.' : 'Draw something first.';
+					error = sentTab === 'picture' ? 'Pick a photo or video first.' : 'Draw something first.';
 					return;
 				}
 				if (!uploadedMediaId) {
 					const form = new FormData();
-					const fileName = sentTab === 'picture' ? 'upload.jpg' : 'drawing.png';
-					const fileType = sentTab === 'picture' ? 'image/jpeg' : 'image/png';
-					form.append('file', new File([blob], fileName, { type: fileType }));
+					if (videoMessage && selectedFile && videoPoster) {
+						// Videos keep their original bytes; the browser-captured poster is the thumbnail.
+						form.append(
+							'file',
+							new File([selectedFile], selectedFile.name || 'video.mp4', {
+								type: selectedFile.type || 'video/mp4'
+							})
+						);
+						form.append('poster', new File([videoPoster], 'poster.jpg', { type: 'image/jpeg' }));
+					} else if (imageBlob) {
+						const fileName = sentTab === 'picture' ? 'upload.jpg' : 'drawing.png';
+						const fileType = sentTab === 'picture' ? 'image/jpeg' : 'image/png';
+						form.append('file', new File([imageBlob], fileName, { type: fileType }));
+					}
 					const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
 					uploadedMediaId = uploaded.media.id;
 				}
@@ -658,10 +722,12 @@
 				</p>
 			</div>
 		{:else if tab === 'picture'}
+			<!-- Library picker: photos and videos. Separate capture inputs so phones offer the camera
+			     (photo) and camcorder (video) directly; both feed the same preview/prepare pipeline. -->
 			<input
 				bind:this={fileInput}
 				type="file"
-				accept="image/*"
+				accept="image/*,video/*"
 				class="sr-only"
 				tabindex="-1"
 				aria-hidden="true"
@@ -677,24 +743,60 @@
 				aria-hidden="true"
 				onchange={onFileChosen}
 			/>
+			<input
+				bind:this={recordInput}
+				type="file"
+				accept="video/*"
+				capture="environment"
+				class="sr-only"
+				tabindex="-1"
+				aria-hidden="true"
+				onchange={onFileChosen}
+			/>
 
 			{#if previewUrl}
 				<div
-					class="relative overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
+					class="relative overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] shadow-[3px_3px_0_0_var(--pop-shadow)] {selectedIsVideo
+						? 'bg-black'
+						: 'bg-[var(--sunken)]'}"
 				>
-					<img src={previewUrl} alt="Preview of what you picked" class="block max-h-60 w-full object-contain" />
+					{#if selectedIsVideo}
+						<!-- svelte-ignore a11y_media_has_caption -->
+						<video
+							src={previewUrl}
+							controls
+							playsinline
+							preload="metadata"
+							class="block max-h-60 w-full bg-black object-contain"
+							aria-label="Preview of the video you picked"
+						></video>
+					{:else}
+						<img src={previewUrl} alt="What you picked" class="block max-h-60 w-full object-contain" />
+					{/if}
 					{#if preparing}
-						<div class="absolute inset-0 flex items-center justify-center bg-[var(--scrim)] text-sm font-semibold text-white">
-							Preparing…
+						<div
+							class="absolute inset-0 flex items-center justify-center bg-[var(--scrim)] text-sm font-semibold text-white"
+							role="status"
+							aria-live="polite"
+						>
+							{selectedIsVideo ? 'Preparing video…' : 'Preparing photo…'}
 						</div>
 					{/if}
 				</div>
-				<div class="mt-3 flex gap-2">
-					<button type="button" class="btn btn-sm flex-1" disabled={busy} onclick={() => fileInput?.click()}>
-						<Icon name="image" size={16} /> Choose again
+				<div class="mt-3 grid grid-cols-2 gap-2">
+					<button
+						type="button"
+						class="btn btn-sm col-span-2"
+						disabled={busy}
+						onclick={() => fileInput?.click()}
+					>
+						<Icon name="image" size={16} /> Choose another
 					</button>
-					<button type="button" class="btn btn-sm flex-1" disabled={busy} onclick={() => cameraInput?.click()}>
-						<Icon name="camera" size={16} /> Retake
+					<button type="button" class="btn btn-sm btn-sky" disabled={busy} onclick={() => cameraInput?.click()}>
+						<Icon name="camera" size={16} /> Take photo
+					</button>
+					<button type="button" class="btn btn-sm btn-sky" disabled={busy} onclick={() => recordInput?.click()}>
+						<Icon name="video" size={16} /> Record video
 					</button>
 				</div>
 				<label class="field-label mt-4" for="composer-caption">Caption (optional)</label>
@@ -711,7 +813,9 @@
 				<div class="mt-3 flex items-center justify-between gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3.5 py-3">
 					<div>
 						<p class="font-display text-[15px] leading-tight">Show caption in notification</p>
-						<p class="text-xs text-[var(--ink-soft)]">Off = "📷 Sent you a picture".</p>
+						<p class="text-xs text-[var(--ink-soft)]">
+							Off = "{selectedIsVideo ? '🎥 Sent you a video' : '📷 Sent you a picture'}".
+						</p>
 					</div>
 					<Switch
 						checked={picturePreview}
@@ -725,33 +829,53 @@
 					class="flex flex-col items-center gap-2 rounded-[20px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-4 py-5 text-center"
 				>
 					<Pip size={92} pose="wink" soft />
-					<p class="font-display text-[17px] leading-tight">Pick a picture to send</p>
+					<p class="font-display text-[17px] leading-tight">Pick a photo or video to send</p>
 				</div>
 				<div class="mt-3 grid grid-cols-2 gap-2">
-					<button type="button" class="btn" disabled={busy} onclick={() => fileInput?.click()}>
-						<Icon name="image" size={18} /> Choose photo
+					<button type="button" class="btn col-span-2" disabled={busy} onclick={() => fileInput?.click()}>
+						<Icon name="image" size={18} /> Choose photo or video
 					</button>
 					<button type="button" class="btn btn-sky" disabled={busy} onclick={() => cameraInput?.click()}>
 						<Icon name="camera" size={18} /> Take photo
 					</button>
+					<button type="button" class="btn btn-sky" disabled={busy} onclick={() => recordInput?.click()}>
+						<Icon name="video" size={18} /> Record video
+					</button>
 				</div>
 			{/if}
-			<div
-				class="mt-3 flex items-start justify-between gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3.5 py-3"
-			>
-				<div class="min-w-0">
-					<p class="font-display text-[15px] leading-tight">Save location with this picture</p>
-					<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">{locationHint}</p>
+			{#if selectedIsVideo}
+				<!-- Videos keep their original bytes and have no EXIF GPS; location stays a photo-only feature. -->
+				<div
+					class="mt-3 flex items-start gap-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-3.5 py-3"
+				>
+					<span class="mt-0.5 shrink-0 text-[var(--ink-soft)]" aria-hidden="true">
+						<Icon name="map-pin" size={18} />
+					</span>
+					<div class="min-w-0">
+						<p class="font-display text-[15px] leading-tight">Videos don't save a location</p>
+						<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
+							Location is only attached to photos — this video will be sent without one.
+						</p>
+					</div>
 				</div>
-				<Switch
-					checked={keepLocation}
-					onchange={toggleLocation}
-					label="Save location with this picture"
-					tone="sky"
-					disabled={busy}
-				/>
-			</div>
-			{#if selectedFile && preparedBlob && !preparing}
+			{:else}
+				<div
+					class="mt-3 flex items-start justify-between gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3.5 py-3"
+				>
+					<div class="min-w-0">
+						<p class="font-display text-[15px] leading-tight">Save location with this photo</p>
+						<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">{locationHint}</p>
+					</div>
+					<Switch
+						checked={keepLocation}
+						onchange={toggleLocation}
+						label="Save location with this photo"
+						tone="sky"
+						disabled={busy}
+					/>
+				</div>
+			{/if}
+			{#if selectedFile && preparedBlob && !selectedIsVideo && !preparing}
 				<div
 					class="mt-2.5 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-3.5 py-2.5 text-xs leading-relaxed"
 					role="status"

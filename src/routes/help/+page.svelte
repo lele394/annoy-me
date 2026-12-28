@@ -153,8 +153,8 @@
 				<dd class="text-[var(--ink-soft)]">Open the app from an https:// link (or localhost), allow location for the site, and check Settings → Sharing → Location sharing is on. Location is only sampled while the app is open on screen — both of you share with each other the same way.</dd>
 			</div>
 			<div>
-				<dt class="font-semibold">The picture won't upload</dt>
-				<dd class="text-[var(--ink-soft)]">Pictures are shrunk on your phone to keep them quick (max ~2560 px). If one still fails, try a screenshot or a smaller image.</dd>
+				<dt class="font-semibold">The picture or video won't upload</dt>
+				<dd class="text-[var(--ink-soft)]">Photos are shrunk on your phone to keep them quick (max ~2560 px). Videos keep their original size and must be MP4, MOV or WebM, up to 90 MB. If one still fails, try a screenshot, a smaller image or a shorter video.</dd>
 			</div>
 		</dl>
 	</section>

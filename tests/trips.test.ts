@@ -388,7 +388,7 @@ describe('trips', () => {
 		expect(summary.notesPreview.endsWith('…')).toBe(true);
 	});
 
-	it('accepts videos in a trip, counts them separately and keeps them out of picture messages', async () => {
+	it('accepts videos in a trip, counts them separately and keeps a trip video out of picture messages', async () => {
 		const trip = trips.createTrip(owner, { title: 'With video', kind: 'duo' });
 		const poster = await tinyPng();
 		const mp4 = Buffer.concat([
@@ -422,7 +422,7 @@ describe('trips', () => {
 		expect(summary).toMatchObject({ imageCount: 2, videoCount: 1, locatedCount: 1 });
 		expect(summary.coverThumbUrl).toBe(`/api/v1/media/${still}?variant=thumb`);
 
-		// A trip video cannot be sent as a picture message (videos live in trips only).
+		// A video already attached to a trip cannot also be sent as a picture message.
 		expectApiError(
 			() =>
 				messages.createMessage(owner, {
@@ -430,8 +430,8 @@ describe('trips', () => {
 					kind: 'picture',
 					mediaId: video.id
 				}),
-			400,
-			'validation_error'
+			409,
+			'conflict'
 		);
 	});
 

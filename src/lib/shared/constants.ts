@@ -17,8 +17,9 @@ export const LIMITS = {
 	maxVoiceBytes: 10 * 1024 * 1024,
 	maxVoiceDurationMs: 5 * 60 * 1000,
 	/**
-	 * Videos (Trips only) keep the original bytes — no server transcode. 90 MiB leaves headroom for
-	 * the poster + multipart overhead under Cloudflare's 100 MB per-request limit.
+	 * Videos (Trips and Picture messages) keep the original bytes — no server transcode. 90 MiB
+	 * leaves headroom for the poster + multipart overhead under Cloudflare's 100 MB per-request
+	 * limit.
 	 */
 	maxVideoUploadBytes: 90 * 1024 * 1024,
 	/** Client-generated poster frame (JPEG) sent with a video; re-encoded to WebP ≤ this long edge. */

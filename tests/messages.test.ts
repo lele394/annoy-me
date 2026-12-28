@@ -687,6 +687,81 @@ describe('interaction retention (last N interactions, images saved forever)', ()
 	});
 });
 
+describe('video picture messages', () => {
+	function fakeMp4(extra = 64): Buffer {
+		const header = Buffer.alloc(24);
+		header.writeUInt32BE(24, 0);
+		header.write('ftyp', 4, 'latin1');
+		header.write('isom', 8, 'latin1');
+		header.write('isommp41', 16, 'latin1');
+		return Buffer.concat([header, Buffer.alloc(extra, 7)]);
+	}
+
+	it('sends a video as a picture message: shared thread, History, likes and push, with no location', async () => {
+		const owner = authFor('owner');
+		const partner = authFor('partner');
+		const video = await media.createVideoMediaFromUpload(fakeMp4(256), await tinyPng(), partner.user.id);
+		expect(video.mime).toBe('video/mp4');
+
+		const created = messages.createMessage(partner, {
+			clientId: makeClientId(),
+			kind: 'picture',
+			mediaId: video.id,
+			body: '  a little clip  ',
+			preview: true
+		});
+		expect(created.replayed).toBe(false);
+		expect(created.message).toMatchObject({
+			sender: 'partner',
+			kind: 'picture',
+			body: 'a little clip',
+			preview: true,
+			media: { id: video.id, mime: 'video/mp4', durationMs: null },
+			location: null,
+			favorite: false,
+			likes: { owner: false, partner: false }
+		});
+		expect(created.message.media?.fullUrl).toBe(`/api/v1/media/${video.id}`);
+		expect(created.message.media?.thumbUrl).toBe(`/api/v1/media/${video.id}?variant=thumb`);
+
+		// The other person sees the same video message in the shared thread and the History timeline.
+		expect(messages.listMessages(owner, { limit: 100 }).messages.some((m) => m.seq === created.message.seq && m.media?.mime === 'video/mp4')).toBe(true);
+		expect(messages.listPhotoHistory({ limit: 100 }).photos.some((p) => p.seq === created.message.seq && p.media?.mime === 'video/mp4')).toBe(true);
+
+		// Videos can be liked by either person, just like photos.
+		const liked = messages.setMessageFavorite(owner, created.message.seq, true);
+		expect(liked.likes).toEqual({ owner: true, partner: false });
+		expect(liked.favorite).toBe(true);
+
+		// Same media can only be attached once.
+		expectApiError(
+			() => messages.createMessage(owner, { clientId: makeClientId(), kind: 'picture', mediaId: video.id }),
+			409,
+			'conflict'
+		);
+
+		// Videos never carry a location (photos only).
+		const second = await media.createVideoMediaFromUpload(fakeMp4(128), await tinyPng(), partner.user.id);
+		expectApiError(
+			() =>
+				messages.createMessage(partner, {
+					clientId: makeClientId(),
+					kind: 'picture',
+					mediaId: second.id,
+					location: { lat: 48.85, lon: 2.35, source: 'device' }
+				}),
+			400,
+			'validation_error'
+		);
+		// A drawing must be an image, not a video.
+		expectApiError(
+			() => messages.createMessage(partner, { clientId: makeClientId(), kind: 'drawing', mediaId: second.id }),
+			400,
+			'validation_error'
+		);
+	});
+});
+
 describe('voice messages', () => {
 	function fakeWebm(extra = 0): Buffer {
 		return Buffer.concat([

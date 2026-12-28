@@ -90,7 +90,8 @@ export const api = {
 	del: <T>(path: string, body?: unknown) =>
 		apiFetch<T>(path, body === undefined ? { method: 'DELETE' } : { method: 'DELETE', body }),
 	upload: <T>(path: string, formData: FormData) =>
-		apiFetch<T>(path, { method: 'POST', formData, timeoutMs: 60_000 })
+		// Videos can be up to 90 MB, so uploads get a longer timeout than ordinary API calls.
+		apiFetch<T>(path, { method: 'POST', formData, timeoutMs: 180_000 })
 };
 
 export function errorMessage(err: unknown, fallback = 'Something went wrong.'): string {
