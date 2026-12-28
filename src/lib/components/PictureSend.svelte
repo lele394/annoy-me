@@ -1,0 +1,595 @@
+<script lang="ts">
+	import { onDestroy } from 'svelte';
+	import type { Message, PhotoLocation } from '#lib/shared/types.ts';
+	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
+	import {
+		duplicateHeadline,
+		duplicateUploaderNames,
+		duplicateUploaderSentence,
+		parseDuplicateDetails
+	} from '#lib/shared/duplicates.ts';
+	import { LIMITS } from '#lib/shared/constants.ts';
+	import { formatCoords, formatDateTime } from '#lib/client/format.ts';
+	import {
+		createVideoPoster,
+		currentDeviceLocation,
+		isVideoFile,
+		prepareImage
+	} from '#lib/client/images.ts';
+	import { noteSent } from '#lib/client/send-state.svelte.ts';
+	import { session } from '#lib/client/session.svelte.ts';
+	import { toasts } from '#lib/client/toast.svelte.ts';
+	import { newUuid } from '#lib/client/uuid.ts';
+	import Icon from './Icon.svelte';
+	import Pip from './Pip.svelte';
+	import SendSuccess from './SendSuccess.svelte';
+	import Switch from './Switch.svelte';
+
+	let config = $derived(session.me?.config);
+	let maxCaptionLength = $derived(config?.maxCaptionLength ?? 500);
+
+	let caption = $state('');
+	let picturePreview = $state(true);
+	let previewUrl = $state<string | null>(null);
+	let selectedFile = $state<File | null>(null);
+	/** True when the chosen file is a video (original bytes + poster instead of JPEG + EXIF). */
+	let selectedIsVideo = $state(false);
+	/** JPEG prepared for upload (photos only; null for videos). */
+	let preparedBlob = $state<Blob | null>(null);
+	/** Poster frame captured from the chosen video in the browser (videos only; null for photos). */
+	let videoPoster = $state<Blob | null>(null);
+	let preparing = $state(false);
+	/** GPS coordinates found in the chosen picture's EXIF tags on this phone (null = none). */
+	let exifGps = $state<{ lat: number; lon: number } | null>(null);
+	/** Capture date-time read from the picture's EXIF tags on this phone (ms; null = none). */
+	let exifTakenAt = $state<number | null>(null);
+	/** Picture location toggle: on = keep/attach location, off = strip all location data (photos only). */
+	let keepLocation = $state(true);
+
+	let stage = $state<'idle' | 'preparing' | 'locating' | 'uploading' | 'sending'>('idle');
+	let error = $state<string | null>(null);
+	let pendingClientId = $state<string | null>(null);
+	let uploadedMediaId = $state<string | null>(null);
+	/** Inline card shown when the chosen picture was already uploaded (by either person). */
+	let duplicate = $state<{ headline: string; sentence: string } | null>(null);
+	let sentLabel = $state<string | null>(null);
+
+	let fileInput = $state<HTMLInputElement | undefined>(undefined);
+	let cameraInput = $state<HTMLInputElement | undefined>(undefined);
+	let recordInput = $state<HTMLInputElement | undefined>(undefined);
+
+	let trimmedCaption = $derived(caption.trim());
+	let busy = $derived(stage !== 'idle');
+
+	let valid = $derived.by(() => {
+		if (preparing || trimmedCaption.length > maxCaptionLength) return false;
+		if (selectedIsVideo) {
+			return (
+				selectedFile !== null &&
+				videoPoster !== null &&
+				selectedFile.size > 0 &&
+				selectedFile.size <= LIMITS.maxVideoUploadBytes
+			);
+		}
+		return preparedBlob !== null;
+	});
+
+	let sendLabel = $derived(
+		stage === 'uploading'
+			? 'Uploading…'
+			: stage === 'sending'
+				? 'Sending…'
+				: stage === 'locating'
+					? 'Finding location…'
+					: preparing
+						? selectedIsVideo
+							? 'Preparing video…'
+							: 'Preparing photo…'
+						: selectedIsVideo
+							? 'Send video'
+							: 'Send picture'
+	);
+
+	/** Human-readable explanation of what the location toggle will do for the chosen photo. */
+	let locationHint = $derived.by(() => {
+		if (!keepLocation) return 'Location data is stripped from this photo.';
+		if (exifGps) {
+			return `Found in the photo: ${exifGps.lat.toFixed(4)}, ${exifGps.lon.toFixed(4)} — it will be saved with the photo.`;
+		}
+		if (typeof navigator !== 'undefined' && !('geolocation' in navigator)) {
+			return "No location in the photo, and this device can't share its location here — it will be sent without a location.";
+		}
+		return 'No location in the photo — your current location will be used when you send.';
+	});
+
+	/** Only show the iPhone picker tip on iOS when the file we received had no geotag. */
+	let showIosPickerHint = $derived.by(() => {
+		if (exifGps || selectedIsVideo || typeof navigator === 'undefined') return false;
+		const ua = navigator.userAgent || '';
+		return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+	});
+
+	function onCaptionInput(value: string): void {
+		caption = value;
+		pendingClientId = null;
+		error = null;
+	}
+
+	function toggleLocation(next: boolean): void {
+		keepLocation = next;
+		// The photo's meaning changes → make a retry a fresh message.
+		pendingClientId = null;
+		error = null;
+		// Re-prepare the chosen photo so its EXIF either keeps or drops the GPS tags.
+		if (selectedFile && !selectedIsVideo) {
+			const token = ++fileToken;
+			preparing = true;
+			stage = 'preparing';
+			void prepareChosen(selectedFile, token, false);
+		}
+	}
+
+	let fileToken = 0;
+
+	/**
+	 * Prepare the chosen file. Photos: read EXIF (GPS + date) and build the JPEG together, so the
+	 * Send button only becomes enabled once both are ready and a quick tap can never send a
+	 * geotagged photo without its location (original EXIF re-attached; GPS removed when the
+	 * location switch is OFF). Videos: keep the original bytes and capture a poster frame in the
+	 * browser (`createVideoPoster`); videos never carry EXIF/location.
+	 */
+	async function prepareChosen(file: File, token: number, video: boolean): Promise<void> {
+		try {
+			if (video) {
+				if (file.size > LIMITS.maxVideoUploadBytes) {
+					throw new Error('video too large');
+				}
+				const poster = await createVideoPoster(file);
+				if (token !== fileToken) return;
+				videoPoster = poster.blob;
+				preparedBlob = null;
+				exifGps = null;
+				exifTakenAt = null;
+				uploadedMediaId = null;
+			} else {
+				const prepared = await prepareImage(file, {
+					maxBytes: config?.maxUploadBytes ?? LIMITS.maxUploadBytes,
+					keepLocation
+				});
+				if (token !== fileToken) return;
+				preparedBlob = prepared.blob;
+				videoPoster = null;
+				exifGps = prepared.meta.gps;
+				exifTakenAt = prepared.meta.takenAt;
+				uploadedMediaId = null;
+			}
+		} catch {
+			if (token === fileToken) {
+				if (video) {
+					const mb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
+					error =
+						file.size > LIMITS.maxVideoUploadBytes
+							? `That video is too large (max ${mb} MB).`
+							: "Couldn't read that video — try another one (MP4, MOV or WebM).";
+					videoPoster = null;
+				} else {
+					error = "Couldn't read that image — try another one.";
+					preparedBlob = null;
+					exifGps = null;
+					exifTakenAt = null;
+				}
+			}
+		} finally {
+			if (token === fileToken) {
+				preparing = false;
+				stage = 'idle';
+			}
+		}
+	}
+
+	async function onFileChosen(event: Event): Promise<void> {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0] ?? null;
+		input.value = '';
+		if (!file) return;
+		error = null;
+		duplicate = null;
+		if (previewUrl) URL.revokeObjectURL(previewUrl);
+		previewUrl = URL.createObjectURL(file);
+		const video = isVideoFile(file);
+		selectedFile = file;
+		selectedIsVideo = video;
+		preparedBlob = null;
+		videoPoster = null;
+		exifGps = null;
+		exifTakenAt = null;
+		uploadedMediaId = null;
+		pendingClientId = null;
+		preparing = true;
+		stage = 'preparing';
+		const token = ++fileToken;
+		await prepareChosen(file, token, video);
+	}
+
+	function resetDraft(): void {
+		caption = '';
+		selectedFile = null;
+		selectedIsVideo = false;
+		preparedBlob = null;
+		videoPoster = null;
+		exifGps = null;
+		exifTakenAt = null;
+		uploadedMediaId = null;
+		if (previewUrl) URL.revokeObjectURL(previewUrl);
+		previewUrl = null;
+	}
+
+	function finish(): void {
+		const sentVideo = selectedIsVideo;
+		const label = sentVideo ? 'Video sent' : 'Picture sent';
+		stage = 'idle';
+		error = null;
+		duplicate = null;
+		pendingClientId = null;
+		resetDraft();
+		noteSent(label);
+		toasts.show(sentVideo ? 'Video sent 🎥' : 'Picture sent 📸', 'success');
+		sentLabel = label;
+	}
+
+	function sendAnother(): void {
+		sentLabel = null;
+		error = null;
+		duplicate = null;
+		pendingClientId = null;
+	}
+
+	onDestroy(() => {
+		fileToken += 1;
+		if (previewUrl) URL.revokeObjectURL(previewUrl);
+	});
+
+	async function send(): Promise<void> {
+		if (busy || !valid) return;
+		error = null;
+		duplicate = null;
+		if (!pendingClientId) pendingClientId = newUuid();
+		const clientId = pendingClientId;
+		try {
+			// Photo location: EXIF GPS first, then the device's current location (if the toggle is
+			// on). Videos have no GPS tags, so they are always sent without a location.
+			let photoLocation: PhotoLocation | null = null;
+			if (!selectedIsVideo && keepLocation) {
+				if (exifGps) {
+					photoLocation = { lat: exifGps.lat, lon: exifGps.lon, accuracyM: null, source: 'exif' };
+				} else {
+					stage = 'locating';
+					photoLocation = await currentDeviceLocation();
+					if (!photoLocation) {
+						toasts.show("Couldn't get your location — sending the photo without it.", 'default');
+					}
+				}
+			}
+			stage = 'uploading';
+			if (selectedIsVideo) {
+				if (!selectedFile || !videoPoster) {
+					stage = 'idle';
+					error = 'Pick a video first.';
+					return;
+				}
+			} else if (!preparedBlob) {
+				stage = 'idle';
+				error = 'Pick a photo or video first.';
+				return;
+			}
+			if (!uploadedMediaId) {
+				const form = new FormData();
+				if (selectedIsVideo && selectedFile && videoPoster) {
+					// Videos keep their original bytes; the browser-captured poster is the thumbnail.
+					form.append(
+						'file',
+						new File([selectedFile], selectedFile.name || 'video.mp4', {
+							type: selectedFile.type || 'video/mp4'
+						})
+					);
+					form.append('poster', new File([videoPoster], 'poster.jpg', { type: 'image/jpeg' }));
+				} else if (preparedBlob) {
+					form.append('file', new File([preparedBlob], 'upload.jpg', { type: 'image/jpeg' }));
+				}
+				const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
+				uploadedMediaId = uploaded.media.id;
+			}
+			stage = 'sending';
+			const payload: Record<string, unknown> = {
+				clientId,
+				kind: 'picture',
+				mediaId: uploadedMediaId,
+				preview: picturePreview
+			};
+			if (trimmedCaption) payload.body = trimmedCaption;
+			if (photoLocation) payload.location = photoLocation;
+			await api.post<{ message: Message }>('/api/v1/messages', payload);
+			finish();
+		} catch (err) {
+			stage = 'idle';
+			if (err instanceof ApiError && err.code === 'duplicate_media') {
+				// Already uploaded (by either person): the server skipped it — show who uploaded it.
+				const details = parseDuplicateDetails(err.details);
+				const names = details
+					? duplicateUploaderNames(details, session.me?.user.role ?? 'owner')
+					: [];
+				pendingClientId = null;
+				error = null;
+				duplicate = {
+					headline: duplicateHeadline(1),
+					sentence: duplicateUploaderSentence(names)
+				};
+				return;
+			}
+			error = errorMessage(err, 'Could not send that. Try again.');
+		}
+	}
+</script>
+
+{#if sentLabel}
+	<SendSuccess label={sentLabel} onanother={sendAnother} />
+{:else}
+	<div class="mt-4">
+		<!-- Library picker: photos and videos. Separate capture inputs so phones offer the camera
+		     (photo) and camcorder (video) directly; both feed the same preview/prepare pipeline. -->
+		<input
+			bind:this={fileInput}
+			type="file"
+			accept="image/*,video/*"
+			class="sr-only"
+			tabindex="-1"
+			aria-hidden="true"
+			onchange={onFileChosen}
+		/>
+		<input
+			bind:this={cameraInput}
+			type="file"
+			accept="image/*"
+			capture="environment"
+			class="sr-only"
+			tabindex="-1"
+			aria-hidden="true"
+			onchange={onFileChosen}
+		/>
+		<input
+			bind:this={recordInput}
+			type="file"
+			accept="video/*"
+			capture="environment"
+			class="sr-only"
+			tabindex="-1"
+			aria-hidden="true"
+			onchange={onFileChosen}
+		/>
+
+		{#if previewUrl}
+			<div
+				class="relative overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] shadow-[3px_3px_0_0_var(--pop-shadow)] {selectedIsVideo
+					? 'bg-black'
+					: 'bg-[var(--sunken)]'}"
+			>
+				{#if selectedIsVideo}
+					<!-- svelte-ignore a11y_media_has_caption -->
+					<video
+						src={previewUrl}
+						controls
+						playsinline
+						preload="metadata"
+						class="block max-h-64 w-full bg-black object-contain"
+						aria-label="Preview of the video you picked"
+					></video>
+				{:else}
+					<img src={previewUrl} alt="What you picked" class="block max-h-64 w-full object-contain" />
+				{/if}
+				{#if preparing}
+					<div
+						class="absolute inset-0 flex items-center justify-center bg-[var(--scrim)] text-sm font-semibold text-white"
+						role="status"
+						aria-live="polite"
+					>
+						{selectedIsVideo ? 'Preparing video…' : 'Preparing photo…'}
+					</div>
+				{/if}
+			</div>
+			<div class="mt-3 grid grid-cols-2 gap-2">
+				<button
+					type="button"
+					class="btn btn-sm col-span-2"
+					disabled={busy}
+					onclick={() => fileInput?.click()}
+				>
+					<Icon name="image" size={16} /> Choose another
+				</button>
+				<button
+					type="button"
+					class="btn btn-sm btn-sky"
+					disabled={busy}
+					onclick={() => cameraInput?.click()}
+				>
+					<Icon name="camera" size={16} /> Take photo
+				</button>
+				<button
+					type="button"
+					class="btn btn-sm btn-sky"
+					disabled={busy}
+					onclick={() => recordInput?.click()}
+				>
+					<Icon name="video" size={16} /> Record video
+				</button>
+			</div>
+			<label class="field-label mt-4" for="send-picture-caption">Caption (optional)</label>
+			<input
+				id="send-picture-caption"
+				class="input"
+				type="text"
+				placeholder="say something about it…"
+				maxlength={maxCaptionLength}
+				value={caption}
+				oninput={(event) => onCaptionInput(event.currentTarget.value)}
+				disabled={busy}
+			/>
+			<div
+				class="mt-3 flex items-center justify-between gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3.5 py-3"
+			>
+				<div>
+					<p class="font-display text-[15px] leading-tight">Show caption in notification</p>
+					<p class="text-xs text-[var(--ink-soft)]">
+						Off = "{selectedIsVideo ? '🎥 Sent you a video' : '📷 Sent you a picture'}".
+					</p>
+				</div>
+				<Switch
+					checked={picturePreview}
+					onchange={(next) => (picturePreview = next)}
+					label="Show caption in notification"
+					tone="sky"
+					disabled={busy}
+				/>
+			</div>
+		{:else}
+			<div
+				class="flex flex-col items-center gap-2 rounded-[20px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-4 py-6 text-center"
+			>
+				<Pip size={96} pose="wink" soft />
+				<p class="font-display text-[17px] leading-tight">Pick a photo or video to send</p>
+			</div>
+			<div class="mt-3 grid grid-cols-2 gap-2">
+				<button type="button" class="btn col-span-2" disabled={busy} onclick={() => fileInput?.click()}>
+					<Icon name="image" size={18} /> Choose photo or video
+				</button>
+				<button
+					type="button"
+					class="btn btn-sky"
+					disabled={busy}
+					onclick={() => cameraInput?.click()}
+				>
+					<Icon name="camera" size={18} /> Take photo
+				</button>
+				<button
+					type="button"
+					class="btn btn-sky"
+					disabled={busy}
+					onclick={() => recordInput?.click()}
+				>
+					<Icon name="video" size={18} /> Record video
+				</button>
+			</div>
+		{/if}
+
+		{#if selectedIsVideo}
+			<!-- Videos keep their original bytes and have no EXIF GPS; location stays a photo-only feature. -->
+			<div
+				class="mt-3 flex items-start gap-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-3.5 py-3"
+			>
+				<span class="mt-0.5 shrink-0 text-[var(--ink-soft)]" aria-hidden="true">
+					<Icon name="map-pin" size={18} />
+				</span>
+				<div class="min-w-0">
+					<p class="font-display text-[15px] leading-tight">Videos don't save a location</p>
+					<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
+						Location is only attached to photos — this video will be sent without one.
+					</p>
+				</div>
+			</div>
+		{:else}
+			<div
+				class="mt-3 flex items-start justify-between gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3.5 py-3"
+			>
+				<div class="min-w-0">
+					<p class="font-display text-[15px] leading-tight">Save location with this photo</p>
+					<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">{locationHint}</p>
+				</div>
+				<Switch
+					checked={keepLocation}
+					onchange={toggleLocation}
+					label="Save location with this photo"
+					tone="sky"
+					disabled={busy}
+				/>
+			</div>
+		{/if}
+
+		{#if selectedFile && preparedBlob && !selectedIsVideo && !preparing}
+			<div
+				class="mt-2.5 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-3.5 py-2.5 text-xs leading-relaxed"
+				role="status"
+				aria-live="polite"
+			>
+				<p class="eyebrow text-[10px]">Read on this phone</p>
+				<p class="mt-1">
+					<span class="font-semibold">Geotag:</span>
+					{#if exifGps}
+						found — {formatCoords(exifGps.lat, exifGps.lon)}
+					{:else}
+						not in this file
+					{/if}
+					<span class="mx-1 text-[var(--hairline)]">·</span>
+					<span class="font-semibold">Date-time:</span>
+					{#if exifTakenAt !== null}
+						{formatDateTime(new Date(exifTakenAt).toISOString())}
+					{:else}
+						not in this file
+					{/if}
+				</p>
+				{#if !exifGps && showIosPickerHint}
+					<p class="mt-1 text-[var(--ink-soft)]">
+						On iPhone, the photo picker only shares location when you tap Options → Include Location.
+						Photos taken with the in-app camera don't include a GPS tag.
+					</p>
+				{/if}
+			</div>
+		{/if}
+
+		{#if duplicate}
+			<div
+				class="mt-3 flex items-start gap-3 rounded-[18px] border-2 border-[var(--pop-border)] bg-[var(--butter-soft)] px-3.5 py-3"
+				role="alert"
+			>
+				<span
+					class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+					aria-hidden="true"
+				>
+					<Icon name="copy" size={20} />
+				</span>
+				<div class="min-w-0 flex-1">
+					<p class="font-display text-[16px] leading-tight">{duplicate.headline}</p>
+					<p class="mt-0.5 text-sm font-medium">{duplicate.sentence}</p>
+					<p class="mt-1 text-xs leading-snug text-[var(--ink-soft)]">
+						The same picture is already in your shared thread or history, so it wasn't uploaded again.
+					</p>
+					<button type="button" class="btn btn-sm mt-2" onclick={() => (duplicate = null)}>OK</button>
+				</div>
+			</div>
+		{/if}
+
+		{#if error}
+			<p
+				class="mt-3 rounded-[16px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-2.5 text-sm font-medium"
+				role="alert"
+			>
+				{error}
+			</p>
+		{/if}
+
+		<button
+			type="button"
+			class="btn btn-primary btn-lg btn-block mt-4"
+			disabled={!valid || busy}
+			onclick={send}
+		>
+			{#if busy || preparing}
+				<span
+					class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+					aria-hidden="true"
+				></span>
+			{:else}
+				<Icon name="send" size={19} />
+			{/if}
+			{sendLabel}
+		</button>
+	</div>
+{/if}

@@ -29,6 +29,7 @@
 		'label',
 		'audio',
 		'video',
+		'canvas',
 		'[contenteditable=""]',
 		'[contenteditable="true"]',
 		'[role="slider"]',

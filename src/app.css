@@ -644,6 +644,60 @@
 		outline: none;
 	}
 
+	/* Send → Draw studio: a fixed, visual-viewport-sized page so the canvas never scrolls away.
+	   Header, square stage and caption/Send row are flex rows; only the canvas sizes to the space
+	   left between them. Bottom padding leaves room for the dock (same 92 px as .chat-page). */
+	.draw-page {
+		position: fixed;
+		top: var(--draw-vv-top, 0px);
+		left: 0;
+		right: 0;
+		width: 100%;
+		max-width: 560px;
+		height: var(--draw-vv-height, 100dvh);
+		/* Centre without transform so fixed popups/overlays are never trapped in the 560px column. */
+		margin-inline: auto;
+		margin-block: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding-top: calc(10px + env(safe-area-inset-top));
+		padding-inline: 16px;
+		padding-bottom: calc(92px + env(safe-area-inset-bottom));
+		overflow: hidden;
+		background: var(--paper);
+		overscroll-behavior: contain;
+	}
+	/* Mobile keyboard open while typing a caption: hide the dock, drop the dock padding and tuck
+	   the notification-preview row away so the caption + Send sit right above the keyboard. */
+	html.draw-keyboard-open .nav-dock {
+		display: none;
+	}
+	html.draw-keyboard-open .draw-page {
+		padding-bottom: calc(10px + env(safe-area-inset-bottom));
+	}
+	html.draw-keyboard-open .draw-preview-row {
+		/* Tailwind's .flex utility layer beats a plain component rule; keep the row out of the way. */
+		display: none !important;
+	}
+	/* Short landscape viewports (phones on their side): drop the optional preview row too so the
+	   canvas, tools and Send row always fit. Rotate upright to reach the notification toggle. */
+	@media (max-height: 560px) {
+		.draw-preview-row {
+			display: none !important;
+		}
+	}
+	.draw-palette {
+		overflow-x: auto;
+		overflow-y: hidden;
+		scrollbar-width: none;
+		-webkit-overflow-scrolling: touch;
+		overscroll-behavior-x: contain;
+	}
+	.draw-palette::-webkit-scrollbar {
+		display: none;
+	}
+
 	/* ---------------------------------------------------------------- toasts */
 	.toast {
 		pointer-events: auto;

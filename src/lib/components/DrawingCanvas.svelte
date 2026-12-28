@@ -9,14 +9,18 @@
 	} from '#lib/shared/flood-fill.ts';
 	import Icon from './Icon.svelte';
 
+	type Tool = 'pen' | 'eraser' | 'fill';
+	type Background = 'light' | 'dark';
+
 	interface Props {
+		/** Canvas background; bindable so the page header can show the Paper / Night toggle. */
+		bg?: Background;
+		/** True while a send is in flight: blocks drawing and tool changes. */
+		disabled?: boolean;
 		onchange?: (hasInk: boolean) => void;
 	}
 
-	let { onchange }: Props = $props();
-
-	type Tool = 'pen' | 'eraser' | 'fill';
-	type Bg = 'light' | 'dark';
+	let { bg = $bindable<Background>('light'), disabled = false, onchange }: Props = $props();
 
 	const COLORS = [
 		{ name: 'Ink', value: '#1f1b2d' },
@@ -28,42 +32,55 @@
 		{ name: 'Grape', value: '#a77bff' },
 		{ name: 'White', value: '#ffffff' }
 	];
-	const BACKGROUNDS: Record<Bg, string> = { light: '#ffffff', dark: '#17141f' };
+	const TOOLS: ReadonlyArray<{ id: Tool; label: string; icon: string }> = [
+		{ id: 'pen', label: 'Pen', icon: 'pencil' },
+		{ id: 'fill', label: 'Fill', icon: 'fill' },
+		{ id: 'eraser', label: 'Eraser', icon: 'eraser' }
+	];
+	const BACKGROUNDS: Record<Background, string> = { light: '#ffffff', dark: '#17141f' };
 	const INK = '#1f1b2d';
 	const WHITE = '#ffffff';
 	const LOGICAL = 1000; // internal drawing resolution
 	const BRUSH = 18; // stroke width in logical units
 	const RECENT_KEY = 'am.draw.customColors';
 	const RECENT_MAX = 6;
+	const FRAME_MAX = 520;
+	const FRAME_MIN = 48;
 
 	type Point = { x: number; y: number };
 	type Action =
 		| { kind: 'stroke'; tool: 'pen' | 'eraser'; color: string; points: Point[] }
 		| { kind: 'fill'; color: string; x: number; y: number };
 
-	let bg = $state<Bg>('light');
 	let tool = $state<Tool>('pen');
 	let color = $state(INK);
 	let actions = $state<Action[]>([]);
 	let canvasEl = $state<HTMLCanvasElement | undefined>(undefined);
-
-	// ---- advanced colour picker
-	let advancedOpen = $state(false);
-	/** Draft colour of the advanced picker ("#rrggbb"). */
-	let customInput = $state('#a77bff');
-	let customError = $state<string | null>(null);
+	let stageEl = $state<HTMLDivElement | undefined>(undefined);
+	/** Side of the square canvas frame in CSS px (largest square that fits the stage). */
+	let frameSize = $state(280);
 	/** Recently used custom colours (newest first), kept on this device. */
 	let recentColors = $state<string[]>([]);
 
 	let active = false;
+	let activePointer: number | null = null;
 	let current: Extract<Action, { kind: 'stroke' }> | null = null;
 
 	let hasInk = $derived(actions.length > 0);
-	let colorLabel = $derived(
-		COLORS.find((swatch) => swatch.value === color)?.name ?? color.toUpperCase()
-	);
 	let isCustomColor = $derived(!COLORS.some((swatch) => swatch.value === color));
+	let customSelected = $derived(isCustomColor && tool !== 'eraser');
+	let toolLabel = $derived(
+		tool === 'eraser' ? 'Eraser' : tool === 'fill' ? `Fill · ${color.toUpperCase()}` : `Brush · ${color.toUpperCase()}`
+	);
 	let canvasCursor = $derived(tool === 'fill' ? 'cell' : 'crosshair');
+
+	/** Ink or white text for a swatch fill (keeps checks / icons readable on custom colours). */
+	function textOn(hex: string): string {
+		const rgba = hexToRgba(hex);
+		if (!rgba) return WHITE;
+		const luminance = (0.299 * rgba.r + 0.587 * rgba.g + 0.114 * rgba.b) / 255;
+		return luminance > 0.62 ? INK : WHITE;
+	}
 
 	onMount(() => {
 		try {
@@ -78,6 +95,26 @@
 			// recents are a nice-to-have
 		}
 		renderAll();
+	});
+
+	// Keep the square frame as large as the stage allows: first on mount, then whenever the stage
+	// resizes (window resize, mobile keyboard opening over the caption field, orientation change).
+	$effect(() => {
+		const el = stageEl;
+		if (!el) return;
+		const measure = (): void => {
+			const rect = el.getBoundingClientRect();
+			if (rect.width < 1 || rect.height < 1) return;
+			frameSize = Math.max(FRAME_MIN, Math.floor(Math.min(rect.width, rect.height, FRAME_MAX)));
+		};
+		measure();
+		const observer = new ResizeObserver(measure);
+		observer.observe(el);
+		window.addEventListener('resize', measure);
+		return () => {
+			observer.disconnect();
+			window.removeEventListener('resize', measure);
+		};
 	});
 
 	$effect(() => {
@@ -138,7 +175,7 @@
 		for (const action of actions) paintAction(ctx, action);
 	}
 
-	function position(event: PointerEvent): Point {
+	function position(event: { clientX: number; clientY: number }): Point {
 		const rect = canvasEl!.getBoundingClientRect();
 		const scale = LOGICAL / rect.width;
 		return {
@@ -148,6 +185,7 @@
 	}
 
 	function applyFill(point: Point): void {
+		if (disabled) return;
 		const ctx = ctxOf();
 		const fill = hexToRgba(color);
 		if (!ctx || !fill) return;
@@ -162,6 +200,7 @@
 	}
 
 	function startStroke(event: PointerEvent): void {
+		if (disabled || active) return; // one stroke at a time: a second finger/palm is ignored
 		if (event.pointerType === 'mouse' && event.button !== 0) return;
 		event.preventDefault();
 		if (tool === 'fill') {
@@ -175,6 +214,7 @@
 		} catch {
 			// pointer capture is best effort
 		}
+		activePointer = event.pointerId;
 		const point = position(event);
 		current = {
 			kind: 'stroke',
@@ -191,27 +231,35 @@
 	}
 
 	function moveStroke(event: PointerEvent): void {
-		if (!active || !current) return;
+		if (!active || !current || event.pointerId !== activePointer) return;
 		event.preventDefault();
 		const ctx = ctxOf();
 		if (!ctx) return;
-		const point = position(event);
-		const last = current.points[current.points.length - 1];
-		if (Math.hypot(point.x - last.x, point.y - last.y) < 1.5) return;
-		current.points.push(point);
-		ctx.strokeStyle = current.color;
-		ctx.lineWidth = BRUSH;
-		ctx.lineCap = 'round';
-		ctx.lineJoin = 'round';
-		ctx.beginPath();
-		ctx.moveTo(last.x, last.y);
-		ctx.lineTo(point.x, point.y);
-		ctx.stroke();
+		// Coalesced events carry the sub-frame samples phones report while the finger moves fast.
+		const samples =
+			typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : [];
+		const points = samples.length > 0 ? samples : [event];
+		for (const sample of points) {
+			const point = position(sample);
+			const last = current.points[current.points.length - 1];
+			if (Math.hypot(point.x - last.x, point.y - last.y) < 1.5) continue;
+			current.points.push(point);
+			ctx.strokeStyle = current.color;
+			ctx.lineWidth = BRUSH;
+			ctx.lineCap = 'round';
+			ctx.lineJoin = 'round';
+			ctx.beginPath();
+			ctx.moveTo(last.x, last.y);
+			ctx.lineTo(point.x, point.y);
+			ctx.stroke();
+		}
 	}
 
 	function endStroke(event: PointerEvent): void {
 		if (!active || !current) return;
+		if (event.pointerId !== activePointer) return;
 		active = false;
+		activePointer = null;
 		const finished = current;
 		current = null;
 		try {
@@ -229,7 +277,7 @@
 		onchange?.(actions.length > 0);
 	}
 
-	/** Clear the canvas (also callable by the parent after a successful send). */
+	/** Clear the canvas (also callable by the parent after a successful send / Send another). */
 	export function clear(): void {
 		if (actions.length === 0) {
 			renderAll();
@@ -279,269 +327,181 @@
 
 	function choosePreset(value: string): void {
 		chooseColor(value);
-		customError = null;
-	}
-
-	function openAdvanced(): void {
-		advancedOpen = !advancedOpen;
-		customError = null;
-		if (advancedOpen) customInput = color;
 	}
 
 	/** Live colour from the native colour well: becomes the brush colour right away. */
 	function onNativeColorInput(event: Event): void {
 		const value = normalizeHexColor((event.currentTarget as HTMLInputElement).value);
 		if (!value) return;
-		customInput = value;
-		customError = null;
 		chooseColor(value);
 	}
 
 	function onNativeColorChange(event: Event): void {
 		const value = normalizeHexColor((event.currentTarget as HTMLInputElement).value);
 		if (!value) return;
-		customInput = value;
 		rememberCustom(value);
 		chooseColor(value);
-	}
-
-	function applyCustomColor(): void {
-		const normalized = normalizeHexColor(customInput);
-		if (!normalized) {
-			customError = 'Use a hex colour like #6B9BFF.';
-			return;
-		}
-		customError = null;
-		customInput = normalized;
-		rememberCustom(normalized);
-		chooseColor(normalized);
-	}
-
-	function applyCustomSubmit(event: SubmitEvent): void {
-		event.preventDefault();
-		applyCustomColor();
 	}
 
 	function pickRecent(value: string): void {
-		customInput = value;
-		customError = null;
 		chooseColor(value);
 		rememberCustom(value);
 	}
-
-	function chooseBackground(next: Bg): void {
-		if (bg === next) return;
-		bg = next;
-		// Keep the brush visible on the new background.
-		if (next === 'dark' && color === INK) color = WHITE;
-		if (next === 'light' && color === WHITE) color = INK;
-	}
-
-	function toolLabel(): string {
-		if (tool === 'eraser') return 'Eraser';
-		if (tool === 'fill') return `Fill · ${colorLabel}`;
-		return `Brush · ${colorLabel}`;
-	}
 </script>
 
-<div>
-	<div class="flex items-center justify-between gap-2">
-		<p class="field-label !mb-0">Your doodle</p>
-		<div class="flex gap-1" role="group" aria-label="Canvas background">
-			<button
-				type="button"
-				class="min-h-8 rounded-full border-2 px-3 font-display text-[12px] font-semibold {bg === 'light'
-					? 'border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)]'
-					: 'border-[var(--hairline)] bg-[var(--card)] text-[var(--ink-soft)]'}"
-				aria-pressed={bg === 'light'}
-				onclick={() => chooseBackground('light')}
-			>
-				Paper
-			</button>
-			<button
-				type="button"
-				class="min-h-8 rounded-full border-2 px-3 font-display text-[12px] font-semibold {bg === 'dark'
-					? 'border-[var(--pop-border)] bg-[var(--ink)] text-[var(--paper)]'
-					: 'border-[var(--hairline)] bg-[var(--card)] text-[var(--ink-soft)]'}"
-				aria-pressed={bg === 'dark'}
-				onclick={() => chooseBackground('dark')}
-			>
-				Night
-			</button>
-		</div>
-	</div>
-
+<!--
+	The drawing studio surface: a square canvas that always fills the available stage and a compact
+	two-row tray (colours, tools, undo/clear) sized for thumbs. The page owns the header, caption
+	and Send row; see routes/(app)/send/draw/+page.svelte.
+-->
+<div class="flex min-h-0 min-w-0 flex-1 flex-col gap-2" data-no-section-swipe>
 	<div
-		class="relative mt-2.5 overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
-		style="background: {BACKGROUNDS[bg]}"
+		bind:this={stageEl}
+		class="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden"
 	>
-		<canvas
-			bind:this={canvasEl}
-			width={LOGICAL}
-			height={LOGICAL}
-			class="block aspect-square w-full touch-none select-none"
-			style="cursor: {canvasCursor};"
-			aria-label={tool === 'fill'
-				? 'Drawing canvas. Fill tool: tap a closed area to fill it with the current colour.'
-				: 'Drawing canvas. Draw with your finger or mouse.'}
-			onpointerdown={startStroke}
-			onpointermove={moveStroke}
-			onpointerup={endStroke}
-			onpointercancel={endStroke}
-		>
-			Your browser doesn't support the drawing canvas.
-		</canvas>
-		{#if !hasInk}
-			<!-- Fixed colours: the overlay sits on the canvas, whose colour is the same in light and dark themes. -->
-			<div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 px-6 text-center">
-				<span class="font-display text-[16px] font-semibold {bg === 'dark' ? 'text-white' : 'text-[#1F1B2D]'}">
-					Draw something
-				</span>
-			</div>
-		{/if}
-	</div>
-
-	<!-- default palette + advanced colour picker -->
-	<div class="mt-3 flex flex-wrap items-center gap-2" role="group" aria-label="Brush colour">
-		{#each COLORS as swatch (swatch.value)}
-			{const selected = $derived(tool !== 'eraser' && color === swatch.value)}
-			<button
-				type="button"
-				class="h-8 w-8 rounded-full border-2 border-[var(--pop-border)] transition-transform {selected
-					? 'scale-110 shadow-[0_0_0_2px_var(--paper),0_0_0_4px_var(--pop-border)]'
-					: 'active:scale-95'}"
-				style="background: {swatch.value};"
-				aria-label="{swatch.name} brush"
-				aria-pressed={selected}
-				onclick={() => choosePreset(swatch.value)}
-			></button>
-		{/each}
-		<button
-			type="button"
-			class="btn btn-sm {advancedOpen || isCustomColor ? 'btn-butter' : ''}"
-			aria-expanded={advancedOpen}
-			aria-controls="draw-advanced-colors"
-			onclick={openAdvanced}
-		>
-			<Icon name="droplet" size={15} /> Advanced
-			<Icon name={advancedOpen ? 'chevron-down' : 'chevron-right'} size={14} />
-		</button>
-	</div>
-
-	{#if advancedOpen}
 		<div
-			id="draw-advanced-colors"
-			class="mt-2.5 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] p-3"
+			class="relative shrink-0 overflow-hidden rounded-[22px] border-2 border-[var(--pop-border)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
+			style="width: {frameSize}px; height: {frameSize}px; background: {BACKGROUNDS[bg]};"
+			data-draw-frame
 		>
-			<div class="flex items-end gap-2">
-				<div class="shrink-0">
-					<label class="field-label" for="draw-color-well">Pick a colour</label>
-					<input
-						id="draw-color-well"
-						type="color"
-						class="h-11 w-14 cursor-pointer rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--card)] p-1 shadow-[2px_2px_0_0_color-mix(in_srgb,var(--pop-shadow)_35%,transparent)]"
-						value={normalizeHexColor(customInput) ?? '#000000'}
-						oninput={onNativeColorInput}
-						onchange={onNativeColorChange}
-					/>
-				</div>
-				<form class="min-w-0 flex-1" onsubmit={applyCustomSubmit}>
-					<label class="field-label" for="draw-color-hex">Or type a hex code</label>
-					<div class="flex items-center gap-1.5">
-						<span
-							class="h-11 w-11 shrink-0 rounded-[14px] border-2 border-[var(--pop-border)]"
-							style="background: {normalizeHexColor(customInput) ?? '#ffffff'};"
-							aria-hidden="true"
-						></span>
-						<input
-							id="draw-color-hex"
-							class="input !min-h-11 !px-2.5 !text-[13px] font-mono uppercase"
-							type="text"
-							inputmode="text"
-							autocomplete="off"
-							autocapitalize="characters"
-							spellcheck="false"
-							maxlength="7"
-							placeholder="#6B9BFF"
-							value={customInput}
-							oninput={(event) => {
-								customInput = event.currentTarget.value;
-								customError = null;
-							}}
-						/>
-						<button type="submit" class="btn btn-sm shrink-0">Use</button>
-					</div>
-				</form>
-			</div>
-			{#if customError}
-				<p class="mt-2 text-xs font-medium text-[var(--cherry)]" role="alert">{customError}</p>
-			{/if}
-			{#if recentColors.length > 0}
-				<div class="mt-2.5 flex flex-wrap items-center gap-1.5">
-					<span class="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">Recent</span>
-					{#each recentColors as recent (recent)}
-						<button
-							type="button"
-							class="h-7 w-7 rounded-full border-2 border-[var(--pop-border)] transition-transform active:scale-95 {color === recent
-								? 'scale-110 shadow-[0_0_0_2px_var(--paper),0_0_0_3px_var(--pop-border)]'
-								: ''}"
-							style="background: {recent};"
-							aria-label="Use recent colour {recent.toUpperCase()}"
-							aria-pressed={color === recent}
-							onclick={() => pickRecent(recent)}
-						></button>
-					{/each}
+			<canvas
+				bind:this={canvasEl}
+				width={LOGICAL}
+				height={LOGICAL}
+				class="block h-full w-full touch-none select-none"
+				style="cursor: {canvasCursor};"
+				aria-label={tool === 'fill'
+					? 'Drawing canvas. Fill tool: tap a closed area to fill it with the current colour.'
+					: tool === 'eraser'
+						? 'Drawing canvas. Eraser tool: drag to erase.'
+						: 'Drawing canvas. Draw with your finger, mouse or stylus.'}
+				onpointerdown={startStroke}
+				onpointermove={moveStroke}
+				onpointerup={endStroke}
+				onpointercancel={endStroke}
+			>
+				Your browser doesn't support the drawing canvas.
+			</canvas>
+			{#if !hasInk}
+				<!-- Fixed colours: the canvas is the same white/night in both app themes. -->
+				<div
+					class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 px-6 text-center"
+				>
+					<span
+						class="font-display text-[18px] font-semibold {bg === 'dark' ? 'text-white' : 'text-[#1F1B2D]'}"
+					>
+						Draw something
+					</span>
+					<span class="text-xs {bg === 'dark' ? 'text-white/70' : 'text-[#6a6478]'}">
+						{tool === 'fill' ? 'Tap a closed area to fill it' : 'Finger, mouse or stylus'}
+					</span>
 				</div>
 			{/if}
 		</div>
-	{/if}
-
-	<!-- tools -->
-	<div class="mt-3 flex flex-wrap items-center gap-2" role="group" aria-label="Drawing tools">
-		<span
-			class="inline-flex items-center gap-1.5 rounded-full border-2 border-[var(--hairline)] bg-[var(--card)] px-2.5 py-1.5 text-xs font-semibold text-[var(--ink-soft)]"
-			aria-live="polite"
-		>
-			<span
-				class="h-3.5 w-3.5 rounded-full border border-[var(--pop-border)]"
-				style="background: {tool === 'eraser' ? BACKGROUNDS[bg] : color};"
-				aria-hidden="true"
-			></span>
-			{toolLabel()}
-		</span>
-		<button
-			type="button"
-			class="btn btn-sm {tool === 'pen' ? 'btn-butter' : ''}"
-			aria-pressed={tool === 'pen'}
-			onclick={() => (tool = 'pen')}
-		>
-			<Icon name="pencil" size={15} /> Pen
-		</button>
-		<button
-			type="button"
-			class="btn btn-sm {tool === 'fill' ? 'btn-butter' : ''}"
-			aria-pressed={tool === 'fill'}
-			onclick={() => (tool = 'fill')}
-		>
-			<Icon name="fill" size={15} /> Fill
-		</button>
-		<button
-			type="button"
-			class="btn btn-sm {tool === 'eraser' ? 'btn-butter' : ''}"
-			aria-pressed={tool === 'eraser'}
-			onclick={() => (tool = 'eraser')}
-		>
-			<Icon name="eraser" size={15} /> Eraser
-		</button>
-		<span class="mx-0.5 hidden h-5 w-px bg-[var(--hairline)] sm:inline-block" aria-hidden="true"></span>
-		<button type="button" class="btn btn-sm" disabled={!hasInk} onclick={undo}>
-			<Icon name="refresh" size={15} /> Undo
-		</button>
-		<button type="button" class="btn btn-sm btn-quiet" disabled={!hasInk} onclick={clear}>
-			Clear
-		</button>
 	</div>
-	<p class="mt-2 text-xs leading-snug text-[var(--ink-soft)]">
-		Fill: pick a colour, tap <span class="font-semibold">Fill</span>, then tap an area on the canvas.
-	</p>
+
+	<span class="sr-only" aria-live="polite">{toolLabel}</span>
+
+	<div class="flex shrink-0 flex-col gap-2" data-no-section-swipe>
+		<!-- palette: horizontally scrollable so every swatch keeps a 40 px touch target -->
+		<div class="draw-palette -mx-1 flex items-center gap-2 px-1 py-0.5" role="group" aria-label="Brush colour">
+			{#each COLORS as swatch (swatch.value)}
+				{const selected = $derived(tool !== 'eraser' && color === swatch.value)}
+				<button
+					type="button"
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform active:scale-95 disabled:opacity-50"
+					style="background: {swatch.value}; color: {textOn(swatch.value)};"
+					aria-label="{swatch.name} brush"
+					aria-pressed={selected}
+					disabled={disabled}
+					onclick={() => choosePreset(swatch.value)}
+				>
+					{#if selected}<Icon name="check" size={16} stroke={3} />{/if}
+				</button>
+			{/each}
+
+			<!-- Custom colour: the native colour well opens straight from this swatch. -->
+			<label
+				class="relative flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform focus-within:outline-[3px] focus-within:outline-offset-2 focus-within:outline-[var(--focus)] active:scale-95"
+				style="background: {customSelected
+					? color
+					: 'var(--card)'}; color: {customSelected ? textOn(color) : 'var(--ink-soft)'};"
+				title="Custom colour"
+			>
+				{#if customSelected}
+					<Icon name="check" size={16} stroke={3} />
+				{:else}
+					<Icon name="droplet" size={17} />
+				{/if}
+				<input
+					type="color"
+					class="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+					value={normalizeHexColor(color) ?? '#000000'}
+					aria-label="Custom colour"
+					title="Custom colour"
+					{disabled}
+					oninput={onNativeColorInput}
+					onchange={onNativeColorChange}
+				/>
+			</label>
+
+			{#each recentColors as recent (recent)}
+				{const selected = $derived(tool !== 'eraser' && color === recent)}
+				<button
+					type="button"
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform active:scale-95 disabled:opacity-50"
+					style="background: {recent}; color: {textOn(recent)};"
+					aria-label="Recent colour {recent.toUpperCase()}"
+					title="Recent colour {recent.toUpperCase()}"
+					aria-pressed={selected}
+					disabled={disabled}
+					onclick={() => pickRecent(recent)}
+				>
+					{#if selected}<Icon name="check" size={16} stroke={3} />{/if}
+				</button>
+			{/each}
+		</div>
+
+		<!-- tools + undo/clear -->
+		<div class="flex items-center gap-1.5" role="group" aria-label="Drawing tools">
+			<div class="flex min-w-0 flex-1 items-center gap-1 rounded-[16px] border-2 border-[var(--hairline)] bg-[var(--sunken)] p-1">
+				{#each TOOLS as item (item.id)}
+					{const activeTool = $derived(tool === item.id)}
+					<button
+						type="button"
+						class="inline-flex min-h-10 min-w-10 flex-1 items-center justify-center gap-1.5 rounded-[11px] border-2 px-1.5 font-display text-[13px] font-semibold leading-none transition-transform active:scale-95 disabled:opacity-50 {activeTool
+							? 'border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]'
+							: 'border-transparent text-[var(--ink-soft)]'}"
+						aria-label={item.label}
+						aria-pressed={activeTool}
+						disabled={disabled}
+						onclick={() => (tool = item.id)}
+					>
+						<Icon name={item.icon} size={15} />
+						<span class="hidden min-[360px]:inline">{item.label}</span>
+					</button>
+				{/each}
+			</div>
+			<button
+				type="button"
+				class="icon-btn card-pop-sm !h-11 !w-11 shrink-0 disabled:cursor-not-allowed disabled:opacity-40"
+				aria-label="Undo last stroke"
+				title="Undo"
+				disabled={!hasInk || disabled}
+				onclick={undo}
+			>
+				<Icon name="refresh" size={17} />
+			</button>
+			<button
+				type="button"
+				class="icon-btn card-pop-sm !h-11 !w-11 shrink-0 disabled:cursor-not-allowed disabled:opacity-40"
+				aria-label="Clear the canvas"
+				title="Clear"
+				disabled={!hasInk || disabled}
+				onclick={clear}
+			>
+				<Icon name="trash" size={17} />
+			</button>
+		</div>
+	</div>
 </div>
