@@ -1020,12 +1020,71 @@
 
 	// ---- reactions -------------------------------------------------------------------------
 
+	const HEART_REACTION = '❤️';
+	let lastTouchTap: { id: string; at: number; x: number; y: number } = { id: '', at: 0, x: 0, y: 0 };
+	let lastHeartTrigger: { id: string; at: number } = { id: '', at: 0 };
+
 	function toggleReactionPicker(id: string): void {
 		if (sendingReactionId) return;
 		reactingId = reactingId === id ? null : id;
 	}
 
+	/** Ignore double-taps on controls inside a bubble (video/audio controls, buttons, links). */
+	function isInteractiveTarget(target: EventTarget | null): boolean {
+		return (
+			target instanceof Element &&
+			Boolean(target.closest('button, a, input, textarea, select, audio, video'))
+		);
+	}
+
+	/** Mobile double-tap on a bubble (two quick primary touch taps close together) → ❤️ reaction. */
+	function onBubblePointerUp(event: PointerEvent, message: ChatLocalMessage): void {
+		if (event.pointerType !== 'touch' || !event.isPrimary) return;
+		if (isInteractiveTarget(event.target)) return;
+		const now = performance.now();
+		const doubleTap =
+			lastTouchTap.id === message.id &&
+			now - lastTouchTap.at <= 350 &&
+			Math.hypot(event.clientX - lastTouchTap.x, event.clientY - lastTouchTap.y) <= 32;
+		if (doubleTap) {
+			lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
+			reactWithHeart(message);
+			return;
+		}
+		lastTouchTap = { id: message.id, at: now, x: event.clientX, y: event.clientY };
+	}
+
+	/** Desktop double-click on a bubble → ❤️ reaction. */
+	function onBubbleDoubleClick(event: MouseEvent, message: ChatLocalMessage): void {
+		if (isInteractiveTarget(event.target)) return;
+		reactWithHeart(message);
+	}
+
+	function reactWithHeart(message: ChatLocalMessage): void {
+		const now = performance.now();
+		// A touch double-tap can also emit a synthetic dblclick; trigger only once per gesture.
+		if (lastHeartTrigger.id === message.id && now - lastHeartTrigger.at < 600) return;
+		lastHeartTrigger = { id: message.id, at: now };
+		void setHeartReaction(message.id);
+	}
+
+	/** Double-tap shortcut: make sure this person's reaction is ❤️ (switching from another emoji). */
+	async function setHeartReaction(messageId: string): Promise<void> {
+		if (sendingReactionId) return;
+		// Look up the latest in-memory copy — the event's message may predate an optimistic update.
+		const current = messages.find((m) => m.id === messageId);
+		if (!current) return;
+		const previous = current.reactions[myRole] ?? null;
+		if (previous === HEART_REACTION) return; // already hearted; removing is done from the picker
+		await setReaction(current, HEART_REACTION);
+	}
+
 	async function toggleReaction(message: ChatLocalMessage, emoji: string): Promise<void> {
+		const previous = message.reactions[myRole] ?? null;
+		await setReaction(message, previous === emoji ? null : emoji);
+	}
+
+	async function setReaction(message: ChatLocalMessage, next: string | null): Promise<void> {
 		if (sendingReactionId) return;
 		const key = spicy.key;
 		if (!key) return;
@@ -1034,7 +1093,6 @@
 			return;
 		}
 		const previous = message.reactions[myRole] ?? null;
-		const next = previous === emoji ? null : emoji;
 		sendingReactionId = message.id;
 		// Optimistic local update (kept even if the relay is slow; rolled back on failure).
 		const optimistic: ChatLocalMessage = {
@@ -1293,12 +1351,17 @@
 						{/if}
 
 						<div class="relative max-w-[80%]">
-							<!-- Thin sender-colour rim around the bubble; inner card holds the content. -->
+							<!-- Thin sender-colour rim around the bubble; inner card holds the content.
+							     Double-click (desktop) or double-tap (touch) adds ❤️ as your reaction. -->
 							<div
-								class="rounded-[20px] p-[2.5px] shadow-[2px_2px_0_0_var(--pop-shadow)] {mine
+								class="touch-manipulation rounded-[20px] p-[2.5px] shadow-[2px_2px_0_0_var(--pop-shadow)] {mine
 									? 'rounded-br-[8px]'
 									: 'rounded-bl-[8px]'}"
 								style="background: {colorFor(message.sender)};"
+								role="group"
+								aria-label={`Message from ${mine ? 'you' : otherName} at ${clockOf(message.createdAt)}`}
+								onpointerup={(event) => onBubblePointerUp(event, message)}
+								ondblclick={(event) => onBubbleDoubleClick(event, message)}
 							>
 								<div
 									class="rounded-[16.5px] bg-[var(--card)] px-3 pb-2 pt-2 {mine
