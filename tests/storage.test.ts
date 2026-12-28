@@ -27,6 +27,7 @@ describe('data-folder storage usage', () => {
 			write('spicy/spi_x-full.bin', 5000);
 			write('spicy/spi_x-thumb.bin', 300);
 			write('spicy/spi_x-meta.bin', 40);
+			write('chat/chb_x.bin', 700);
 			write('cache/media/2026/12/a-w1200.webp', 800);
 			write('app.db', 4096);
 			write('app.db-wal', 512);
@@ -35,9 +36,10 @@ describe('data-folder storage usage', () => {
 
 			const measured = await storage.measureDataDir(root);
 			expect(measured).toEqual({
-				totalBytes: 1000 + 200 + 5000 + 300 + 40 + 800 + 4096 + 512 + 10 + 5,
+				totalBytes: 1000 + 200 + 5000 + 300 + 40 + 700 + 800 + 4096 + 512 + 10 + 5,
 				uploadsBytes: 1200,
 				spicyBytes: 5340,
+				chatBytes: 700,
 				cacheBytes: 800,
 				databaseBytes: 4608,
 				otherBytes: 15
@@ -53,6 +55,7 @@ describe('data-folder storage usage', () => {
 			totalBytes: 0,
 			uploadsBytes: 0,
 			spicyBytes: 0,
+			chatBytes: 0,
 			cacheBytes: 0,
 			databaseBytes: 0,
 			otherBytes: 0
@@ -74,10 +77,16 @@ describe('data-folder storage usage', () => {
 		const first = await storage.getStorageUsage();
 		expect(first.uploadsBytes).toBe(1234);
 		expect(first.spicyBytes).toBe(432);
+		expect(first.chatBytes).toBe(0);
 		expect(first.cacheBytes).toBe(64);
 		expect(first.databaseBytes).toBeGreaterThan(0);
 		expect(first.totalBytes).toBe(
-			first.uploadsBytes + first.spicyBytes + first.cacheBytes + first.databaseBytes + first.otherBytes
+			first.uploadsBytes +
+				first.spicyBytes +
+				first.chatBytes +
+				first.cacheBytes +
+				first.databaseBytes +
+				first.otherBytes
 		);
 		expect(Date.parse(first.computedAt)).toBeGreaterThan(0);
 		expect(storage.getCachedStorageUsage()).toEqual(first);

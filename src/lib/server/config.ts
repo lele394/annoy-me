@@ -72,6 +72,8 @@ export interface AppConfig {
 	cacheDir: string;
 	/** Opaque ciphertext blobs for the Spicy section (`<DATA_DIR>/spicy`) — never plaintext. */
 	spicyDir: string;
+	/** Temporary opaque encrypted Chat relay blobs (`<DATA_DIR>/chat`) — never plaintext, short-lived. */
+	chatDir: string;
 	backupDir: string;
 	locationRetentionDays: number;
 	messageRetentionCount: number;
@@ -133,6 +135,7 @@ function buildConfig(): AppConfig {
 		uploadsDir: path.join(dataDir, 'uploads'),
 		cacheDir: path.join(dataDir, 'cache', 'media'),
 		spicyDir: path.join(dataDir, 'spicy'),
+		chatDir: path.join(dataDir, 'chat'),
 		backupDir,
 		locationRetentionDays: env.LOCATION_RETENTION_DAYS,
 		messageRetentionCount: env.MESSAGE_RETENTION_COUNT,

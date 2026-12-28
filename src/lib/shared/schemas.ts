@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { LIMITS } from './constants.ts';
-import { SPICY_KDF, isValidBase64Within } from './spicy-crypto.ts';
+import { SPICY_KDF, SPICY_MIN_CIPHER_BYTES, isValidBase64Within } from './spicy-crypto.ts';
 
 const trimmed = (min: number, max: number) =>
 	z
@@ -95,6 +95,30 @@ export const ProfilePatchSchema = z
 /** Heart / unheart a picture, drawing or trip photo/video. */
 export const FavoritePatchSchema = z.object({
 	favorite: z.boolean()
+});
+
+const CHAT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const CHAT_BLOB_ID_RE = /^chb_[A-Za-z0-9_-]{8,64}$/;
+
+/** One encrypted Chat envelope (base64 ciphertext + optional own encrypted relay blob ids). */
+export const ChatEnvelopeCreateSchema = z.object({
+	id: z.string().regex(CHAT_ID_RE, 'id must be 8–64 URL-safe characters'),
+	ciphertext: z
+		.string()
+		.refine(
+			(value) => value.length >= 40 && isValidBase64Within(value, LIMITS.chatMaxEnvelopeBytes),
+			`ciphertext must be base64 between ${SPICY_MIN_CIPHER_BYTES} and ${LIMITS.chatMaxEnvelopeBytes} bytes.`
+		),
+	blobIds: z
+		.array(z.string().regex(CHAT_BLOB_ID_RE, 'blobIds must be ids returned by /api/v1/chat/blobs'))
+		.max(LIMITS.chatMaxBlobsPerEnvelope)
+		.default([])
+		.refine((ids) => new Set(ids).size === ids.length, 'blobIds must be unique')
+});
+
+/** Acknowledge that this device has stored (and decrypted) the listed envelopes. */
+export const ChatAckSchema = z.object({
+	ids: z.array(z.string().regex(CHAT_ID_RE)).min(1).max(200)
 });
 
 /** Set the shared "until we see each other again" countdown (label optional, target must be future). */

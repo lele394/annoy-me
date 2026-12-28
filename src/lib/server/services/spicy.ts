@@ -522,8 +522,21 @@ export interface SpicyResetResult {
 }
 
 /**
- * Erase every Spicy item, note, the key row and all ciphertext files (either person can; the
- * client asks for explicit confirmation). The master password itself is never known to the server.
+ * Erase every Spicy item + note and their ciphertext files, keeping the shared E2E key material
+ * untouched (the master password is managed in Settings → E2E Encryption and is shared with Chat).
+ * Either person can do this after explicit confirmation.
+ */
+export async function clearSpicyContent(): Promise<SpicyResetResult> {
+	const database = db();
+	const itemCount = database.prepare('DELETE FROM spicy_items').run();
+	const notesCount = database.prepare('DELETE FROM spicy_notes').run();
+	await fsp.rm(config.spicyDir, { recursive: true, force: true });
+	return { items: Number(itemCount.changes), notes: Number(notesCount.changes), key: false };
+}
+
+/**
+ * Testing / full-reset helper: erase every Spicy item, note, the shared key row and all Spicy
+ * ciphertext files. (The Settings button uses `clearSpicyContent()` so Chat's key survives.)
  */
 export async function resetSpicy(): Promise<SpicyResetResult> {
 	const database = db();

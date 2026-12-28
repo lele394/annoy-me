@@ -20,12 +20,17 @@
 	let offline = $state(typeof navigator !== 'undefined' ? !navigator.onLine : false);
 	let booting = $state(false);
 
-	// ---- Spicy auto-lock: a grace period instead of locking the instant the app is hidden (the
-	// camera picker leaves the app briefly!) or you hop to another tab.
+	// ---- E2E auto-lock (Spicy + Chat): a grace period instead of locking the instant the app is
+	// hidden (the camera picker leaves the app briefly!) or you hop to another tab.
 	//  - closing/reloading the app (pagehide) or tapping Lock → lock immediately;
-	//  - leaving /spicy or hiding the app while unlocked → start a timer (default 3 min, per-user
-	//    setting `spicyLockMinutes`, 0 = lock at once); returning to /spicy before it ends keeps the
-	//    section unlocked, otherwise the key is dropped and the 6-digit code is asked again.
+	//  - leaving /spicy and /chat or hiding the app while unlocked → start a timer (default 3 min,
+	//    per-user setting `spicyLockMinutes`, 0 = lock at once); returning to either E2E section
+	//    before it ends keeps the vault unlocked, otherwise the key is dropped and the 6-digit code
+	//    is asked again.
+	function isE2EPath(pathname: string): boolean {
+		return pathname.startsWith('/spicy') || pathname.startsWith('/chat');
+	}
+
 	let awayTimer: ReturnType<typeof setTimeout> | null = null;
 	let awaySince: number | null = null;
 
@@ -148,7 +153,7 @@
 				startAwayTimer();
 				return;
 			}
-			if (page.url.pathname.startsWith('/spicy')) {
+			if (isE2EPath(page.url.pathname)) {
 				if (awayExpired()) spicy.lock();
 				clearAwayTimer();
 			} else {
@@ -183,14 +188,14 @@
 		};
 	});
 
-	// Returning to /spicy keeps the section unlocked when the away grace period hasn't run out;
-	// navigating to another section while unlocked starts that grace timer (the key stays in memory
-	// only until it ends, and decrypted content is already gone because the page unmounted).
+	// Returning to /spicy or /chat keeps the vault unlocked when the away grace period hasn't run
+	// out; navigating to another section while unlocked starts that grace timer (the key stays in
+	// memory only until it ends, and decrypted content is already gone because the page unmounted).
 	// A pending key (after setting the master password, before choosing a code) is kept only in
-	// Settings and on the way to Spicy.
+	// Settings and on the way to an E2E section.
 	afterNavigate(({ to }) => {
 		const toPath = to?.url.pathname ?? '';
-		if (toPath.startsWith('/spicy')) {
+		if (isE2EPath(toPath)) {
 			if (awayExpired()) spicy.lock();
 			clearAwayTimer();
 		} else {

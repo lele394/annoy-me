@@ -156,7 +156,7 @@
 			<SpicyNotes />
 		{/if}
 	{:else}
-		<SpicyGate />
+		<SpicyGate section="Spicy" />
 	{/if}
 </main>
 

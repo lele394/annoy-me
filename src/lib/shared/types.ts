@@ -451,6 +451,8 @@ export interface StorageUsage {
 	totalBytes: number;
 	uploadsBytes: number;
 	spicyBytes: number;
+	/** Temporary encrypted Chat relay blobs (`DATA_DIR/chat`). */
+	chatBytes: number;
 	cacheBytes: number;
 	databaseBytes: number;
 	otherBytes: number;
@@ -459,6 +461,33 @@ export interface StorageUsage {
 
 export interface StorageUsageResponse {
 	usage: StorageUsage;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chat relay (E2E encrypted; history lives on the devices). These shapes are only envelope
+// metadata + opaque ciphertext; the decrypted payload format lives in shared/chat.ts.
+// ---------------------------------------------------------------------------------------------
+
+export interface ChatEnvelope {
+	seq: number;
+	id: string;
+	createdAt: string;
+	sender: Role;
+	senderDeviceId: string | null;
+	/** base64(AES-GCM ciphertext) of a ChatWirePayload. */
+	ciphertext: string;
+	/** Own encrypted relay blob ids needed by the payload (media messages). */
+	blobIds: string[];
+}
+
+export interface ChatEnvelopeListResponse {
+	envelopes: ChatEnvelope[];
+	hasMore: boolean;
+}
+
+export interface ChatBlobInfo {
+	id: string;
+	sizeBytes: number;
 }
 
 /** Returned by `POST /admin/reset`: where the old data was moved and what it contained. */

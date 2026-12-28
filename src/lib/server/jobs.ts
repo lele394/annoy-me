@@ -1,5 +1,6 @@
 import { logger } from './logger';
 import { db } from './db';
+import { cleanupChatRelay } from './services/chat';
 import { cleanupExpiredMediaCache, cleanupOrphanMedia } from './services/media';
 import { pruneOldInteractions } from './services/messages';
 import { processPushJobs } from './services/push';
@@ -27,6 +28,7 @@ async function maintenanceTick(): Promise<void> {
 		const prunedInteractions = pruneOldInteractions();
 		const purgedMedia = await cleanupOrphanMedia(now);
 		const expiredMediaCache = await cleanupExpiredMediaCache(now);
+		const chatRelay = await cleanupChatRelay(now);
 		const prunedJobs = database
 			.prepare(
 				"DELETE FROM push_jobs WHERE status IN ('sent', 'failed', 'cancelled') AND created_at < ?"
@@ -42,6 +44,8 @@ async function maintenanceTick(): Promise<void> {
 			prunedInteractions > 0 ||
 			purgedMedia ||
 			expiredMediaCache > 0 ||
+			chatRelay.envelopes > 0 ||
+			chatRelay.blobs > 0 ||
 			Number(prunedJobs.changes) > 0
 		) {
 			logger.info('maintenance', {
@@ -49,6 +53,8 @@ async function maintenanceTick(): Promise<void> {
 				prunedInteractions,
 				purgedMedia,
 				expiredMediaCache,
+				chatRelayEnvelopes: chatRelay.envelopes,
+				chatRelayBlobs: chatRelay.blobs,
 				prunedJobs: Number(prunedJobs.changes)
 			});
 		}

@@ -521,6 +521,8 @@
 		pointer-events: auto;
 		display: flex;
 		gap: 4px;
+		width: 100%;
+		max-width: 520px;
 		padding: 6px;
 		background: var(--card);
 		border: 2px solid var(--pop-border);
@@ -530,13 +532,14 @@
 
 	.nav-link {
 		display: flex;
+		flex: 1 1 0;
 		flex-direction: column;
 		align-items: center;
 		justify-content: center;
 		gap: 2px;
-		min-width: 72px;
+		min-width: 0;
 		min-height: 52px;
-		padding: 6px 10px;
+		padding: 6px 4px;
 		border-radius: 999px;
 		border: 2px solid transparent;
 		color: var(--ink-soft);
@@ -550,11 +553,47 @@
 			color 0.12s ease-out;
 	}
 
+	@media (max-width: 420px) {
+		.nav-link {
+			padding: 6px 2px;
+			font-size: 11px;
+		}
+	}
+
 	.nav-link[aria-current='page'] {
 		background: var(--nav-active);
 		color: var(--on-accent);
 		border-color: var(--pop-border);
 		box-shadow: 2px 2px 0 0 var(--pop-shadow);
+	}
+
+	/* Chat page: sticky top banner handles the safe-area/top spacing itself; bottom padding leaves
+	   room for the dock. */
+	.chat-page {
+		padding-top: 0;
+		padding-bottom: calc(122px + env(safe-area-inset-bottom));
+	}
+	.chat-top-banner {
+		padding-top: calc(10px + env(safe-area-inset-top));
+	}
+
+	/* Chat virtual window anchors scroll manually (first visible bubble), so browser scroll
+	   anchoring must stay out of the way while the Chat panel is mounted. */
+	html.chat-scroll-lock {
+		overflow-anchor: none;
+	}
+	.chat-list {
+		overflow-anchor: none;
+	}
+
+	/* Chat composer: auto-growing textarea (JS sets height; caps around 20+ lines then scrolls). */
+	.chat-input {
+		min-height: 44px;
+		max-height: min(42dvh, 420px);
+		overflow-y: hidden;
+	}
+	.chat-input:focus-visible {
+		outline: none;
 	}
 
 	/* ---------------------------------------------------------------- toasts */

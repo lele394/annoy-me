@@ -505,6 +505,21 @@ describe('spicy reset + message isolation', () => {
 		const fresh = spicy.setSpicyKey(owner, keyInput());
 		expect(fresh.keyId).not.toBe(oldKeyId);
 	});
+
+	it('clearSpicyContent erases Spicy items/notes/files but keeps the shared E2E key for Chat', async () => {
+		const key = spicy.setSpicyKey(owner, keyInput());
+		await spicy.createSpicyItem(owner, parts(200, 80, 40, 1));
+		spicy.createSpicyNote(partner, b64(90, 3));
+		expect(fileCount(config.spicyDir)).toBe(3);
+
+		const cleared = await spicy.clearSpicyContent();
+		expect(cleared).toEqual({ items: 1, notes: 1, key: false });
+		expect(spicy.getSpicyKey()).toEqual(key);
+		expect(spicy.listSpicyItems().items).toEqual([]);
+		expect(spicy.listSpicyNotes()).toEqual([]);
+		expect(fileCount(config.spicyDir)).toBe(0);
+		expect(await spicy.clearSpicyContent()).toEqual({ items: 0, notes: 0, key: false });
+	});
 });
 
 describe('spicy notifications', () => {

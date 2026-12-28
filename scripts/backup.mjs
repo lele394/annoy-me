@@ -14,6 +14,8 @@ const dbPath = path.join(dataDir, 'app.db');
 const uploadsDir = path.join(dataDir, 'uploads');
 // Spicy ciphertext files: encrypted on the devices, so a backup only ever contains ciphertext.
 const spicyDir = path.join(dataDir, 'spicy');
+// Temporary encrypted Chat relay blobs (kept alongside the backup DB so pending envelopes stay consistent).
+const chatDir = path.join(dataDir, 'chat');
 if (!fs.existsSync(dbPath)) {
 	console.error(`No database at ${dbPath}. Run "npm run setup" first.`);
 	process.exit(1);
@@ -75,6 +77,19 @@ if (fs.existsSync(spicyDir)) {
 	};
 	walk(destSpicy);
 }
+let chatFiles = 0;
+if (fs.existsSync(chatDir)) {
+	const destChat = path.join(setDir, 'chat');
+	fs.cpSync(chatDir, destChat, { recursive: true });
+	const walk = (dir) => {
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory()) walk(full);
+			else chatFiles += 1;
+		}
+	};
+	walk(destChat);
+}
 fs.writeFileSync(
 	path.join(setDir, 'manifest.json'),
 	JSON.stringify(
@@ -84,6 +99,7 @@ fs.writeFileSync(
 			counts,
 			mediaFiles,
 			spicyFiles,
+			chatFiles,
 			appVersion: getBuildInfo().version,
 			appCommit: getBuildInfo().commit
 		},
@@ -104,4 +120,4 @@ for (const old of sets.slice(14)) {
 }
 
 console.log(`Backup written to ${setDir}`);
-console.log(`  ${JSON.stringify(counts)} · ${mediaFiles} media file(s) · ${spicyFiles} Spicy file(s) (ciphertext) · ${pages} page(s)`);
+console.log(`  ${JSON.stringify(counts)} · ${mediaFiles} media file(s) · ${spicyFiles} Spicy file(s) (ciphertext) · ${chatFiles} Chat relay file(s) · ${pages} page(s)`);

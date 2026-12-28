@@ -1,4 +1,5 @@
 import { openDB, type IDBPDatabase } from 'idb';
+import type { ChatLocalMessage } from '#lib/shared/chat.ts';
 import type { Message } from '#lib/shared/types.ts';
 
 export interface OutboxSample {
@@ -15,7 +16,7 @@ export interface OutboxSample {
 }
 
 const DB_NAME = 'annoy-me';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const MESSAGE_CACHE_LIMIT = 200;
 
 let dbPromise: Promise<IDBPDatabase> | null = null;
@@ -24,10 +25,19 @@ function getDb(): Promise<IDBPDatabase> {
 	if (typeof indexedDB === 'undefined') return Promise.reject(new Error('IndexedDB unavailable'));
 	if (!dbPromise) {
 		dbPromise = openDB(DB_NAME, DB_VERSION, {
-			upgrade(db) {
-				db.createObjectStore('kv');
-				db.createObjectStore('telemetry_outbox', { keyPath: 'clientId' });
-				db.createObjectStore('messages_cache', { keyPath: 'seq' });
+			upgrade(db, oldVersion) {
+				if (oldVersion < 1) {
+					db.createObjectStore('kv');
+					db.createObjectStore('telemetry_outbox', { keyPath: 'clientId' });
+					db.createObjectStore('messages_cache', { keyPath: 'seq' });
+				}
+				if (oldVersion < 2) {
+					// Chat history lives only on the device: decrypted messages + media blobs.
+					// `by_order` sorts chronologically with the message id as a stable tie-breaker.
+					const messages = db.createObjectStore('chat_messages', { keyPath: 'id' });
+					messages.createIndex('by_order', ['createdAt', 'id']);
+					db.createObjectStore('chat_blobs');
+				}
 			}
 		});
 	}
@@ -145,10 +155,118 @@ export async function cachedMessages(): Promise<Message[]> {
 	}
 }
 
+// ------------------------------------------------------------- local chat history
+
+export interface ChatSlice {
+	/** Oldest → newest within the slice. */
+	messages: ChatLocalMessage[];
+	/** True when more messages exist beyond this slice in the queried direction. */
+	hasMore: boolean;
+}
+
+async function readChatSlice(
+	direction: 'next' | 'prev',
+	range: IDBKeyRange | null,
+	limit: number
+): Promise<ChatSlice> {
+	const safeLimit = Math.max(1, Math.floor(limit));
+	try {
+		const db = await getDb();
+		const index = db.transaction('chat_messages', 'readonly').store.index('by_order');
+		const collected: ChatLocalMessage[] = [];
+		let cursor = await index.openCursor(range, direction);
+		// Fetch one extra to know whether another slice exists beyond this one.
+		while (cursor && collected.length < safeLimit + 1) {
+			collected.push(cursor.value as ChatLocalMessage);
+			cursor = await cursor.continue();
+		}
+		const hasMore = collected.length > safeLimit;
+		const slice = collected.slice(0, safeLimit);
+		if (direction === 'prev') slice.reverse();
+		return { messages: slice, hasMore };
+	} catch {
+		return { messages: [], hasMore: false };
+	}
+}
+
+/** Newest `limit` messages (returned oldest → newest) + whether older ones exist. */
+export async function chatLatestMessages(limit: number): Promise<ChatSlice> {
+	return readChatSlice('prev', null, limit);
+}
+
+/** Next older slice strictly before `{ createdAt, id }` (returned oldest → newest). */
+export async function chatOlderMessages(
+	before: { createdAt: number; id: string },
+	limit: number
+): Promise<ChatSlice> {
+	return readChatSlice('prev', IDBKeyRange.upperBound([before.createdAt, before.id], true), limit);
+}
+
+/** Next newer slice strictly after `{ createdAt, id }` (returned oldest → newest). */
+export async function chatNewerMessages(
+	after: { createdAt: number; id: string },
+	limit: number
+): Promise<ChatSlice> {
+	return readChatSlice('next', IDBKeyRange.lowerBound([after.createdAt, after.id], true), limit);
+}
+
+export async function chatPutMessage(message: ChatLocalMessage): Promise<void> {
+	const db = await getDb();
+	await db.put('chat_messages', message);
+}
+
+export async function chatGetMessage(id: string): Promise<ChatLocalMessage | undefined> {
+	try {
+		const db = await getDb();
+		return (await db.get('chat_messages', id)) as ChatLocalMessage | undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export async function chatDeleteMessage(id: string): Promise<void> {
+	try {
+		const db = await getDb();
+		await db.delete('chat_messages', id);
+	} catch {
+		// ignore
+	}
+}
+
+export async function chatPutBlob(key: string, blob: Blob): Promise<void> {
+	const db = await getDb();
+	await db.put('chat_blobs', blob, key);
+}
+
+export async function chatDeleteBlob(key: string): Promise<void> {
+	try {
+		const db = await getDb();
+		await db.delete('chat_blobs', key);
+	} catch {
+		// ignore
+	}
+}
+
+export async function chatGetBlob(key: string): Promise<Blob | null> {
+	try {
+		const db = await getDb();
+		const blob = await db.get('chat_blobs', key);
+		return blob instanceof Blob ? blob : null;
+	} catch {
+		return null;
+	}
+}
+
 export async function clearLocalData(): Promise<void> {
 	try {
 		const db = await getDb();
-		await Promise.all([db.clear('kv'), db.clear('telemetry_outbox'), db.clear('messages_cache')]);
+		await Promise.all([
+			db.clear('kv'),
+			db.clear('telemetry_outbox'),
+			db.clear('messages_cache'),
+			db.clear('chat_messages'),
+			db.clear('chat_blobs')
+		]);
 	} catch {
 		// ignore
 	}

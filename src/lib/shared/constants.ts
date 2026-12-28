@@ -90,6 +90,22 @@ export const LIMITS = {
 	/** Spiciness grade on a Spicy picture (whole number 0–5, given by the person who didn't add it). */
 	spicyRatingMin: 0,
 	spicyRatingMax: 5,
+	/**
+	 * Chat (E2E encrypted, stored locally on devices): the server only relays opaque ciphertext
+	 * envelopes/blobs temporarily until every active device has acknowledged them (or TTL expiry).
+	 * The UI keeps a sliding window of 60 rendered messages and slides by 30 (loading/unloading from
+	 * IndexedDB) so long histories never render everything at once.
+	 */
+	chatMaxTextLength: 4000,
+	chatMaxEnvelopeBytes: 64 * 1024,
+	chatMaxBlobBytes: 61 * 1024 * 1024,
+	chatMaxBlobsPerEnvelope: 4,
+	chatEnvelopeTtlDays: 7,
+	chatOrphanBlobHours: 24,
+	chatWindowSize: 60,
+	chatWindowStep: 30,
+	chatPageDefault: 50,
+	chatPageMax: 100,
 	presenceWindowMs: 90_000,
 	heartbeatIntervalMs: 60_000,
 	locationIntervalMinutes: 5,

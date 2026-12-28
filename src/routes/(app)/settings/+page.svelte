@@ -20,6 +20,7 @@
 	} from '#lib/shared/accents.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
 	import { APP_BUILD, formatBuild } from '#lib/shared/version.ts';
+	import E2ESettingsCard from '#lib/components/E2ESettingsCard.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import PushControls from '#lib/components/PushControls.svelte';
@@ -1070,8 +1071,11 @@
 		</div>
 	</section>
 
-	<!-- Spicy: end-to-end encrypted section — master password + this device's 6-digit code -->
-	<SpicySettingsCard {myRole} {otherName} />
+	<!-- E2E Encryption: shared master password + this device's 6-digit code (Spicy & Chat) -->
+	<E2ESettingsCard />
+
+	<!-- Spicy: end-to-end encrypted photos/videos & notes — notifications + erase Spicy content -->
+	<SpicySettingsCard {otherName} />
 
 	<!-- Data & backups (same info for both people) -->
 	<section class="card mt-4 overflow-hidden" aria-labelledby="data-heading">
@@ -1118,6 +1122,7 @@
 				<div class="mt-3 flex flex-wrap gap-1.5" aria-label="Storage breakdown">
 					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Uploads {formatBytes(storageUsage.uploadsBytes)}</span>
 					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Spicy {formatBytes(storageUsage.spicyBytes)}</span>
+					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Chat {formatBytes(storageUsage.chatBytes ?? 0)}</span>
 					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Cache {formatBytes(storageUsage.cacheBytes)}</span>
 					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Database {formatBytes(storageUsage.databaseBytes)}</span>
 					{#if storageUsage.otherBytes > 0}
@@ -1125,8 +1130,8 @@
 					{/if}
 				</div>
 				<p class="mt-2 text-[11px] leading-relaxed text-[var(--ink-soft)]">
-					Sums every file in the server's data folder: uploads &amp; thumbnails, Spicy ciphertext, picture caches and
-					database files. Tap Recompute after adding or deleting things.
+					Sums every file in the server's data folder: uploads &amp; thumbnails, Spicy ciphertext, temporary Chat relay
+					blobs, picture caches and database files. Tap Recompute after adding or deleting things.
 				</p>
 			{/if}
 		</div>

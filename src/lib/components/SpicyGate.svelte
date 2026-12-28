@@ -7,8 +7,8 @@
 	import SecretInput from './SecretInput.svelte';
 	import SpicyKeypad from './SpicyKeypad.svelte';
 
-	// The lock screen for the Spicy section. Shown when the vault exists but this session is not
-	// unlocked yet. Three sub-states, driven by the store:
+	// The lock screen for the E2E-encrypted sections (Spicy and Chat). Shown when the vault exists
+	// but this session is not unlocked yet. Three sub-states, driven by the shared store:
 	//  1. pendingCode  → the master password was just verified: choose (or replace) this device's
 	//                     6-digit code on the keypad, then unlock;
 	//  2. deviceCache  → enter the 6-digit code on the keypad (local only, auto-submits on the 6th
@@ -17,6 +17,13 @@
 	//                     to unwrap the content key, then choose a 6-digit code.
 	// 6-digit codes are only ever entered on the keypad (no input → no system keyboard, no
 	// password-manager prompt). The master password uses SecretInput (masked, but not type=password).
+
+	interface Props {
+		/** Which section is showing the gate ("Spicy" or "Chat") — only affects copy. */
+		section?: 'Spicy' | 'Chat';
+	}
+
+	let { section = 'Spicy' }: Props = $props();
 
 	const MAX_CODE_ATTEMPTS = 5;
 	const LOCKOUT_MS = 30_000;
@@ -179,12 +186,12 @@
 				<Icon name="lock" size={22} />
 			</span>
 			<div class="min-w-0">
-				<h2 id="spicy-https-heading" class="font-display text-[22px] leading-tight">Spicy needs HTTPS</h2>
+				<h2 id="spicy-https-heading" class="font-display text-[22px] leading-tight">{section} needs HTTPS</h2>
 			</div>
 		</div>
 		<p class="mt-3 text-sm leading-relaxed text-[var(--ink-soft)]">
 			Open the app from its <span class="font-semibold text-[var(--ink)]">https://</span> address (or localhost) to
-			unlock Spicy here.
+			unlock {section} here.
 		</p>
 	</section>
 {:else if spicy.keyLoading && !spicy.keyInfo}
@@ -199,7 +206,7 @@
 			<div class="flex items-center gap-3">
 				<Pip size={64} pose="sleepy" soft />
 				<div>
-					<h2 id="spicy-error-heading" class="font-display text-[19px] leading-tight">Couldn't check Spicy</h2>
+					<h2 id="spicy-error-heading" class="font-display text-[19px] leading-tight">Couldn't check E2E encryption</h2>
 					<p class="text-sm text-[var(--ink-soft)]">{spicy.keyError}</p>
 				</div>
 			</div>
@@ -217,15 +224,15 @@
 				</span>
 				<div class="min-w-0">
 					<h2 id="spicy-setup-heading" class="font-display text-[22px] leading-tight">
-						Spicy isn't set up yet
+						{section} isn't set up yet
 					</h2>
 				</div>
 			</div>
 			<p class="mt-3 text-sm leading-relaxed text-[var(--ink-soft)]">
-				Set a master password in <span class="font-semibold text-[var(--ink)]">Settings → Spicy</span> first.
+				Set a master password in <span class="font-semibold text-[var(--ink)]">Settings → E2E Encryption</span> first.
 			</p>
 			<a class="btn btn-primary btn-block mt-4" href="/settings">
-				<Icon name="key" size={18} /> Open Settings → Spicy
+				<Icon name="key" size={18} /> Open Settings → E2E Encryption
 			</a>
 		</section>
 	{/if}
@@ -281,7 +288,7 @@
 {:else if phase === 'code'}
 	<section
 		class="flex flex-1 flex-col items-center justify-center py-6"
-		aria-label="Spicy"
+		aria-label={section}
 	>
 		<SpicyKeypad disabled={busy || blockedSec > 0} clearSignal={keypadReset} oncomplete={submitCode} />
 		<div class="mt-4 min-h-[22px] text-center text-sm" role="status" aria-live="polite">
@@ -313,7 +320,7 @@
 			<div class="min-w-0">
 				<p class="eyebrow">{spicy.deviceCache ? 'master password' : 'new device'}</p>
 				<h2 id="spicy-master-heading" class="mt-0.5 font-display text-[22px] leading-tight">
-					{spicy.deviceCache ? 'Use your master password' : 'Set up Spicy on this device'}
+					{spicy.deviceCache ? 'Use your master password' : 'Set up E2E encryption on this device'}
 				</h2>
 			</div>
 		</div>
@@ -332,7 +339,7 @@
 					error = null;
 				}}
 				disabled={busy}
-				placeholder="The master password you set in Settings"
+				placeholder="The master password you set in Settings → E2E Encryption"
 			/>
 			{#if error}
 				<p class="mt-3 rounded-[16px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-2.5 text-sm font-medium" role="alert">

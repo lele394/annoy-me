@@ -1,0 +1,203 @@
+// Shared Chat helpers: the plaintext payload shapes that are encrypted on devices and the local
+// (IndexedDB) message shape. The server never sees any of this — only opaque ciphertext.
+
+import { LIMITS } from './constants.ts';
+import type { Role } from './types.ts';
+
+export const CHAT_REACTIONS = ['❤️', '😂', '😮', '😢', '🔥', '👍'] as const;
+
+/** Envelope ids: message ids (crypto.randomUUID()) and reaction envelope ids. */
+export const CHAT_ENVELOPE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/** Server-generated ids for encrypted relay blobs. */
+export const CHAT_BLOB_ID_RE = /^chb_[A-Za-z0-9_-]{8,64}$/;
+
+export type ChatMediaKind = 'image' | 'video' | 'voice';
+
+/** Media info kept in the local plaintext message (blobs live in IndexedDB under `<id>:full|thumb`). */
+export interface ChatLocalMedia {
+	kind: ChatMediaKind;
+	mime: string;
+	width: number;
+	height: number;
+	durationMs: number | null;
+	/** Poster MIME for videos (the `:thumb` local blob); null when there is no poster. */
+	posterMime: string | null;
+}
+
+/**
+ * Status of an own message on the device that sent it:
+ *  - 'sending' → local only, envelope not yet accepted by the relay (shown as a dash);
+ *  - 'sent'    → relay accepted the envelope (grey dot; "received" by the relay);
+ *  - 'read'    → the other person opened Chat and sent an encrypted read receipt (sender-coloured dot).
+ */
+export type ChatMessageStatus = 'sending' | 'sent' | 'read';
+
+/** One decrypted chat message stored on this device. */
+export interface ChatLocalMessage {
+	id: string;
+	createdAt: number;
+	sender: Role;
+	text: string;
+	media: ChatLocalMedia | null;
+	/** One reaction per person: emoji or null. */
+	reactions: Record<Role, string | null>;
+	/** Own messages only: sending → sent → read. Older/hand-made records default to 'sent'. */
+	status?: ChatMessageStatus;
+	/** Incoming messages only: this device already sent a read receipt for it. */
+	readReceiptSent?: boolean;
+}
+
+/** Media descriptor encrypted inside a message payload (uses server relay blob ids). */
+export interface ChatWireMedia {
+	kind: ChatMediaKind;
+	mime: string;
+	width: number;
+	height: number;
+	durationMs: number | null;
+	fullBlobId: string;
+	/** Encrypted poster for videos; null for images/voice. */
+	thumbBlobId: string | null;
+}
+
+export type ChatWirePayload =
+	| {
+			v: 1;
+			type: 'message';
+			id: string;
+			createdAt: number;
+			text: string;
+			media: ChatWireMedia | null;
+	  }
+	| {
+			v: 1;
+			type: 'reaction';
+			targetId: string;
+			/** Emoji, or null to remove this person's reaction. */
+			emoji: string | null;
+			createdAt: number;
+	  }
+	| {
+			v: 1;
+			/** Encrypted read receipt: the sender's device displayed these messages from the other person. */
+			type: 'receipt';
+			targetIds: string[];
+			createdAt: number;
+	  };
+
+const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
+const AUDIO_MIMES = new Set(['audio/webm', 'audio/mp4', 'audio/ogg']);
+
+export function chatLocalBlobKeys(id: string): { full: string; thumb: string } {
+	return { full: `${id}:full`, thumb: `${id}:thumb` };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown): number | null {
+	return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function nonNegativeInt(value: unknown): number {
+	const n = finiteNumber(value);
+	return n !== null && n >= 0 ? Math.round(n) : 0;
+}
+
+function parseWireMedia(raw: unknown): ChatWireMedia | null | undefined {
+	if (raw === null || raw === undefined) return null;
+	if (!isRecord(raw)) return undefined;
+	const kind = raw.kind;
+	if (kind !== 'image' && kind !== 'video' && kind !== 'voice') return undefined;
+	const mime = typeof raw.mime === 'string' ? raw.mime.toLowerCase() : '';
+	const allowed = kind === 'image' ? IMAGE_MIMES : kind === 'video' ? VIDEO_MIMES : AUDIO_MIMES;
+	if (!allowed.has(mime)) return undefined;
+	const fullBlobId = raw.fullBlobId;
+	if (typeof fullBlobId !== 'string' || !/^chb_[A-Za-z0-9_-]{8,64}$/.test(fullBlobId)) return undefined;
+	const thumbRaw = raw.thumbBlobId;
+	let thumbBlobId: string | null = null;
+	if (kind === 'video') {
+		if (typeof thumbRaw !== 'string' || !/^chb_[A-Za-z0-9_-]{8,64}$/.test(thumbRaw)) return undefined;
+		thumbBlobId = thumbRaw;
+	} else if (thumbRaw !== null && thumbRaw !== undefined) {
+		return undefined;
+	}
+	const dur = finiteNumber(raw.durationMs);
+	const durationMs =
+		kind === 'voice' && dur !== null && dur > 0 && dur <= LIMITS.maxVoiceDurationMs
+			? Math.round(dur)
+			: kind === 'video' && dur !== null && dur > 0
+				? Math.round(dur)
+				: null;
+	return {
+		kind,
+		mime,
+		width: nonNegativeInt(raw.width),
+		height: nonNegativeInt(raw.height),
+		durationMs,
+		fullBlobId,
+		thumbBlobId
+	};
+}
+
+/**
+ * Validate a decrypted JSON payload from a relayed Chat envelope. Returns a clean object with
+ * only known fields, or null when the payload is malformed/unsupported (never throws).
+ */
+export function parseChatPayload(raw: unknown): ChatWirePayload | null {
+	if (!isRecord(raw) || raw.v !== 1) return null;
+	const createdAt = finiteNumber(raw.createdAt);
+	if (createdAt === null || createdAt <= 0) return null;
+	if (raw.type === 'reaction') {
+		if (typeof raw.targetId !== 'string' || !CHAT_ENVELOPE_ID_RE.test(raw.targetId)) return null;
+		const emoji = raw.emoji;
+		if (emoji !== null && (typeof emoji !== 'string' || !(CHAT_REACTIONS as readonly string[]).includes(emoji))) {
+			return null;
+		}
+		return { v: 1, type: 'reaction', targetId: raw.targetId, emoji, createdAt };
+	}
+	if (raw.type === 'receipt') {
+		if (!Array.isArray(raw.targetIds) || raw.targetIds.length < 1 || raw.targetIds.length > 200) return null;
+		const targetIds: string[] = [];
+		for (const id of raw.targetIds) {
+			if (typeof id !== 'string' || !CHAT_ENVELOPE_ID_RE.test(id)) return null;
+			if (!targetIds.includes(id)) targetIds.push(id);
+		}
+		return { v: 1, type: 'receipt', targetIds, createdAt };
+	}
+	if (raw.type === 'message') {
+		if (typeof raw.id !== 'string' || !CHAT_ENVELOPE_ID_RE.test(raw.id)) return null;
+		if (typeof raw.text !== 'string' || raw.text.length > LIMITS.chatMaxTextLength) return null;
+		const media = parseWireMedia(raw.media);
+		if (media === undefined) return null;
+		if (!raw.text.trim() && !media) return null;
+		return { v: 1, type: 'message', id: raw.id, createdAt, text: raw.text, media };
+	}
+	return null;
+}
+
+/** Local media metadata from a validated wire descriptor (blob ids are not stored locally). */
+export function chatLocalMediaFromWire(media: ChatWireMedia): ChatLocalMedia {
+	return {
+		kind: media.kind,
+		mime: media.mime,
+		width: media.width,
+		height: media.height,
+		durationMs: media.durationMs,
+		posterMime: media.kind === 'video' ? 'image/jpeg' : null
+	};
+}
+
+/** Base MIME without codec parameters (e.g. `audio/mp4;codecs=…` → `audio/mp4`). */
+export function baseMime(mime: string | null | undefined): string {
+	return (mime ?? '').split(';')[0].trim().toLowerCase();
+}
+
+/** Normalise a recorded voice MIME to one of the allowed Chat audio types. */
+export function normalizeChatAudioMime(mime: string | null | undefined): string {
+	const base = baseMime(mime);
+	if (base === 'audio/mp4' || base === 'audio/m4a' || base === 'audio/x-m4a') return 'audio/mp4';
+	if (base === 'audio/ogg') return 'audio/ogg';
+	return base === 'audio/webm' ? 'audio/webm' : 'audio/webm';
+}

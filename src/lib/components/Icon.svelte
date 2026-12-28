@@ -73,7 +73,10 @@
 		key: '<circle cx="8" cy="15" r="4"/><path d="M11 12L20 3M16 7l3 3M13.5 9.5l2.5 2.5"/>',
 		note: '<path d="M6 3h9l5 5v13H6z"/><path d="M15 3v5h5"/><path d="M9 12h6M9 16h5"/>',
 		mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21M9 21h6"/>',
-		stop: '<rect x="6" y="6" width="12" height="12" rx="2.5"/>'
+		stop: '<rect x="6" y="6" width="12" height="12" rx="2.5"/>',
+		chat: '<path d="M4 5h16a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 20 17H10l-4.5 3.5V17H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 5z"/><path d="M8 9.5h8M8 13h5"/>',
+		smile:
+			'<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.2 1.7 3.5 1.7 3.5-1.7 3.5-1.7"/><path d="M9 9.5h.01M15 9.5h.01"/>'
 	};
 
 	interface Props {

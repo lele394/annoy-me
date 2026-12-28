@@ -1,0 +1,1663 @@
+<script lang="ts">
+	import { onDestroy, onMount, tick } from 'svelte';
+	import { api, errorMessage } from '#lib/client/api.ts';
+	import { formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
+	import { isVideoFile } from '#lib/client/images.ts';
+	import {
+		chatDeleteBlob,
+		chatDeleteMessage,
+		chatGetBlob,
+		chatGetMessage,
+		chatLatestMessages,
+		chatNewerMessages,
+		chatOlderMessages,
+		chatPutBlob,
+		chatPutMessage
+	} from '#lib/client/idb.ts';
+	import { createVisiblePoller } from '#lib/client/poller.ts';
+	import { session } from '#lib/client/session.svelte.ts';
+	import { prepareSpicyImage, prepareSpicyVideo } from '#lib/client/spicy-images.ts';
+	import { spicy } from '#lib/client/spicy.svelte.ts';
+	import { toasts } from '#lib/client/toast.svelte.ts';
+	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
+	import {
+		CHAT_REACTIONS,
+		chatLocalBlobKeys,
+		chatLocalMediaFromWire,
+		normalizeChatAudioMime,
+		parseChatPayload,
+		type ChatLocalMedia,
+		type ChatLocalMessage,
+		type ChatMessageStatus,
+		type ChatWireMedia,
+		type ChatWirePayload
+	} from '#lib/shared/chat.ts';
+	import { LIMITS } from '#lib/shared/constants.ts';
+	import {
+		base64ToBytes,
+		bytesToBase64,
+		bytesToBlob,
+		decryptLargeBlob,
+		decryptRaw,
+		decryptString,
+		encryptBlob,
+		encryptLargeBlob,
+		encryptString
+	} from '#lib/shared/spicy-crypto.ts';
+	import type { ChatBlobInfo, ChatEnvelopeListResponse, Role } from '#lib/shared/types.ts';
+	import Icon from './Icon.svelte';
+	import Pip from './Pip.svelte';
+
+	// E2E Chat panel: messages are encrypted/decrypted on this device with the shared E2E key (the
+	// same master password/CEK as Spicy), stored locally in IndexedDB, and relayed only as opaque
+	// ciphertext envelopes/blobs until every active device has acknowledged them.
+	//
+	// The rendered list is a sliding window of ~60 messages: scrolling to the top loads the next
+	// older slice (30) from IndexedDB and unloads the newest slice; scrolling to the bottom loads
+	// the next newer slice and unloads the oldest. The first visible bubble is used as a scroll
+	// anchor so variable-height messages (multiline text, media) never make the view jump.
+
+	interface Props {
+		/** Reports the sticky top-banner status line (loading older, start of chat, sync state…). */
+		onstatus?: (status: string) => void;
+	}
+
+	let { onstatus }: Props = $props();
+
+	const WINDOW_SIZE = LIMITS.chatWindowSize;
+	const SLICE = LIMITS.chatWindowStep;
+	const MAX_TEXT = LIMITS.chatMaxTextLength;
+	const REACTION_ROLES: Role[] = ['owner', 'partner'];
+	const E2E_POLL_MS = 2500;
+
+	let me = $derived(session.me);
+	let myRole = $derived<Role>(me?.user.role ?? 'owner');
+	let otherRole = $derived<Role>(myRole === 'owner' ? 'partner' : 'owner');
+	let otherName = $derived(me?.partner && me.partner.claimed ? me.partner.displayName : 'your person');
+	let myColor = $derived(resolveAccentColor(myRole, me?.user.accentColor));
+	let otherColor = $derived(me?.partner?.accentColor ?? DEFAULT_ACCENTS[otherRole]);
+	function colorFor(role: Role): string {
+		return role === myRole ? myColor : otherColor;
+	}
+
+	function dayOf(ms: number): string {
+		return dayLabel(new Date(ms).toISOString());
+	}
+	function clockOf(ms: number): string {
+		return formatClock(new Date(ms).toISOString());
+	}
+
+	// ---- local message window
+	let messages = $state<ChatLocalMessage[]>([]);
+	let loadingInitial = $state(true);
+	let loaded = $state(false);
+	let loadError = $state<string | null>(null);
+	let hasOlder = $state(false);
+	let hasNewer = $state(false);
+	let sliding = $state(false);
+	let pinnedToBottom = $state(true);
+	let nearTop = $state(false);
+	let reactingId = $state<string | null>(null);
+	let sendingReactionId = $state<string | null>(null);
+	const readInFlight = new Set<string>();
+
+	let listEl = $state<HTMLDivElement | undefined>(undefined);
+	let composerEl = $state<HTMLDivElement | undefined>(undefined);
+
+	// ---- decrypted local media blob URLs (memory only, revoked when a message leaves the window)
+	let mediaUrls = $state<Record<string, { full: string; thumb: string | null }>>({});
+	let disposed = false;
+	const mediaObjectUrls = new Map<string, string[]>();
+	const mediaLoading = new Set<string>();
+
+	function revokeMessageMedia(id: string): void {
+		const urls = mediaObjectUrls.get(id);
+		if (urls) {
+			for (const url of urls) {
+				try {
+					URL.revokeObjectURL(url);
+				} catch {
+					// ignore
+				}
+			}
+			mediaObjectUrls.delete(id);
+		}
+		if (mediaUrls[id]) {
+			const next = { ...mediaUrls };
+			delete next[id];
+			mediaUrls = next;
+		}
+	}
+
+	function pruneMedia(keep: Set<string>): void {
+		for (const id of [...mediaObjectUrls.keys()]) {
+			if (!keep.has(id)) revokeMessageMedia(id);
+		}
+		// Drop URLs still loading that are no longer in the window (their async loader re-checks too).
+		for (const id of [...Object.keys(mediaUrls)]) {
+			if (!keep.has(id)) revokeMessageMedia(id);
+		}
+	}
+
+	function ensureMediaLoaded(list: ChatLocalMessage[]): void {
+		for (const message of list) {
+			if (!message.media || mediaUrls[message.id] || mediaLoading.has(message.id)) continue;
+			const messageId = message.id;
+			mediaLoading.add(messageId);
+			void (async () => {
+				try {
+					const keys = chatLocalBlobKeys(messageId);
+					const fullBlob = await chatGetBlob(keys.full);
+					if (!fullBlob) return;
+					let thumbBlob: Blob | null = null;
+					if (message.media?.posterMime) thumbBlob = await chatGetBlob(keys.thumb);
+					if (disposed || !messages.some((m) => m.id === messageId)) return;
+					const full = URL.createObjectURL(fullBlob);
+					const thumb = thumbBlob ? URL.createObjectURL(thumbBlob) : null;
+					mediaObjectUrls.set(messageId, thumb ? [full, thumb] : [full]);
+					mediaUrls = { ...mediaUrls, [messageId]: { full, thumb } };
+				} catch {
+					// missing blob → the bubble stays on its placeholder
+				} finally {
+					mediaLoading.delete(messageId);
+				}
+			})();
+		}
+	}
+
+	// ---- scroll anchoring + sliding window ------------------------------------------------
+
+	function scrollToBottom(): void {
+		window.scrollTo(0, document.documentElement.scrollHeight);
+	}
+
+	interface Anchor {
+		id: string;
+		top: number;
+		height: number;
+	}
+
+	function captureAnchor(): Anchor | null {
+		if (!listEl) return null;
+		const height = document.documentElement.scrollHeight;
+		for (const el of listEl.querySelectorAll<HTMLElement>('[data-chat-id]')) {
+			const rect = el.getBoundingClientRect();
+			if (rect.bottom > 0) return { id: el.dataset.chatId ?? '', top: rect.top, height };
+		}
+		return { id: '', top: 0, height };
+	}
+
+	async function restoreAnchor(anchor: Anchor | null): Promise<void> {
+		if (!anchor) return;
+		await tick();
+		const el = anchor.id
+			? listEl?.querySelector<HTMLElement>(`[data-chat-id="${anchor.id.replace(/["\\]/g, '\\$&')}"]`)
+			: null;
+		if (el) window.scrollBy(0, el.getBoundingClientRect().top - anchor.top);
+		else window.scrollBy(0, document.documentElement.scrollHeight - anchor.height);
+	}
+
+	async function jumpToLatest(): Promise<void> {
+		if (disposed) return;
+		const res = await chatLatestMessages(WINDOW_SIZE);
+		if (disposed) return;
+		messages = res.messages;
+		hasOlder = res.hasMore;
+		hasNewer = false;
+		loaded = true;
+		loadingInitial = false;
+		loadError = null;
+		reactingId = null;
+		pruneMedia(new Set(messages.map((m) => m.id)));
+		await tick();
+		ensureMediaLoaded(res.messages);
+		pinnedToBottom = true;
+		nearTop = false;
+		scrollToBottom();
+		void sendReadReceiptsForVisible();
+	}
+
+	async function slideOlder(): Promise<void> {
+		if (sliding || !hasOlder || messages.length === 0) return;
+		sliding = true;
+		try {
+			const first = messages[0];
+			const res = await chatOlderMessages({ createdAt: first.createdAt, id: first.id }, SLICE);
+			if (disposed) return;
+			if (res.messages.length === 0) {
+				hasOlder = false;
+				return;
+			}
+			const anchor = captureAnchor();
+			const combined = [...res.messages, ...messages];
+			// Keep the oldest WINDOW_SIZE messages (the newly loaded older slice + the top of the
+			// current window) and unload the newest SLICE from the bottom.
+			const kept = combined.slice(0, WINDOW_SIZE);
+			const dropped = combined.length - kept.length;
+			messages = kept;
+			hasOlder = res.hasMore;
+			if (dropped > 0) hasNewer = true;
+			if (reactingId && !kept.some((m) => m.id === reactingId)) reactingId = null;
+			pruneMedia(new Set(kept.map((m) => m.id)));
+			await restoreAnchor(anchor);
+			ensureMediaLoaded(kept);
+			nearTop = false;
+			void sendReadReceiptsForVisible();
+		} finally {
+			sliding = false;
+		}
+	}
+
+	async function slideNewer(): Promise<void> {
+		if (sliding || !hasNewer || messages.length === 0) return;
+		sliding = true;
+		try {
+			const last = messages[messages.length - 1];
+			const res = await chatNewerMessages({ createdAt: last.createdAt, id: last.id }, SLICE);
+			if (disposed) return;
+			if (res.messages.length === 0) {
+				hasNewer = false;
+				return;
+			}
+			const anchor = captureAnchor();
+			const combined = [...messages, ...res.messages];
+			// Keep the newest WINDOW_SIZE messages and unload the oldest SLICE from the top.
+			const dropped = Math.max(0, combined.length - WINDOW_SIZE);
+			const kept = combined.slice(dropped);
+			messages = kept;
+			hasNewer = res.hasMore;
+			if (dropped > 0) hasOlder = true;
+			if (reactingId && !kept.some((m) => m.id === reactingId)) reactingId = null;
+			pruneMedia(new Set(kept.map((m) => m.id)));
+			await restoreAnchor(anchor);
+			ensureMediaLoaded(kept);
+			void sendReadReceiptsForVisible();
+			if (!res.hasMore) {
+				// Reached the live end: land on the newest message.
+				pinnedToBottom = true;
+				nearTop = false;
+				scrollToBottom();
+			}
+		} finally {
+			sliding = false;
+		}
+	}
+
+	let rafId = 0;
+	let lastScrollY = 0;
+	let armedUp = false;
+	let armedDown = false;
+
+	function onScroll(): void {
+		if (rafId) return;
+		rafId = requestAnimationFrame(() => {
+			rafId = 0;
+			if (disposed) return;
+			const y = window.scrollY;
+			const dy = y - lastScrollY;
+			lastScrollY = y;
+			const doc = document.documentElement;
+			const listTop = listEl ? listEl.getBoundingClientRect().top + y : 0;
+			const atTop = y <= listTop + 100;
+			const atBottom = y + window.innerHeight >= doc.scrollHeight - 150;
+			pinnedToBottom = atBottom;
+			nearTop = atTop;
+			if (dy > 2) {
+				armedDown = true;
+				armedUp = false;
+			} else if (dy < -2) {
+				armedUp = true;
+				armedDown = false;
+			}
+			if (!loaded || sliding) return;
+			if (atTop && armedUp && hasOlder) {
+				armedUp = false;
+				void slideOlder();
+			} else if (atBottom && armedDown && hasNewer) {
+				armedDown = false;
+				void slideNewer();
+			}
+		});
+	}
+
+	// ---- relay sync ------------------------------------------------------------------------
+
+	let syncing = false;
+	let syncError = $state<string | null>(null);
+
+	/** Sticky top-banner status line (always visible, even when scrolled deep into the list). */
+	let bannerStatus = $derived(
+		syncError
+			? syncError
+			: loadingInitial
+				? 'Loading messages on this device…'
+				: sliding && hasOlder
+					? 'Loading older messages…'
+					: loaded && messages.length > 0 && !hasOlder
+						? 'Start of the conversation'
+						: hasOlder && nearTop
+							? 'Scroll up for older messages'
+							: 'End-to-end encrypted · stored on this device'
+	);
+	$effect(() => {
+		onstatus?.(bannerStatus);
+	});
+
+	async function fetchChatBlob(id: string): Promise<Uint8Array> {
+		const res = await fetch(`/api/v1/chat/blobs/${id}`, { credentials: 'same-origin', cache: 'no-store' });
+		if (res.status === 401) window.dispatchEvent(new CustomEvent('am:unauthorized'));
+		if (!res.ok) throw new Error(`Request failed (${res.status}).`);
+		return new Uint8Array(await res.arrayBuffer());
+	}
+
+	async function uploadChatBlob(blob: Blob): Promise<ChatBlobInfo> {
+		const form = new FormData();
+		form.append('file', blob, 'blob.bin');
+		const res = await api.upload<{ blob: ChatBlobInfo }>('/api/v1/chat/blobs', form);
+		return res.blob;
+	}
+
+	function wireMedia(local: ChatLocalMedia, fullBlobId: string, thumbBlobId: string | null): ChatWireMedia {
+		return {
+			kind: local.kind,
+			mime: local.mime,
+			width: local.width,
+			height: local.height,
+			durationMs: local.durationMs,
+			fullBlobId,
+			thumbBlobId
+		};
+	}
+
+	async function onNewLocalMessages(added: number): Promise<void> {
+		if (disposed || added <= 0) return;
+		if (pinnedToBottom && !hasNewer) {
+			await jumpToLatest();
+		} else {
+			hasNewer = true;
+		}
+	}
+
+	/** Mark one of our own messages as read after receiving an encrypted read receipt. */
+	async function markOwnMessageRead(id: string): Promise<void> {
+		const target = await chatGetMessage(id);
+		if (!target || target.sender !== myRole || target.status === 'read') return;
+		const updated: ChatLocalMessage = { ...target, status: 'read' };
+		await chatPutMessage(updated);
+		if (!disposed) {
+			messages = messages.map((m) => (m.id === id ? { ...m, status: 'read' } : m));
+		}
+	}
+
+	/**
+	 * Send one encrypted read receipt for every incoming message currently rendered in the window
+	 * that this device hasn't confirmed yet. Only runs while the tab is visible + unlocked.
+	 */
+	async function sendReadReceiptsForVisible(): Promise<void> {
+		if (disposed || !spicy.unlocked || document.visibilityState !== 'visible') return;
+		const key = spicy.key;
+		if (!key) return;
+		const eligible = messages
+			.filter((m) => m.sender !== myRole && !m.readReceiptSent && !readInFlight.has(m.id))
+			.map((m) => m.id);
+		if (eligible.length === 0) return;
+		for (const id of eligible) readInFlight.add(id);
+		try {
+			const payload: ChatWirePayload = {
+				v: 1,
+				type: 'receipt',
+				targetIds: eligible,
+				createdAt: Date.now()
+			};
+			const cipher = await encryptString(key, JSON.stringify(payload));
+			await api.post('/api/v1/chat/envelopes', {
+				id: crypto.randomUUID(),
+				ciphertext: bytesToBase64(cipher),
+				blobIds: []
+			});
+			const done = new Set(eligible);
+			for (const id of eligible) {
+				const local = await chatGetMessage(id);
+				if (local && !local.readReceiptSent) {
+					await chatPutMessage({ ...local, readReceiptSent: true }).catch(() => {});
+				}
+			}
+			if (!disposed) {
+				messages = messages.map((m) =>
+					done.has(m.id) ? { ...m, readReceiptSent: true } : m
+				);
+			}
+		} catch {
+			// Best effort — the next visible refresh / poll retries.
+		} finally {
+			for (const id of eligible) readInFlight.delete(id);
+		}
+	}
+
+	async function syncEnvelopes(): Promise<void> {
+		if (syncing || disposed || !spicy.unlocked) return;
+		const key = spicy.key;
+		if (!key) return;
+		syncing = true;
+		let failed = false;
+		try {
+			for (let round = 0; round < 5; round += 1) {
+				if (disposed || !spicy.unlocked) return;
+				const res = await api.get<ChatEnvelopeListResponse>('/api/v1/chat/envelopes?limit=50');
+				if (disposed || !spicy.unlocked) return;
+				if (res.envelopes.length === 0) break;
+				const ackIds: string[] = [];
+				let added = 0;
+				for (const env of res.envelopes) {
+					try {
+						const plain = await decryptString(key, base64ToBytes(env.ciphertext));
+						const payload = parseChatPayload(JSON.parse(plain));
+						if (!payload) throw new Error('unsupported payload');
+						if (payload.type === 'message') {
+							if (payload.id !== env.id) throw new Error('id mismatch');
+							const existing = await chatGetMessage(env.id);
+							if (existing) {
+								ackIds.push(env.id);
+								continue;
+							}
+							let localMedia: ChatLocalMedia | null = null;
+							if (payload.media) {
+								const wire = payload.media;
+								const keys = chatLocalBlobKeys(payload.id);
+								if (wire.kind === 'video') {
+									if (!wire.thumbBlobId) throw new Error('missing poster');
+									const [fullCipher, posterCipher] = await Promise.all([
+										fetchChatBlob(wire.fullBlobId),
+										fetchChatBlob(wire.thumbBlobId)
+									]);
+									const fullPlain = await decryptLargeBlob(key, fullCipher, wire.mime);
+									const posterPlain = await decryptRaw(key, posterCipher);
+									if (disposed) return;
+									await chatPutBlob(keys.full, fullPlain);
+									await chatPutBlob(keys.thumb, bytesToBlob(posterPlain, 'image/jpeg'));
+								} else {
+									const fullCipher = await fetchChatBlob(wire.fullBlobId);
+									const fullPlain = await decryptRaw(key, fullCipher);
+									if (disposed) return;
+									await chatPutBlob(keys.full, bytesToBlob(fullPlain, wire.mime));
+								}
+								localMedia = chatLocalMediaFromWire(wire);
+							}
+							if (disposed) return;
+							const local: ChatLocalMessage = {
+								id: payload.id,
+								createdAt: payload.createdAt,
+								sender: env.sender,
+								text: payload.text,
+								media: localMedia,
+								reactions: { owner: null, partner: null }
+							};
+							await chatPutMessage(local);
+							added += 1;
+							ackIds.push(env.id);
+						} else if (payload.type === 'reaction') {
+							// Reaction (emoji or null) by the envelope's sender on an existing local message.
+							const target = await chatGetMessage(payload.targetId);
+							if (target) {
+								if (target.reactions[env.sender] !== payload.emoji) {
+									const updated: ChatLocalMessage = {
+										...target,
+										reactions: { ...target.reactions, [env.sender]: payload.emoji }
+									};
+									await chatPutMessage(updated);
+									if (!disposed) {
+										messages = messages.map((m) =>
+											m.id === updated.id ? { ...m, reactions: updated.reactions } : m
+										);
+									}
+								}
+							}
+							ackIds.push(env.id);
+						} else {
+							// Encrypted read receipt: mark our own messages as read on this device.
+							for (const targetId of payload.targetIds) {
+								await markOwnMessageRead(targetId);
+							}
+							ackIds.push(env.id);
+						}
+					} catch {
+						failed = true;
+						// Leave this envelope unacknowledged so it is retried on the next poll.
+					}
+				}
+				if (ackIds.length > 0) {
+					try {
+						await api.post('/api/v1/chat/envelopes/ack', { ids: ackIds });
+					} catch {
+						failed = true;
+					}
+				}
+				if (added > 0) await onNewLocalMessages(added);
+				if (res.envelopes.length < 50) break;
+			}
+			syncError = failed ? "Some messages couldn't be decrypted yet — retrying." : null;
+		} catch (err) {
+			if (!disposed) syncError = errorMessage(err, "Couldn't check for new messages.");
+		} finally {
+			syncing = false;
+		}
+	}
+
+	// ---- composer: draft, attachments, voice recording ------------------------------------
+
+	let draft = $state('');
+	let attachment = $state<{ kind: 'image' | 'video'; file: File; previewUrl: string } | null>(null);
+	let attachMenuOpen = $state(false);
+	let sending = $state(false);
+	let sendStage = $state<'idle' | 'preparing' | 'encrypting' | 'uploading'>('idle');
+	let composerError = $state<string | null>(null);
+
+	let textareaEl = $state<HTMLTextAreaElement | undefined>(undefined);
+	let libraryInput = $state<HTMLInputElement | undefined>(undefined);
+	let cameraInput = $state<HTMLInputElement | undefined>(undefined);
+	let recordVideoInput = $state<HTMLInputElement | undefined>(undefined);
+
+	const VOICE_MIME_CANDIDATES = [
+		'audio/mp4',
+		'audio/webm;codecs=opus',
+		'audio/webm',
+		'audio/ogg;codecs=opus'
+	];
+	let recording = $state(false);
+	let voiceStarting = $state(false);
+	let voiceBlob = $state<Blob | null>(null);
+	let voicePreviewUrl = $state<string | null>(null);
+	let voiceDurationMs = $state(0);
+	let voiceElapsedMs = $state(0);
+	let voiceError = $state<string | null>(null);
+	let mediaRecorder: MediaRecorder | null = null;
+	let recordStream: MediaStream | null = null;
+	let recordTimer: number | undefined;
+	let recordStartedAt = 0;
+	let recordToken = 0;
+
+	let sendStageLabel = $derived(
+		sendStage === 'preparing'
+			? 'Preparing…'
+			: sendStage === 'encrypting'
+				? 'Encrypting…'
+				: sendStage === 'uploading'
+					? 'Sending…'
+					: ''
+	);
+	let voiceBusy = $derived(recording || voiceStarting);
+	let canSend = $derived(
+		!voiceBusy &&
+			(voiceBlob
+				? voiceBlob.size > 0 &&
+					voiceBlob.size <= LIMITS.maxVoiceBytes &&
+					voiceDurationMs > 0 &&
+					voiceDurationMs <= LIMITS.maxVoiceDurationMs
+				: Boolean(attachment) || draft.trim().length > 0)
+	);
+
+	async function autoGrow(): Promise<void> {
+		await tick();
+		const el = textareaEl;
+		if (!el) return;
+		const maxHeight = Math.max(96, Math.min(Math.round(window.innerHeight * 0.42), 420));
+		el.style.height = 'auto';
+		const next = Math.min(el.scrollHeight, maxHeight);
+		el.style.height = `${next}px`;
+		el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden';
+		if (pinnedToBottom && loaded) scrollToBottom();
+	}
+
+	function onDraftInput(event: Event & { currentTarget: HTMLTextAreaElement }): void {
+		draft = event.currentTarget.value;
+		composerError = null;
+		void autoGrow();
+	}
+
+	function onInputKeydown(event: KeyboardEvent): void {
+		if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+		// Desktop: Enter sends, Shift+Enter adds a newline. Touch keyboards: Enter adds a newline
+		// (the Send button sends) so multiline messages stay easy to write on phones.
+		const coarse = typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
+		if (coarse) return;
+		event.preventDefault();
+		void sendMessage();
+	}
+
+	function onAttachmentPicked(event: Event): void {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0] ?? null;
+		input.value = '';
+		if (!file) return;
+		composerError = null;
+		attachMenuOpen = false;
+		const video = isVideoFile(file);
+		if (!video && !file.type.toLowerCase().startsWith('image/')) {
+			composerError = 'Pick a photo or a video.';
+			return;
+		}
+		if (video && file.size > LIMITS.spicyMaxVideoBytes) {
+			composerError = `That video is too large — chat videos can be up to ${Math.round(LIMITS.spicyMaxVideoBytes / (1024 * 1024))} MB.`;
+			return;
+		}
+		// An attachment replaces any recorded voice that was waiting to be sent.
+		discardVoice();
+		clearAttachment();
+		attachment = { kind: video ? 'video' : 'image', file, previewUrl: URL.createObjectURL(file) };
+		void autoGrow();
+	}
+
+	function clearAttachment(): void {
+		if (attachment) {
+			try {
+				URL.revokeObjectURL(attachment.previewUrl);
+			} catch {
+				// ignore
+			}
+		}
+		attachment = null;
+	}
+
+	function pickVoiceMime(): string | undefined {
+		if (typeof MediaRecorder === 'undefined') return undefined;
+		return VOICE_MIME_CANDIDATES.find((mime) => MediaRecorder.isTypeSupported(mime));
+	}
+
+	function stopRecordTracks(): void {
+		if (recordTimer !== undefined) {
+			clearInterval(recordTimer);
+			recordTimer = undefined;
+		}
+		if (recordStream) {
+			for (const track of recordStream.getTracks()) track.stop();
+			recordStream = null;
+		}
+	}
+
+	function clearRecordedVoice(): void {
+		if (voicePreviewUrl) {
+			URL.revokeObjectURL(voicePreviewUrl);
+			voicePreviewUrl = null;
+		}
+		voiceBlob = null;
+		voiceDurationMs = 0;
+		voiceElapsedMs = 0;
+	}
+
+	function cancelActiveRecording(): void {
+		recordToken += 1;
+		const recorder = mediaRecorder;
+		mediaRecorder = null;
+		recording = false;
+		voiceStarting = false;
+		if (recorder && recorder.state !== 'inactive') {
+			try {
+				recorder.stop();
+			} catch {
+				// already stopped
+			}
+		}
+		stopRecordTracks();
+		voiceElapsedMs = 0;
+	}
+
+	function discardVoice(): void {
+		cancelActiveRecording();
+		clearRecordedVoice();
+		voiceError = null;
+	}
+
+	async function startRecording(): Promise<void> {
+		if (recording || voiceStarting || sending) return;
+		voiceError = null;
+		composerError = null;
+		if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+			voiceError = "Recording isn't supported in this browser.";
+			return;
+		}
+		clearAttachment();
+		attachMenuOpen = false;
+		const token = ++recordToken;
+		voiceStarting = true;
+		let stream: MediaStream;
+		try {
+			stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+		} catch (err) {
+			if (token === recordToken) {
+				voiceStarting = false;
+				const name = err instanceof DOMException ? err.name : '';
+				voiceError =
+					name === 'NotAllowedError' || name === 'SecurityError'
+						? 'Microphone permission is needed to record.'
+						: name === 'NotFoundError'
+							? 'No microphone found.'
+							: "Couldn't start recording.";
+			}
+			return;
+		}
+		if (token !== recordToken || !spicy.unlocked) {
+			for (const track of stream.getTracks()) track.stop();
+			return;
+		}
+		recordStream = stream;
+		const chunks: Blob[] = [];
+		const mime = pickVoiceMime();
+		let recorder: MediaRecorder;
+		try {
+			recorder = mime
+				? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 64_000 })
+				: new MediaRecorder(stream);
+		} catch {
+			stopRecordTracks();
+			voiceStarting = false;
+			voiceError = "Couldn't start recording.";
+			return;
+		}
+		mediaRecorder = recorder;
+		recorder.ondataavailable = (event) => {
+			if (event.data && event.data.size > 0) chunks.push(event.data);
+		};
+		recorder.onerror = () => {
+			if (mediaRecorder === recorder) voiceError = 'Recording stopped unexpectedly.';
+		};
+		recorder.onstop = () => {
+			for (const track of stream.getTracks()) track.stop();
+			if (mediaRecorder !== recorder) return; // cancelled or replaced
+			mediaRecorder = null;
+			recording = false;
+			voiceStarting = false;
+			if (recordTimer !== undefined) {
+				clearInterval(recordTimer);
+				recordTimer = undefined;
+			}
+			if (recordStream === stream) recordStream = null;
+			const elapsed = Math.min(
+				LIMITS.maxVoiceDurationMs,
+				Math.max(0, Math.round(performance.now() - recordStartedAt))
+			);
+			const mimeOut = normalizeChatAudioMime(recorder.mimeType || mime || 'audio/webm');
+			const blob = new Blob(chunks, { type: mimeOut });
+			if (blob.size === 0) {
+				voiceError = "Didn't catch any audio — try again.";
+				voiceElapsedMs = 0;
+				return;
+			}
+			if (blob.size > LIMITS.maxVoiceBytes) {
+				voiceError = 'That voice message is too long — keep it under 5 minutes.';
+				voiceElapsedMs = 0;
+				return;
+			}
+			clearRecordedVoice();
+			voiceBlob = blob;
+			voiceDurationMs = Math.max(1, elapsed);
+			voiceElapsedMs = voiceDurationMs;
+			voicePreviewUrl = URL.createObjectURL(blob);
+		};
+		clearRecordedVoice();
+		recordStartedAt = performance.now();
+		voiceElapsedMs = 0;
+		try {
+			recorder.start();
+		} catch {
+			mediaRecorder = null;
+			stopRecordTracks();
+			voiceStarting = false;
+			voiceError = "Couldn't start recording.";
+			return;
+		}
+		recording = true;
+		voiceStarting = false;
+		recordTimer = window.setInterval(() => {
+			voiceElapsedMs = Math.min(LIMITS.maxVoiceDurationMs, performance.now() - recordStartedAt);
+			if (voiceElapsedMs >= LIMITS.maxVoiceDurationMs) stopRecording();
+		}, 100);
+	}
+
+	function stopRecording(): void {
+		if (!recording || !mediaRecorder) return;
+		voiceElapsedMs = Math.min(LIMITS.maxVoiceDurationMs, performance.now() - recordStartedAt);
+		try {
+			mediaRecorder.stop();
+		} catch {
+			// already stopped
+		}
+	}
+
+	// ---- sending ---------------------------------------------------------------------------
+
+	async function sendMessage(): Promise<void> {
+		if (sending || voiceBusy) return;
+		const key = spicy.key;
+		if (!key) return;
+		const text = draft.trim();
+		const voice = voiceBlob;
+		const att = attachment;
+		if (!voice && !att && !text) return;
+		if (text.length > MAX_TEXT) {
+			composerError = `Messages can be up to ${MAX_TEXT} characters.`;
+			return;
+		}
+		if (navigator.onLine === false) {
+			composerError = "You're offline — reconnect to send.";
+			return;
+		}
+		sending = true;
+		composerError = null;
+		const id = crypto.randomUUID();
+		const createdAt = Date.now();
+		const keys = chatLocalBlobKeys(id);
+		const savedDraft = draft;
+		const savedAttachment = att;
+		const savedVoice = voice ? { blob: voice, durationMs: Math.max(1, Math.round(voiceDurationMs)) } : null;
+		let inserted = false;
+		let relayAccepted = false;
+		try {
+			let localMedia: ChatLocalMedia | null = null;
+			let wire: ChatWireMedia | null = null;
+			const blobIds: string[] = [];
+			let fullPlain: Blob | null = null;
+			let thumbPlain: Blob | null = null;
+
+			// 1) Prepare the plaintext locally first (no network yet) so the optimistic bubble can
+			//    show the right media while the encrypted envelope is uploading.
+			if (voice) {
+				const mime = normalizeChatAudioMime(voice.type);
+				fullPlain = new Blob([voice], { type: mime });
+				localMedia = {
+					kind: 'voice',
+					mime,
+					width: 0,
+					height: 0,
+					durationMs: Math.max(1, Math.round(voiceDurationMs)),
+					posterMime: null
+				};
+				await chatPutBlob(keys.full, fullPlain);
+			} else if (att) {
+				sendStage = 'preparing';
+				if (att.kind === 'video') {
+					const prepared = await prepareSpicyVideo(att.file);
+					fullPlain = new Blob([prepared.full], { type: prepared.mime });
+					thumbPlain = prepared.thumb;
+					localMedia = {
+						kind: 'video',
+						mime: prepared.mime,
+						width: prepared.width,
+						height: prepared.height,
+						durationMs: prepared.durationSec ? Math.round(prepared.durationSec * 1000) : null,
+						posterMime: 'image/jpeg'
+					};
+					await chatPutBlob(keys.full, fullPlain);
+					await chatPutBlob(keys.thumb, thumbPlain);
+				} else {
+					const prepared = await prepareSpicyImage(att.file);
+					fullPlain = prepared.full;
+					localMedia = {
+						kind: 'image',
+						mime: 'image/jpeg',
+						width: prepared.width,
+						height: prepared.height,
+						durationMs: null,
+						posterMime: null
+					};
+					await chatPutBlob(keys.full, fullPlain);
+				}
+			}
+
+			// 2) Optimistic local message (status 'sending' → dash), shown immediately at the bottom.
+			const optimistic: ChatLocalMessage = {
+				id,
+				createdAt,
+				sender: myRole,
+				text,
+				media: localMedia,
+				reactions: { owner: null, partner: null },
+				status: 'sending'
+			};
+			await chatPutMessage(optimistic);
+			inserted = true;
+			draft = '';
+			clearAttachment();
+			clearRecordedVoice();
+			voiceError = null;
+			composerError = null;
+			await autoGrow();
+			await jumpToLatest();
+
+			// 3) Encrypt everything on this device and upload only ciphertext.
+			if (localMedia && fullPlain) {
+				sendStage = 'encrypting';
+				if (localMedia.kind === 'video' && thumbPlain) {
+					const [fullCipher, posterCipher] = await Promise.all([
+						encryptLargeBlob(key, fullPlain),
+						encryptBlob(key, thumbPlain)
+					]);
+					sendStage = 'uploading';
+					const [fullUp, posterUp] = await Promise.all([
+						uploadChatBlob(fullCipher),
+						uploadChatBlob(posterCipher)
+					]);
+					blobIds.push(fullUp.id, posterUp.id);
+					wire = wireMedia(localMedia, fullUp.id, posterUp.id);
+				} else {
+					const cipher = await encryptBlob(key, fullPlain);
+					sendStage = 'uploading';
+					const uploaded = await uploadChatBlob(cipher);
+					blobIds.push(uploaded.id);
+					wire = wireMedia(localMedia, uploaded.id, null);
+				}
+			}
+			const payload: ChatWirePayload = {
+				v: 1,
+				type: 'message',
+				id,
+				createdAt,
+				text,
+				media: wire
+			};
+			sendStage = 'encrypting';
+			const cipher = await encryptString(key, JSON.stringify(payload));
+			sendStage = 'uploading';
+			await api.post('/api/v1/chat/envelopes', {
+				id,
+				ciphertext: bytesToBase64(cipher),
+				blobIds
+			});
+			relayAccepted = true;
+
+			// 4) Relay accepted the envelope → grey dot ("received" by the relay); read receipts
+			//    from the other person will later flip it to the coloured read dot.
+			const storedMessage: ChatLocalMessage = { ...optimistic, status: 'sent' };
+			await chatPutMessage(storedMessage);
+			if (!disposed) {
+				messages = messages.map((m) => (m.id === id ? { ...m, status: 'sent' } : m));
+			}
+		} catch (err) {
+			if (inserted && !relayAccepted) {
+				// Roll back the optimistic bubble + local blobs and put the draft back in the composer.
+				revokeMessageMedia(id);
+				await chatDeleteMessage(id).catch(() => {});
+				await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
+				await jumpToLatest().catch(() => {});
+				draft = savedDraft;
+				if (savedAttachment) {
+					attachment = {
+						...savedAttachment,
+						previewUrl: URL.createObjectURL(savedAttachment.file)
+					};
+				}
+				if (savedVoice) {
+					voiceBlob = savedVoice.blob;
+					voiceDurationMs = savedVoice.durationMs;
+					voiceElapsedMs = savedVoice.durationMs;
+					voicePreviewUrl = URL.createObjectURL(savedVoice.blob);
+				}
+				await autoGrow();
+			}
+			composerError =
+				err instanceof Error && !(err as { status?: number }).status
+					? err.message
+					: errorMessage(err, "Couldn't send that message.");
+		} finally {
+			sending = false;
+			sendStage = 'idle';
+		}
+	}
+
+	// ---- reactions -------------------------------------------------------------------------
+
+	function toggleReactionPicker(id: string): void {
+		if (sendingReactionId) return;
+		reactingId = reactingId === id ? null : id;
+	}
+
+	async function toggleReaction(message: ChatLocalMessage, emoji: string): Promise<void> {
+		if (sendingReactionId) return;
+		const key = spicy.key;
+		if (!key) return;
+		if (navigator.onLine === false) {
+			toasts.show("You're offline — reactions need a connection.", 'error');
+			return;
+		}
+		const previous = message.reactions[myRole] ?? null;
+		const next = previous === emoji ? null : emoji;
+		sendingReactionId = message.id;
+		// Optimistic local update (kept even if the relay is slow; rolled back on failure).
+		const optimistic: ChatLocalMessage = {
+			...message,
+			reactions: { ...message.reactions, [myRole]: next }
+		};
+		messages = messages.map((m) => (m.id === message.id ? optimistic : m));
+		try {
+			await chatPutMessage(optimistic);
+			const payload: ChatWirePayload = {
+				v: 1,
+				type: 'reaction',
+				targetId: message.id,
+				emoji: next,
+				createdAt: Date.now()
+			};
+			const cipher = await encryptString(key, JSON.stringify(payload));
+			await api.post('/api/v1/chat/envelopes', {
+				id: crypto.randomUUID(),
+				ciphertext: bytesToBase64(cipher),
+				blobIds: []
+			});
+			reactingId = null;
+		} catch (err) {
+			// Roll back only this person's reaction (keep any reaction the other person set meanwhile).
+			const current = (await chatGetMessage(message.id)) ?? optimistic;
+			const reverted: ChatLocalMessage = {
+				...current,
+				reactions: { ...current.reactions, [myRole]: previous }
+			};
+			await chatPutMessage(reverted).catch(() => {});
+			if (!disposed) {
+				messages = messages.map((m) =>
+					m.id === message.id ? { ...m, reactions: reverted.reactions } : m
+				);
+			}
+			toasts.show(errorMessage(err, "Couldn't send that reaction."), 'error');
+		} finally {
+			sendingReactionId = null;
+		}
+	}
+
+	// ---- lifecycle -------------------------------------------------------------------------
+
+	function statusOf(message: ChatLocalMessage): ChatMessageStatus {
+		return message.status ?? 'sent';
+	}
+
+	function statusLabel(message: ChatLocalMessage): string {
+		const status = statusOf(message);
+		return status === 'sending' ? 'Sending' : status === 'sent' ? 'Received' : 'Read';
+	}
+
+	function onVisibilityChange(): void {
+		if (document.visibilityState === 'visible' && spicy.unlocked) {
+			void syncEnvelopes();
+			void sendReadReceiptsForVisible();
+		}
+	}
+
+	let observer: ResizeObserver | null = null;
+	let ticker: number | undefined;
+
+	onMount(async () => {
+		lastScrollY = window.scrollY;
+		document.documentElement.classList.add('chat-scroll-lock');
+		document.addEventListener('visibilitychange', onVisibilityChange);
+		window.addEventListener('scroll', onScroll, { passive: true });
+		window.addEventListener('resize', onResize);
+		await tick();
+		if (typeof ResizeObserver !== 'undefined') {
+			observer = new ResizeObserver(() => {
+				if (!disposed && pinnedToBottom && !sliding && loaded && !hasNewer) scrollToBottom();
+			});
+			if (listEl) observer.observe(listEl);
+			if (composerEl) observer.observe(composerEl);
+		}
+		try {
+			await jumpToLatest();
+		} catch (err) {
+			loadingInitial = false;
+			loadError = errorMessage(err, "Couldn't load chat history on this device.");
+		}
+		void autoGrow();
+		const poller = createVisiblePoller(() => void syncEnvelopes(), E2E_POLL_MS);
+		poller.start();
+		stopPoller = () => poller.stop();
+		ticker = window.setInterval(() => {
+			// Keep relative day labels ("Today") fresh across midnight.
+			if (messages.length > 0) messages = [...messages];
+		}, 60_000);
+	});
+
+	let stopPoller: (() => void) | null = null;
+
+	function onResize(): void {
+		void autoGrow();
+	}
+
+	onDestroy(() => {
+		disposed = true;
+		document.documentElement.classList.remove('chat-scroll-lock');
+		document.removeEventListener('visibilitychange', onVisibilityChange);
+		window.removeEventListener('scroll', onScroll);
+		window.removeEventListener('resize', onResize);
+		if (rafId) cancelAnimationFrame(rafId);
+		if (ticker) clearInterval(ticker);
+		stopPoller?.();
+		observer?.disconnect();
+		cancelActiveRecording();
+		clearRecordedVoice();
+		clearAttachment();
+		for (const id of [...mediaObjectUrls.keys()]) revokeMessageMedia(id);
+	});
+</script>
+
+<div class="chat-panel">
+	<div bind:this={listEl} class="chat-list" data-chat-list>
+		{#if loadingInitial}
+			<div class="mt-4 space-y-3" aria-hidden="true">
+				<div class="skeleton h-14 w-2/3 !rounded-[20px]"></div>
+				<div class="ml-auto skeleton h-12 w-1/2 !rounded-[20px]"></div>
+				<div class="skeleton h-20 w-3/4 !rounded-[20px]"></div>
+			</div>
+			<p class="mt-3 text-center text-xs text-[var(--ink-soft)]" role="status">Loading messages on this device…</p>
+		{:else if loadError && messages.length === 0}
+			<div class="card-pop mt-4 p-5">
+				<div class="flex items-center gap-3">
+					<Pip size={64} pose="sleepy" soft />
+					<div>
+						<p class="font-display text-[17px] leading-tight">Couldn't load chat</p>
+						<p class="text-sm text-[var(--ink-soft)]">{loadError}</p>
+					</div>
+				</div>
+				<button type="button" class="btn btn-sm mt-4" onclick={() => void jumpToLatest()}>
+					<Icon name="refresh" size={16} /> Try again
+				</button>
+			</div>
+		{:else if messages.length === 0}
+			<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
+				<Pip size={96} pose="happy" soft />
+				<h2 class="mt-2 text-[21px] leading-tight">No messages yet</h2>
+				<p class="mt-1 max-w-[320px] text-sm leading-relaxed text-[var(--ink-soft)]">
+					Messages are end-to-end encrypted with your master password and kept on your devices. The server only
+					relays ciphertext until it's delivered.
+				</p>
+			</div>
+		{:else}
+			<div class="mt-1">
+				{#each messages as message, index (message.id)}
+					{const mine = $derived(message.sender === myRole)}
+					{const day = $derived(dayOf(message.createdAt))}
+					{const showDay = $derived(index === 0 || dayOf(messages[index - 1].createdAt) !== day)}
+					{const groupedPrev = $derived(
+						index > 0 &&
+							messages[index - 1].sender === message.sender &&
+							dayOf(messages[index - 1].createdAt) === day
+					)}
+					{const groupedNext = $derived(
+						index < messages.length - 1 &&
+							messages[index + 1].sender === message.sender &&
+							dayOf(messages[index + 1].createdAt) === day
+					)}
+					{const media = $derived(message.media)}
+					{const urls = $derived(mediaUrls[message.id])}
+					{const hasReactions = $derived(Boolean(message.reactions.owner || message.reactions.partner))}
+					{const status = $derived(statusOf(message))}
+					{const reactionOpen = $derived(reactingId === message.id)}
+					{#if showDay}
+						<div class="flex justify-center pb-2 pt-4 first:pt-0">
+							<span
+								class="rounded-full border-2 border-[var(--hairline)] bg-[var(--card)] px-3 py-0.5 text-[11px] font-semibold leading-tight text-[var(--ink-soft)]"
+							>
+								{day}
+							</span>
+						</div>
+					{/if}
+					<div
+						class="flex flex-col {mine ? 'items-end' : 'items-start'} {groupedPrev ? 'mt-1.5' : 'mt-3'}"
+						data-chat-id={message.id}
+						data-chat-sender={message.sender}
+						data-chat-status={mine ? status : undefined}
+					>
+						<!-- Sender label once per incoming group (no name/time repeated on follow-ups). -->
+						{#if !mine && !groupedPrev}
+							<p class="mb-1 flex items-center gap-1.5 px-1.5 text-[11px] font-semibold leading-none text-[var(--ink-soft)]">
+								<span
+									class="h-2 w-2 shrink-0 rounded-full border border-[var(--pop-border)]"
+									style="background: {colorFor(message.sender)};"
+									aria-hidden="true"
+								></span>
+								{otherName}
+							</p>
+						{/if}
+
+						<div class="relative max-w-[80%]">
+							<!-- Thin sender-colour rim around the bubble; inner card holds the content. -->
+							<div
+								class="rounded-[20px] p-[2.5px] shadow-[2px_2px_0_0_var(--pop-shadow)] {mine
+									? 'rounded-br-[8px]'
+									: 'rounded-bl-[8px]'}"
+								style="background: {colorFor(message.sender)};"
+							>
+								<div
+									class="rounded-[16.5px] bg-[var(--card)] px-3 pb-2 pt-2 {mine
+										? 'rounded-br-[6px]'
+										: 'rounded-bl-[6px]'}"
+								>
+									{#if media?.kind === 'image'}
+										{#if urls?.full}
+											<img
+												src={urls.full}
+												alt={message.text || 'Shared attachment'}
+												class="block max-h-[300px] w-auto max-w-full rounded-[12px] border border-[var(--hairline)] object-contain"
+												loading="lazy"
+											/>
+										{:else}
+											<div class="skeleton h-40 w-52 !rounded-[12px]"></div>
+										{/if}
+									{:else if media?.kind === 'video'}
+										{#if urls?.full}
+											<!-- svelte-ignore a11y_media_has_caption -->
+											<video
+												src={urls.full}
+												poster={urls.thumb ?? undefined}
+												controls
+												playsinline
+												preload="metadata"
+												class="block max-h-[320px] w-full max-w-[280px] rounded-[12px] bg-black object-contain"
+												aria-label={message.text || 'Shared video'}
+											></video>
+										{:else}
+											<div class="skeleton h-44 w-56 !rounded-[12px]"></div>
+										{/if}
+									{:else if media?.kind === 'voice'}
+										{#if urls?.full}
+											<div class="flex items-center gap-2">
+												<span
+													class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)]"
+													aria-hidden="true"
+												>
+													<Icon name="mic" size={15} />
+												</span>
+												<!-- svelte-ignore a11y_media_has_caption -->
+												<audio
+													src={urls.full}
+													controls
+													preload="metadata"
+													class="h-9 w-[190px] max-w-full"
+													aria-label="Voice message"
+												></audio>
+											</div>
+											{#if media.durationMs}
+												<p class="mt-1 text-[10px] leading-none text-[var(--ink-soft)]">
+													{formatDurationMs(media.durationMs)}
+												</p>
+											{/if}
+										{:else}
+											<div class="skeleton h-10 w-56 !rounded-full"></div>
+										{/if}
+									{/if}
+									{#if message.text}
+										<p
+											class="whitespace-pre-wrap break-words text-[15px] leading-relaxed text-[var(--ink)] {media
+												? 'mt-2'
+												: ''}"
+										>
+											{message.text}
+										</p>
+									{/if}
+
+									<!-- Footer only on the last bubble of a same-sender group: time + status icon.
+									     Grouped follow-ups repeat neither the sender name nor the timestamp. -->
+									{#if !groupedNext}
+										<div class="mt-1 flex items-center justify-end gap-1 text-[10px] leading-none text-[var(--ink-soft)]">
+											<span>{clockOf(message.createdAt)}</span>
+											{#if mine}
+												<span
+													class="inline-flex items-center"
+													role="img"
+													aria-label={statusLabel(message)}
+													title={statusLabel(message)}
+													data-chat-status-icon={status}
+												>
+													{#if status === 'sending'}
+														<span class="inline-block h-[2px] w-2.5 rounded-full bg-[var(--ink-soft)]"></span>
+													{:else if status === 'sent'}
+														<span class="inline-block h-2 w-2 rounded-full bg-[var(--ink-soft)]/55"></span>
+													{:else}
+														<span
+															class="inline-block h-2 w-2 rounded-full"
+															style="background: {colorFor(message.sender)};"
+														></span>
+													{/if}
+												</span>
+											{/if}
+										</div>
+									{/if}
+								</div>
+							</div>
+
+							<!-- End-tip reaction control: sits at the bubble's right end (not in the status row). -->
+							<div class="absolute -right-3 bottom-0.5 z-10 flex items-center gap-0.5">
+								{#if hasReactions}
+									<button
+										type="button"
+										class="flex items-center gap-0.5 rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)] px-1 py-0.5 text-[13px] leading-none shadow-[1px_1px_0_0_var(--pop-shadow)] transition-transform active:scale-95 disabled:opacity-50"
+										aria-label={`Reactions on message from ${mine ? 'you' : otherName} — tap to react`}
+										aria-expanded={reactionOpen}
+										disabled={Boolean(sendingReactionId)}
+										onclick={() => toggleReactionPicker(message.id)}
+									>
+										{#each REACTION_ROLES as role (role)}
+											{const reactionEmoji = $derived(message.reactions[role])}
+											{#if reactionEmoji}
+												<span
+													class="flex h-5 w-5 items-center justify-center rounded-full border text-[12px]"
+													style="border-color: {colorFor(role)};"
+													title={`${role === myRole ? 'You' : otherName} reacted ${reactionEmoji}`}
+													aria-label={`${role === myRole ? 'You' : otherName} reacted ${reactionEmoji}`}
+												>
+													{reactionEmoji}
+												</span>
+											{/if}
+										{/each}
+									</button>
+								{:else}
+									<button
+										type="button"
+										class="flex h-6 w-6 items-center justify-center rounded-full border border-dashed border-[var(--hairline)] bg-[var(--card)]/95 text-[var(--ink-soft)] opacity-70 shadow-[1px_1px_0_0_var(--pop-shadow)] transition-transform hover:text-[var(--ink)] hover:opacity-100 active:scale-90 disabled:opacity-50"
+										aria-label={`React to message from ${mine ? 'you' : otherName} at ${clockOf(message.createdAt)}`}
+										aria-expanded={reactionOpen}
+										disabled={Boolean(sendingReactionId)}
+										onclick={() => toggleReactionPicker(message.id)}
+									>
+										<Icon name="smile" size={13} />
+									</button>
+								{/if}
+							</div>
+						</div>
+
+						{#if reactionOpen}
+							<div
+								class="mt-2.5 flex items-center gap-0.5 rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)] px-1 py-1 shadow-[2px_2px_0_0_var(--pop-shadow)]"
+								role="group"
+								aria-label="Choose a reaction"
+							>
+								{#each CHAT_REACTIONS as emoji (emoji)}
+									{const active = $derived(message.reactions[myRole] === emoji)}
+									<button
+										type="button"
+										class="flex h-8 w-8 items-center justify-center rounded-full text-[18px] leading-none transition-transform active:scale-90 disabled:opacity-50 {active
+											? 'bg-[var(--butter)] ring-2 ring-[var(--pop-border)]'
+											: 'hover:bg-[var(--sunken)]'}"
+										aria-label={active ? `Remove your ${emoji} reaction` : `React with ${emoji}`}
+										aria-pressed={active}
+										disabled={sendingReactionId === message.id}
+										onclick={() => void toggleReaction(message, emoji)}
+									>
+										{emoji}
+									</button>
+								{/each}
+							</div>
+						{/if}
+					</div>
+				{/each}
+			</div>
+		{/if}
+	</div>
+
+	<!-- Composer: sticky above the bottom nav; textarea auto-grows up to ~42dvh then scrolls. -->
+	<div
+		bind:this={composerEl}
+		class="chat-composer sticky bottom-[calc(86px+env(safe-area-inset-bottom))] z-20 mt-3"
+	>
+		<div class="rounded-[24px] border-2 border-[var(--pop-border)] bg-[var(--card)] p-2.5 shadow-[3px_3px_0_0_var(--pop-shadow)]">
+			{#if hasNewer && !sending && !recording && !voiceBlob}
+				<button
+					type="button"
+					class="mb-2 flex w-full items-center justify-center gap-1 rounded-full border-2 border-[var(--pop-border)] bg-[var(--sky)] px-3 py-1.5 font-display text-[12px] font-semibold leading-none text-[var(--on-accent)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+					onclick={() => void jumpToLatest()}
+				>
+					New messages ↓
+				</button>
+			{/if}
+
+			{#if recording}
+				<div
+					class="flex items-center gap-2.5 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--paper)] px-3 py-2.5"
+					role="status"
+				>
+					<span
+						class="flex h-10 w-10 shrink-0 animate-pulse items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--coral)] text-[var(--on-accent)]"
+						aria-hidden="true"
+					>
+						<Icon name="mic" size={18} />
+					</span>
+					<div class="min-w-0 flex-1">
+						<p class="font-display text-[16px] leading-none tabular-nums" role="timer">
+							{formatDurationMs(voiceElapsedMs)}
+							<span class="text-xs text-[var(--ink-soft)]">/ {formatDurationMs(LIMITS.maxVoiceDurationMs)}</span>
+						</p>
+						<p class="mt-1 text-[11px] text-[var(--ink-soft)]">Recording voice message…</p>
+					</div>
+					<button type="button" class="btn btn-sm btn-coral !px-3" onclick={stopRecording}>
+						<Icon name="stop" size={15} /> Stop
+					</button>
+					<button
+						type="button"
+						class="icon-btn !h-9 !w-9 shrink-0"
+						aria-label="Cancel recording"
+						onclick={discardVoice}
+					>
+						<Icon name="x" size={16} />
+					</button>
+				</div>
+			{:else if voiceBlob && voicePreviewUrl}
+				<div class="rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--paper)] px-3 py-2.5">
+					<div class="flex items-center gap-2">
+						<span
+							class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)]"
+							aria-hidden="true"
+						>
+							<Icon name="mic" size={15} />
+						</span>
+						<!-- svelte-ignore a11y_media_has_caption -->
+						<audio
+							controls
+							src={voicePreviewUrl}
+							class="h-9 min-w-0 flex-1"
+							aria-label="Voice message preview"
+						></audio>
+					</div>
+					<div class="mt-2 flex items-center justify-between gap-2">
+						<span class="text-[11px] text-[var(--ink-soft)]">
+							{formatDurationMs(voiceDurationMs)} · ready to encrypt
+						</span>
+						<div class="flex gap-2">
+							<button type="button" class="btn btn-sm btn-quiet !min-h-[36px]" disabled={sending} onclick={discardVoice}>
+								Discard
+							</button>
+							<button
+								type="button"
+								class="btn btn-sm btn-primary !min-h-[36px]"
+								disabled={sending || !canSend}
+								onclick={() => void sendMessage()}
+							>
+								{#if sending}
+									<span
+										class="inline-block h-3.5 w-3.5 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+										aria-hidden="true"
+									></span>
+								{:else}
+									<Icon name="send" size={15} />
+								{/if}
+								Send voice
+							</button>
+						</div>
+					</div>
+				</div>
+			{:else}
+				{#if attachment}
+					<div class="mb-2 flex items-center gap-2.5 rounded-[16px] border-2 border-[var(--hairline)] bg-[var(--paper)] p-2">
+						{#if attachment.kind === 'video'}
+							<!-- svelte-ignore a11y_media_has_caption -->
+							<video
+								src={`${attachment.previewUrl}#t=0.1`}
+								muted
+								playsinline
+								preload="metadata"
+								class="h-14 w-14 shrink-0 rounded-[10px] border border-[var(--hairline)] bg-black object-cover"
+								aria-label="Selected video preview"
+							></video>
+						{:else}
+							<img
+								src={attachment.previewUrl}
+								alt="Selected preview"
+								class="h-14 w-14 shrink-0 rounded-[10px] border border-[var(--hairline)] object-cover"
+							/>
+						{/if}
+						<div class="min-w-0 flex-1">
+							<p class="truncate font-display text-[14px] font-semibold leading-tight">
+								{attachment.file.name || (attachment.kind === 'video' ? 'Video' : 'Photo')}
+							</p>
+							<p class="mt-0.5 text-[11px] leading-snug text-[var(--ink-soft)]">
+								{attachment.kind === 'video' ? 'Video' : 'Photo'} · encrypted before sending
+							</p>
+						</div>
+						<button
+							type="button"
+							class="icon-btn !h-9 !w-9 shrink-0"
+							aria-label="Remove attachment"
+							disabled={sending}
+							onclick={clearAttachment}
+						>
+							<Icon name="x" size={16} />
+						</button>
+					</div>
+				{/if}
+
+				{#if attachMenuOpen}
+					<div
+						class="mb-2 grid grid-cols-3 gap-1.5 rounded-[16px] border-2 border-dashed border-[var(--hairline)] bg-[var(--paper)] p-1.5"
+						role="group"
+						aria-label="Add an attachment"
+					>
+						<button
+							type="button"
+							class="btn btn-sm !min-h-[40px] !px-2 !text-[12px]"
+							disabled={sending}
+							onclick={() => libraryInput?.click()}
+						>
+							<Icon name="image" size={16} /> Photo / video
+						</button>
+						<button
+							type="button"
+							class="btn btn-sm btn-sky !min-h-[40px] !px-2 !text-[12px]"
+							disabled={sending}
+							onclick={() => cameraInput?.click()}
+						>
+							<Icon name="camera" size={16} /> Take photo
+						</button>
+						<button
+							type="button"
+							class="btn btn-sm btn-sky !min-h-[40px] !px-2 !text-[12px]"
+							disabled={sending}
+							onclick={() => recordVideoInput?.click()}
+						>
+							<Icon name="video" size={16} /> Record video
+						</button>
+					</div>
+				{/if}
+
+				<textarea
+					bind:this={textareaEl}
+					id="chat-input"
+					rows="1"
+					class="chat-input block w-full resize-none border-0 bg-transparent px-1.5 py-2 text-[16px] leading-relaxed text-[var(--ink)] placeholder:text-[var(--ink-soft)] focus:outline-none disabled:opacity-60"
+					placeholder="Message…"
+					maxlength={MAX_TEXT}
+					value={draft}
+					oninput={onDraftInput}
+					onkeydown={onInputKeydown}
+					disabled={sending}
+					aria-label="Message"
+				></textarea>
+				<div class="mt-1 flex items-center justify-between gap-2">
+					<div class="flex items-center gap-0.5">
+						<button
+							type="button"
+							class="icon-btn !h-10 !w-10"
+							aria-label="Add photo or video"
+							aria-expanded={attachMenuOpen}
+							disabled={sending}
+							onclick={() => (attachMenuOpen = !attachMenuOpen)}
+						>
+							<Icon name="plus" size={19} />
+						</button>
+						<button
+							type="button"
+							class="icon-btn !h-10 !w-10"
+							aria-label={voiceStarting ? 'Starting microphone…' : 'Record voice message'}
+							disabled={sending || voiceStarting}
+							onclick={() => void startRecording()}
+						>
+							<Icon name="mic" size={19} />
+						</button>
+						{#if sending}
+							<span class="ml-1 text-[11px] leading-none text-[var(--ink-soft)]" role="status">
+								{sendStageLabel || 'Sending…'}
+							</span>
+						{/if}
+					</div>
+					<button
+						type="button"
+						class="btn btn-primary btn-sm !min-h-[40px] !px-4"
+						disabled={!canSend || sending}
+						aria-label="Send message"
+						onclick={() => void sendMessage()}
+					>
+						{#if sending}
+							<span
+								class="inline-block h-3.5 w-3.5 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+								aria-hidden="true"
+							></span>
+						{:else}
+							<Icon name="send" size={16} />
+						{/if}
+						Send
+					</button>
+				</div>
+			{/if}
+
+			{#if voiceError}
+				<p class="mt-2 text-xs font-medium text-[var(--cherry)]" role="alert">{voiceError}</p>
+			{/if}
+			{#if composerError}
+				<p
+					class="mt-2 rounded-[12px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3 py-2 text-xs font-medium"
+					role="alert"
+				>
+					{composerError}
+				</p>
+			{/if}
+		</div>
+		{#if syncError}
+			<p class="mt-1.5 text-center text-[11px] leading-snug text-[var(--ink-soft)]" role="status">{syncError}</p>
+		{/if}
+	</div>
+
+	<!-- Pickers: library (photos + videos), native camera (photo), native camcorder (video). -->
+	<input
+		bind:this={libraryInput}
+		type="file"
+		accept="image/*,video/*"
+		class="sr-only"
+		tabindex="-1"
+		aria-hidden="true"
+		onchange={onAttachmentPicked}
+	/>
+	<input
+		bind:this={cameraInput}
+		type="file"
+		accept="image/*"
+		capture="environment"
+		class="sr-only"
+		tabindex="-1"
+		aria-hidden="true"
+		onchange={onAttachmentPicked}
+	/>
+	<input
+		bind:this={recordVideoInput}
+		type="file"
+		accept="video/*"
+		capture="environment"
+		class="sr-only"
+		tabindex="-1"
+		aria-hidden="true"
+		onchange={onAttachmentPicked}
+	/>
+</div>
