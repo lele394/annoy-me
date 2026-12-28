@@ -69,7 +69,11 @@
 	const WINDOW_SIZE = LIMITS.chatWindowSize;
 	const SLICE = LIMITS.chatWindowStep;
 	const MAX_TEXT = LIMITS.chatMaxTextLength;
-	const REACTION_ROLES: Role[] = ['owner', 'partner'];
+	/** Reaction chip order per message sender: the sender's own reaction is always the rightmost chip. */
+	const REACTION_ORDER: Record<Role, readonly Role[]> = {
+		owner: ['partner', 'owner'],
+		partner: ['owner', 'partner']
+	};
 	const E2E_POLL_MS = 2500;
 
 	let me = $derived(session.me);
@@ -1472,7 +1476,7 @@
 										disabled={Boolean(sendingReactionId)}
 										onclick={() => toggleReactionPicker(message.id)}
 									>
-										{#each REACTION_ROLES as role (role)}
+										{#each REACTION_ORDER[message.sender] as role (role)}
 											{const reactionEmoji = $derived(message.reactions[role])}
 											{#if reactionEmoji}
 												<span
