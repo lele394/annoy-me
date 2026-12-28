@@ -53,9 +53,10 @@
 	import Icon from './Icon.svelte';
 	import Pip from './Pip.svelte';
 
-	// E2E Chat panel: messages are encrypted/decrypted on this device with the shared E2E key (the
-	// same master password/CEK as Spicy), stored locally in IndexedDB, and relayed only as opaque
-	// ciphertext envelopes/blobs until every active device has acknowledged them.
+	// E2E Chat panel: messages are encrypted/decrypted on this device with the dedicated Chat key
+	// (derived one-way from the E2E vault CEK, stored locally and auto-unlocked until manually
+	// locked), stored locally in IndexedDB, and relayed only as opaque ciphertext envelopes/blobs
+	// until every active device has acknowledged them.
 	//
 	// The rendered list is a sliding window of ~60 messages: scrolling to the top loads the next
 	// older slice (30) from IndexedDB and unloads the newest slice; scrolling to the bottom loads
@@ -419,8 +420,8 @@
 	 * that this device hasn't confirmed yet. Only runs while the tab is visible + unlocked.
 	 */
 	async function sendReadReceiptsForVisible(): Promise<void> {
-		if (disposed || !spicy.unlocked || document.visibilityState !== 'visible') return;
-		const key = spicy.key;
+		if (disposed || !spicy.chatReady || document.visibilityState !== 'visible') return;
+		const key = spicy.chatKey;
 		if (!key) return;
 		const eligible = messages
 			.filter((m) => m.sender !== myRole && !m.readReceiptSent && !readInFlight.has(m.id))
@@ -460,16 +461,16 @@
 	}
 
 	async function syncEnvelopes(): Promise<void> {
-		if (syncing || disposed || !spicy.unlocked) return;
-		const key = spicy.key;
+		if (syncing || disposed || !spicy.chatReady) return;
+		const key = spicy.chatKey;
 		if (!key) return;
 		syncing = true;
 		let failed = false;
 		try {
 			for (let round = 0; round < 5; round += 1) {
-				if (disposed || !spicy.unlocked) return;
+				if (disposed || !spicy.chatReady) return;
 				const res = await api.get<ChatEnvelopeListResponse>('/api/v1/chat/envelopes?limit=50');
-				if (disposed || !spicy.unlocked) return;
+				if (disposed || !spicy.chatReady) return;
 				if (res.envelopes.length === 0) break;
 				const ackIds: string[] = [];
 				let added = 0;
@@ -626,7 +627,8 @@
 		await tick();
 		const el = textareaEl;
 		if (!el) return;
-		const maxHeight = Math.max(96, Math.min(Math.round(window.innerHeight * 0.42), 420));
+		const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
+		const maxHeight = Math.max(96, Math.min(Math.round(viewportHeight * 0.42), 420));
 		el.style.height = 'auto';
 		const next = Math.min(el.scrollHeight, maxHeight);
 		el.style.height = `${next}px`;
@@ -761,7 +763,7 @@
 			}
 			return;
 		}
-		if (token !== recordToken || !spicy.unlocked) {
+		if (token !== recordToken || !spicy.chatReady) {
 			for (const track of stream.getTracks()) track.stop();
 			return;
 		}
@@ -853,7 +855,7 @@
 
 	async function sendMessage(): Promise<void> {
 		if (sending || voiceBusy) return;
-		const key = spicy.key;
+		const key = spicy.chatKey;
 		if (!key) return;
 		const text = draft.trim();
 		const voice = voiceBlob;
@@ -1129,7 +1131,7 @@
 
 	async function setReaction(message: ChatLocalMessage, next: string | null): Promise<void> {
 		if (sendingReactionId) return;
-		const key = spicy.key;
+		const key = spicy.chatKey;
 		if (!key) return;
 		if (navigator.onLine === false) {
 			toasts.show("You're offline — reactions need a connection.", 'error');
@@ -1324,12 +1326,12 @@
 	/** The service worker tells open pages when a Chat push arrives; refresh right away. */
 	function onServiceWorkerMessage(event: MessageEvent): void {
 		const data = event.data as { type?: string } | null;
-		if (data?.type === 'chat-received' && !disposed && spicy.unlocked) void syncEnvelopes();
+		if (data?.type === 'chat-received' && !disposed && spicy.chatReady) void syncEnvelopes();
 	}
 
 	function onVisibilityChange(): void {
 		if (document.visibilityState === 'visible') {
-			if (spicy.unlocked) {
+			if (spicy.chatReady) {
 				sendChatPresence(true);
 				void dismissChatNotifications();
 				void syncEnvelopes();
@@ -1344,6 +1346,54 @@
 	let ticker: number | undefined;
 	let presenceTimer: number | undefined;
 
+	// ---- mobile keyboard / visible viewport ------------------------------------------------
+	// When the on-screen keyboard opens, the layout viewport stays full-height on iOS (and on
+	// Android with the default resizes-visual widget), so a sticky composer or fixed dock can end
+	// up under or above the keyboard. We track the visual viewport: the dock is hidden while the
+	// keyboard is open, and the composer is position:fixed to the visible bottom (--chat-kb-inset)
+	// and stays glued there even while the conversation is scrolled / the visual viewport pans.
+	let keyboardOpen = $state(false);
+
+	function setComposerHeightVar(): void {
+		const root = document.documentElement;
+		const height = composerEl ? Math.ceil(composerEl.getBoundingClientRect().height) : 0;
+		if (height > 0) root.style.setProperty('--chat-composer-height', `${height}px`);
+	}
+
+	async function refreshKeyboardLayout(): Promise<void> {
+		if (disposed || typeof window === 'undefined') return;
+		const vv = window.visualViewport;
+		const layoutH = window.innerHeight || document.documentElement.clientHeight;
+		const visibleH = vv ? vv.height : layoutH;
+		const offsetTop = vv ? vv.offsetTop : 0;
+		// Distance from the layout viewport bottom to the visible bottom (keyboard height + pan).
+		const inset = Math.max(0, Math.round(layoutH - (offsetTop + visibleH)));
+		const open = inset > 120;
+		const root = document.documentElement;
+		if (open) {
+			// Update on every pan/resize so the composer cannot drift under the keyboard.
+			root.style.setProperty('--chat-kb-inset', `${inset}px`);
+		}
+		if (open === keyboardOpen) return;
+		const anchor = captureAnchor();
+		keyboardOpen = open;
+		if (open) {
+			root.classList.add('chat-keyboard-open');
+			setComposerHeightVar();
+		} else {
+			root.classList.remove('chat-keyboard-open');
+			root.style.removeProperty('--chat-kb-inset');
+		}
+		await tick();
+		setComposerHeightVar();
+		if (pinnedToBottom && !hasNewer) scrollToBottom();
+		else await restoreAnchor(anchor);
+	}
+
+	function onViewportEvent(): void {
+		void refreshKeyboardLayout();
+	}
+
 	onMount(async () => {
 		lastScrollY = window.scrollY;
 		document.documentElement.classList.add('chat-scroll-lock');
@@ -1351,6 +1401,8 @@
 		window.addEventListener('pagehide', onPageHide);
 		window.addEventListener('scroll', onScroll, { passive: true });
 		window.addEventListener('resize', onResize);
+		window.visualViewport?.addEventListener('resize', onViewportEvent);
+		window.visualViewport?.addEventListener('scroll', onViewportEvent);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
 		}
@@ -1359,16 +1411,18 @@
 			void dismissChatNotifications();
 		}
 		presenceTimer = window.setInterval(() => {
-			if (document.visibilityState === 'visible' && spicy.unlocked) sendChatPresence(true);
+			if (document.visibilityState === 'visible' && spicy.chatReady) sendChatPresence(true);
 		}, LIMITS.chatPresencePingMs);
 		await tick();
 		if (typeof ResizeObserver !== 'undefined') {
 			observer = new ResizeObserver(() => {
+				setComposerHeightVar();
 				if (!disposed && pinnedToBottom && !sliding && loaded && !hasNewer) scrollToBottom();
 			});
 			if (listEl) observer.observe(listEl);
 			if (composerEl) observer.observe(composerEl);
 		}
+		void refreshKeyboardLayout();
 		try {
 			await jumpToLatest();
 		} catch (err) {
@@ -1389,16 +1443,22 @@
 
 	function onResize(): void {
 		void autoGrow();
+		void refreshKeyboardLayout();
 	}
 
 	onDestroy(() => {
 		disposed = true;
 		sendChatPresence(false);
-		document.documentElement.classList.remove('chat-scroll-lock');
+		const root = document.documentElement;
+		root.classList.remove('chat-scroll-lock', 'chat-keyboard-open');
+		root.style.removeProperty('--chat-kb-inset');
+		root.style.removeProperty('--chat-composer-height');
 		document.removeEventListener('visibilitychange', onVisibilityChange);
 		window.removeEventListener('pagehide', onPageHide);
 		window.removeEventListener('scroll', onScroll);
 		window.removeEventListener('resize', onResize);
+		window.visualViewport?.removeEventListener('resize', onViewportEvent);
+		window.visualViewport?.removeEventListener('scroll', onViewportEvent);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage);
 		}

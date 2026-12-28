@@ -193,7 +193,7 @@
 		if (busy) return;
 		if (
 			!window.confirm(
-				"Forget this device's 6-digit code and saved key? You'll need the master password to unlock Spicy and Chat here again."
+				"Forget this device's 6-digit code and saved keys? You'll need the master password to unlock Spicy (and Chat) here again."
 			)
 		) {
 			return;
@@ -230,7 +230,7 @@
 			session.setMe({ ...me, user: res.user, config: res.config });
 			lockInput = String(res.config.spicyLockMinutes);
 			toasts.show(
-				value === 0 ? 'Spicy & Chat lock as soon as you leave them' : `Spicy & Chat lock after ${value} min away`,
+				value === 0 ? 'Spicy locks as soon as you leave it' : `Spicy locks after ${value} min away`,
 				'success'
 			);
 		} catch (err) {
@@ -256,7 +256,8 @@
 			End-to-end encryption for <span class="font-semibold text-[var(--ink)]">Spicy</span> and
 			<span class="font-semibold text-[var(--ink)]">Chat</span>. The master password derives the keys on your devices
 			and is never sent to the server — the server only stores or relays ciphertext. Set the same master password on
-			every device; the 6-digit code is chosen per device and unlocks both Spicy and Chat.
+			every device; the 6-digit code is chosen per device and unlocks Spicy (and a manually locked Chat). Chat uses
+			its own derived key and stays unlocked until you tap its lock button.
 		</p>
 
 		{#if !cryptoAvailable}
@@ -355,8 +356,8 @@
 						<div class="min-w-0">
 							<p class="font-display text-[15px] leading-tight">6-digit code set on this device</p>
 							<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
-								Spicy and Chat ask for it when they lock — after the away time below, on app close, or when you tap
-								Lock.
+								Spicy asks for it when it locks — after the away time below, on app close, or when you tap Lock. It
+								also unlocks a manually locked Chat.
 							</p>
 						</div>
 						<button
@@ -371,8 +372,8 @@
 				{:else if pending}
 					<p class="font-display text-[15px] leading-tight">Set a 6-digit code for this device</p>
 					<p class="mt-1 text-xs leading-snug text-[var(--ink-soft)]">
-						Optional right now — if you skip, Spicy and Chat ask for it (and the master password) when you open them.
-						The code stays on this device and is never sent to the server.
+						Optional right now — if you skip, Spicy asks for it (and the master password) when you open it. The
+						code stays on this device and is never sent to the server.
 					</p>
 					<button type="button" class="btn btn-sm btn-primary mt-3" onclick={openSetCode}>
 						<Icon name="key" size={15} /> Choose 6-digit code
@@ -380,11 +381,10 @@
 				{:else}
 					<p class="font-display text-[15px] leading-tight">No 6-digit code on this device yet</p>
 					<p class="mt-1 text-xs leading-snug text-[var(--ink-soft)]">
-						Open Spicy or Chat to choose one. It is what unlocks the E2E sections on this device; the code stays on the
-						device and is never sent to the server.
+						Open Spicy to choose one. It unlocks Spicy on this device (and a manually locked Chat); the code stays
+						on the device and is never sent to the server.
 					</p>
 					<div class="mt-2 flex flex-wrap gap-3">
-						<a class="link-quiet text-sm" href="/chat">Open Chat</a>
 						<a class="link-quiet text-sm" href="/spicy">Open Spicy</a>
 					</div>
 				{/if}
@@ -395,11 +395,11 @@
 				class="mt-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] px-3.5 py-3"
 				onsubmit={saveLockMinutes}
 			>
-				<label class="field-label" for="e2e-lock-minutes">Auto-lock after leaving (minutes)</label>
+				<label class="field-label" for="e2e-lock-minutes">Spicy auto-lock after leaving (minutes)</label>
 				<p class="mb-2 text-xs leading-snug text-[var(--ink-soft)]">
-					Leaving Spicy or Chat, or switching apps (for example to the camera), keeps the key unlocked for this long —
-					come back in time and no code is needed. If you're not back in Spicy or Chat by then it locks. Closing the
-					app, reloading or tapping Lock locks immediately.
+					Leaving Spicy, or switching apps (for example to the camera), keeps the Spicy key unlocked for this long —
+					come back in time and no code is needed. If you're not back in Spicy by then it locks. Closing the app,
+					reloading or tapping Lock locks Spicy immediately. Chat is not auto-locked — use its lock button.
 					<span class="font-semibold text-[var(--ink)]">0 = lock as soon as you leave</span> (max 60).
 				</p>
 				<div class="flex items-end gap-2">
@@ -427,8 +427,8 @@
 <!-- Set this device's 6-digit code (keypad, no keyboard) -->
 <Sheet open={setCodeOpen} title="Set 6-digit code" onclose={closeSetCode}>
 	<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-		This code will unlock Spicy and Chat on this device. Tap it twice below — it's checked as soon as the 6th digit
-		goes in, so no keyboard pops up. It stays on this device and is never sent to the server.
+		This code will unlock Spicy on this device (and any manually locked Chat). Tap it twice below — it's checked as
+		soon as the 6th digit goes in, so no keyboard pops up. It stays on this device and is never sent to the server.
 	</p>
 	<p
 		class="mt-3 rounded-[16px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-3.5 py-2.5 text-sm font-semibold"

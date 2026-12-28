@@ -101,6 +101,8 @@
 		}
 		track = null;
 		if (modalOpen()) return;
+		// Chat composer keyboard is open: don't switch sections while typing.
+		if (document.documentElement.classList.contains('chat-keyboard-open')) return;
 		// Ignore swipes starting at the screen edges (browser back/forward + system gestures).
 		if (
 			event.clientX <= EDGE_IGNORE_PX ||
@@ -162,6 +164,7 @@
 	function onWheel(event: WheelEvent): void {
 		if (event.ctrlKey || event.metaKey) return; // pinch zoom, not navigation
 		if (modalOpen()) return;
+		if (document.documentElement.classList.contains('chat-keyboard-open')) return;
 		if (isBlockedTarget(event.target)) return;
 		const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? window.innerWidth : 1;
 		const dx = event.deltaX * scale;

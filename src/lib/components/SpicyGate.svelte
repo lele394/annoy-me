@@ -19,11 +19,17 @@
 	// password-manager prompt). The master password uses SecretInput (masked, but not type=password).
 
 	interface Props {
-		/** Which section is showing the gate ("Spicy" or "Chat") — only affects copy. */
+		/** Which section is showing the gate ("Spicy" or "Chat") — affects copy + unlock behavior. */
 		section?: 'Spicy' | 'Chat';
+		/**
+		 * 'spicy' (default): classic Spicy gate (code keypad / master password → choose device code).
+		 * 'chat': unlock manually locked Chat with the code (or master password) — no code setup step,
+		 *         and it does not unlock Spicy.
+		 */
+		purpose?: 'spicy' | 'chat';
 	}
 
-	let { section = 'Spicy' }: Props = $props();
+	let { section = 'Spicy', purpose = 'spicy' }: Props = $props();
 
 	const MAX_CODE_ATTEMPTS = 5;
 	const LOCKOUT_MS = 30_000;
@@ -49,7 +55,21 @@
 
 	// Whenever the gate switches screen (e.g. master password accepted → choose code), drop stale state.
 	let phase = $derived(
-		!spicy.hasKey ? 'none' : spicy.pendingCode ? 'choose' : spicy.deviceCache ? (mode === 'master' ? 'master' : 'code') : 'first'
+		!spicy.hasKey
+			? 'none'
+			: purpose === 'chat'
+				? spicy.deviceCache
+					? mode === 'master'
+						? 'master'
+						: 'code'
+					: 'first'
+				: spicy.pendingCode
+					? 'choose'
+					: spicy.deviceCache
+						? mode === 'master'
+							? 'master'
+							: 'code'
+						: 'first'
 	);
 	let lastPhase = '';
 	$effect(() => {
@@ -88,7 +108,8 @@
 		busy = true;
 		error = null;
 		try {
-			await spicy.unlockWithCode(code);
+			if (purpose === 'chat') await spicy.unlockChatWithCode(code);
+			else await spicy.unlockWithCode(code);
 			attempts = 0;
 		} catch (err) {
 			if (err instanceof SpicyUnlockError && err.code === 'no_device_key') {
@@ -155,7 +176,8 @@
 		busy = true;
 		error = null;
 		try {
-			await spicy.verifyMasterPassword(password);
+			if (purpose === 'chat') await spicy.unlockChatWithMasterPassword(password);
+			else await spicy.verifyMasterPassword(password);
 			password = '';
 		} catch (err) {
 			error = err instanceof Error ? err.message : 'Wrong master password.';
@@ -218,9 +240,11 @@
 		<section class="card-pop mt-5 p-5" aria-labelledby="spicy-setup-heading">
 			<div class="flex items-center gap-3">
 				<span
-					class="flex h-12 w-12 shrink-0 items-center justify-center rounded-[15px] border-2 border-[var(--pop-border)] bg-[var(--coral)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+					class="flex h-12 w-12 shrink-0 items-center justify-center rounded-[15px] border-2 border-[var(--pop-border)] {purpose === 'chat'
+						? 'bg-[var(--sky)]'
+						: 'bg-[var(--coral)]'} text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
 				>
-					<Icon name="flame" size={22} />
+					<Icon name={purpose === 'chat' ? 'lock' : 'flame'} size={22} />
 				</span>
 				<div class="min-w-0">
 					<h2 id="spicy-setup-heading" class="font-display text-[22px] leading-tight">
@@ -318,16 +342,26 @@
 				<Icon name="key" size={22} />
 			</span>
 			<div class="min-w-0">
-				<p class="eyebrow">{spicy.deviceCache ? 'master password' : 'new device'}</p>
+				<p class="eyebrow">{purpose === 'chat'
+					? 'chat locked'
+					: spicy.deviceCache
+						? 'master password'
+						: 'new device'}</p>
 				<h2 id="spicy-master-heading" class="mt-0.5 font-display text-[22px] leading-tight">
-					{spicy.deviceCache ? 'Use your master password' : 'Set up E2E encryption on this device'}
+					{purpose === 'chat' || spicy.deviceCache
+						? 'Use your master password'
+						: 'Set up E2E encryption on this device'}
 				</h2>
 			</div>
 		</div>
 		<p class="mt-3 text-sm leading-relaxed text-[var(--ink-soft)]">
-			{spicy.deviceCache
-				? 'Enter your master password, then choose a new 6-digit code for this device.'
-				: 'Enter your master password, then choose a 6-digit code for this device.'}
+			{#if purpose === 'chat'}
+				Enter your master password to unlock Chat on this device. Spicy stays locked.
+			{:else if spicy.deviceCache}
+				Enter your master password, then choose a new 6-digit code for this device.
+			{:else}
+				Enter your master password, then choose a 6-digit code for this device.
+			{/if}
 		</p>
 		<form class="mt-4" onsubmit={submitMaster} autocomplete="off">
 			<label class="field-label" for="spicy-master-password">Master password</label>

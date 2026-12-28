@@ -200,6 +200,39 @@ export async function decryptRaw(key: CryptoKey, data: Uint8Array): Promise<Uint
 }
 
 /**
+ * Derive the dedicated Chat content key from the vault content key (HKDF-SHA-256, 32 bytes,
+ * info `annoy-me chat key v1`) and import it as a non-extractable AES-GCM key. One-way: the Chat
+ * key cannot decrypt Spicy content or recover the CEK, so it can be stored on-device for
+ * auto-unlocked Chat without weakening the Spicy code lock.
+ */
+export async function deriveChatKey(cek: Uint8Array): Promise<CryptoKey> {
+	const subtle = getSubtle();
+	if (!(cek instanceof Uint8Array) || cek.length !== SPICY_CEK_BYTES) {
+		throw new SpicyCryptoError('invalid_data', 'Invalid content key.');
+	}
+	const base = await subtle.importKey('raw', bytesSource(cek), 'HKDF', false, ['deriveBits']);
+	const bits = await subtle.deriveBits(
+		{
+			name: 'HKDF',
+			hash: 'SHA-256',
+			salt: new Uint8Array(0),
+			info: encoder.encode('annoy-me chat key v1')
+		},
+		base,
+		256
+	);
+	const raw = new Uint8Array(bits);
+	try {
+		return await subtle.importKey('raw', bytesSource(raw), 'AES-GCM', false, [
+			'encrypt',
+			'decrypt'
+		]);
+	} finally {
+		raw.fill(0);
+	}
+}
+
+/**
  * Derive the device-local Chat notification key from the content key (HKDF-SHA-256, 32 bytes).
  * It encrypts push-notification preview lines on the sending device and is stored (raw) in a
  * separate small IndexedDB so the service worker can show previews while the app is closed/locked.

@@ -10,7 +10,14 @@
 //  - a device cache is bound to the vault's keyId; a reset / new master password invalidates it.
 
 import { api, errorMessage } from './api.ts';
-import { chatNotifyKeyDel, chatNotifyKeySet, kvDel, kvGet, kvSet } from './idb.ts';
+import {
+	chatNotifyKeyDel,
+	chatNotifyKeyGet,
+	chatNotifyKeySet,
+	kvDel,
+	kvGet,
+	kvSet
+} from './idb.ts';
 import type { SpicyKeyInfo, SpicyKeyResponse } from '#lib/shared/types.ts';
 import {
 	SPICY_CODE_ITERATIONS,
@@ -20,6 +27,7 @@ import {
 	SpicyCryptoError,
 	base64ToBytes,
 	bytesToBase64,
+	deriveChatKey,
 	deriveChatNotifyKey,
 	deriveWrappingKey,
 	generateCek,
@@ -62,7 +70,27 @@ export class SpicyUnlockError extends Error {
 
 const KEY_CACHE = 'spicyKeyInfo';
 const DEVICE_CACHE = 'spicyDevice';
+/** Stored Chat key: `{ keyId, key: CryptoKey }` (non-extractable AES-GCM key derived from the CEK). */
+const CHAT_KEY_CACHE = 'chatKey';
+/** Manual Chat lock flag (boolean, IndexedDB kv). */
+const CHAT_LOCK_FLAG = 'chatLocked';
 const CODE_RE = /^\d{6}$/;
+
+interface ChatKeyCache {
+	keyId: string;
+	key: CryptoKey;
+}
+
+function isChatKeyCache(value: unknown): value is ChatKeyCache {
+	if (!value || typeof value !== 'object') return false;
+	const entry = value as Record<string, unknown>;
+	return (
+		typeof entry.keyId === 'string' &&
+		entry.keyId.length > 0 &&
+		typeof CryptoKey !== 'undefined' &&
+		entry.key instanceof CryptoKey
+	);
+}
 
 function isDeviceCache(value: unknown): value is SpicyDeviceCache {
 	if (!value || typeof value !== 'object') return false;
@@ -98,9 +126,23 @@ class SpicyState {
 	/** Bumped on every unlock / lock so pages can drop decrypted state. */
 	sessionId = $state(0);
 
+	// ---- Chat key + manual lock ------------------------------------------------------------
+	// Chat uses its own non-extractable key derived from the CEK (HKDF, one-way) stored locally,
+	// so Chat auto-unlocks after setup/one migration unlock and stays unlocked across restarts.
+	// Locking Chat is a manual flag (the lock button); unlocking it again needs the 6-digit code
+	// or master password. A vault key rotation (keyId change) drops the stale Chat key and asks
+	// for the code/master password again.
+	/** Manual Chat lock flag (persisted in IndexedDB). */
+	chatLocked = $state(false);
+	/** True when the Chat key is loaded and Chat is not manually locked. */
+	chatReady = $state(false);
+	chatKeyLoading = $state(true);
+
 	private cek: Uint8Array | null = null;
 	private cekKey: CryptoKey | null = null;
-	private notifyKey: CryptoKey | null = null;
+	private chatKeyObj: CryptoKey | null = null;
+	private chatNotifyKeyObj: CryptoKey | null = null;
+	private chatStateLoaded = false;
 	private metaLoaded = false;
 	private metaPromise: Promise<void> | null = null;
 
@@ -109,14 +151,19 @@ class SpicyState {
 		return this.unlocked ? this.cekKey : null;
 	}
 
+	/** AES-GCM key for Chat content while Chat is ready (null when locked or not set up). */
+	get chatKey(): CryptoKey | null {
+		return this.chatReady ? this.chatKeyObj : null;
+	}
+
 	/**
-	 * AES-GCM key derived from the CEK for Chat push-notification preview lines. While unlocked it
-	 * is held in memory for sending; the raw key is also persisted in the small `annoy-me-notify`
-	 * IndexedDB so the service worker can decrypt previews while the app is closed (it cannot read
-	 * Spicy/Chat content with it).
+	 * AES-GCM key derived from the CEK for Chat push-notification preview lines. Available while
+	 * Chat is ready; the raw key is also persisted in the small `annoy-me-notify` IndexedDB so the
+	 * service worker can decrypt previews while the app is closed (it cannot read Spicy/Chat
+	 * content with it).
 	 */
 	get chatNotifyKey(): CryptoKey | null {
-		return this.unlocked ? this.notifyKey : null;
+		return this.chatReady ? this.chatNotifyKeyObj : null;
 	}
 
 	get hasKey(): boolean {
@@ -151,6 +198,7 @@ class SpicyState {
 	private async loadMetaInner(force: boolean): Promise<void> {
 		if (this.metaLoaded && !force) return;
 		this.keyLoading = true;
+		if (!this.chatStateLoaded) this.chatKeyLoading = true;
 		let key: SpicyKeyInfo | null = null;
 		let serverAnswered = false;
 		try {
@@ -169,9 +217,45 @@ class SpicyState {
 			}
 		}
 		this.keyInfo = key;
-		this.keyLoading = false;
 		this.metaLoaded = true;
 		await this.loadDeviceCache(serverAnswered);
+		await this.loadChatState();
+		this.keyLoading = false;
+	}
+
+	/**
+	 * Load the stored Chat key + manual lock flag. A stored key bound to an older vault keyId (key
+	 * rotation / re-created E2E vault) is dropped so Chat asks for the code/master password again.
+	 */
+	private async loadChatState(): Promise<void> {
+		const storedLocked = await kvGet<boolean>(CHAT_LOCK_FLAG);
+		this.chatLocked = storedLocked === true;
+		const stored = await kvGet<unknown>(CHAT_KEY_CACHE);
+		let entry = isChatKeyCache(stored) ? stored : null;
+		if (entry && this.keyInfo && entry.keyId !== this.keyInfo.keyId) entry = null;
+		if (stored !== undefined && !entry) await kvDel(CHAT_KEY_CACHE);
+		this.chatKeyObj = entry && !this.chatLocked ? entry.key : null;
+		this.chatNotifyKeyObj = this.chatKeyObj ? await this.loadStoredNotifyKey() : null;
+		this.chatReady = Boolean(entry) && !this.chatLocked;
+		this.chatKeyLoading = false;
+		this.chatStateLoaded = true;
+	}
+
+	private async loadStoredNotifyKey(): Promise<CryptoKey | null> {
+		try {
+			if (!isSpicyCryptoAvailable()) return null;
+			const raw = await chatNotifyKeyGet();
+			if (!raw) return null;
+			return await crypto.subtle.importKey(
+				'raw',
+				base64ToBytes(raw) as unknown as BufferSource,
+				'AES-GCM',
+				false,
+				['encrypt', 'decrypt']
+			);
+		} catch {
+			return null;
+		}
 	}
 
 	private async loadDeviceCache(serverAnswered: boolean): Promise<void> {
@@ -206,21 +290,31 @@ class SpicyState {
 		if (this.cek) this.cek.fill(0);
 		this.cek = null;
 		this.cekKey = null;
-		this.notifyKey = null;
 	}
 
-	private async holdKey(cek: Uint8Array, key: CryptoKey): Promise<void> {
+	/**
+	 * Hold the Spicy CEK in memory and (re)derive + store the dedicated Chat key and notification
+	 * subkey from it. Called on every Spicy unlock/setup: if Chat isn't manually locked this makes
+	 * Chat ready too (first migration / new device / after key rotation).
+	 */
+	private async holdKey(cek: Uint8Array, key: CryptoKey, keyId?: string): Promise<void> {
 		this.clearMemoryKey();
 		this.cek = cek;
 		this.cekKey = key;
+		const vaultKeyId = keyId ?? this.keyInfo?.keyId ?? '';
 		try {
+			const chatKey = await deriveChatKey(cek);
 			const derived = await deriveChatNotifyKey(cek);
-			this.notifyKey = derived.key;
+			if (vaultKeyId) await kvSet(CHAT_KEY_CACHE, { keyId: vaultKeyId, key: chatKey });
+			this.chatKeyObj = chatKey;
+			this.chatNotifyKeyObj = derived.key;
 			await chatNotifyKeySet(bytesToBase64(derived.raw));
 			derived.raw.fill(0);
+			this.chatKeyLoading = false;
+			this.chatStateLoaded = true;
+			this.chatReady = !this.chatLocked;
 		} catch {
-			// Without the notification subkey, sends simply omit the encrypted push preview.
-			this.notifyKey = null;
+			// Without the derived Chat key, Chat stays gated; sends simply omit push previews.
 		}
 	}
 
@@ -253,11 +347,11 @@ class SpicyState {
 			});
 			if (!res.key) throw new Error('Missing key info');
 			const key = await importCek(cek);
-			await this.holdKey(cek, key);
 			this.keyInfo = res.key;
 			this.keyError = null;
 			this.metaLoaded = true;
 			void kvSet(KEY_CACHE, res.key);
+			await this.holdKey(cek, key, res.key.keyId);
 			this.unlocked = false;
 			this.pendingCode = true;
 		} catch (err) {
@@ -454,7 +548,83 @@ class SpicyState {
 	// Locking / forgetting / reset
 	// -----------------------------------------------------------------------------------------
 
-	/** Drop the content key from memory and require the code again. */
+	/** Manually lock Chat (persisted flag). Drops the in-memory Chat keys; unlocking needs the code. */
+	async lockChat(): Promise<void> {
+		this.chatLocked = true;
+		this.chatReady = false;
+		this.chatKeyObj = null;
+		this.chatNotifyKeyObj = null;
+		await kvSet(CHAT_LOCK_FLAG, true);
+	}
+
+	private async storeChatKeyFromCek(cek: Uint8Array, keyId: string): Promise<void> {
+		const chatKey = await deriveChatKey(cek);
+		const derived = await deriveChatNotifyKey(cek);
+		await kvSet(CHAT_KEY_CACHE, { keyId, key: chatKey });
+		this.chatKeyObj = chatKey;
+		this.chatNotifyKeyObj = derived.key;
+		await chatNotifyKeySet(bytesToBase64(derived.raw));
+		derived.raw.fill(0);
+		this.chatKeyLoading = false;
+		this.chatStateLoaded = true;
+		this.chatLocked = false;
+		await kvSet(CHAT_LOCK_FLAG, false);
+		this.chatReady = true;
+	}
+
+	/** Unlock manually locked Chat with this device's 6-digit code (does not unlock Spicy). */
+	async unlockChatWithCode(code: string): Promise<void> {
+		this.requireCrypto();
+		if (!CODE_RE.test(code)) {
+			throw new SpicyUnlockError('invalid_code', 'Enter all 6 digits.');
+		}
+		const cache = this.deviceCache;
+		if (!cache) {
+			throw new SpicyUnlockError('no_device_key', 'No code is set on this device yet.');
+		}
+		if (this.keyInfo && cache.keyId !== this.keyInfo.keyId) {
+			this.deviceCache = null;
+			await kvDel(DEVICE_CACHE);
+			throw new SpicyUnlockError(
+				'no_device_key',
+				'This device is out of date — use the master password.'
+			);
+		}
+		let cek: Uint8Array;
+		try {
+			const wrapKey = await deriveWrappingKey(code, base64ToBytes(cache.salt), cache.iterations);
+			cek = await unwrapCek(cache.wrappedCek, wrapKey);
+		} catch {
+			throw new SpicyUnlockError('wrong_code', 'Wrong code — try again.');
+		}
+		try {
+			await this.storeChatKeyFromCek(cek, this.keyInfo?.keyId ?? cache.keyId);
+		} finally {
+			cek.fill(0);
+		}
+	}
+
+	/** Unlock Chat with the master password (forgot code, new device, key rotation). */
+	async unlockChatWithMasterPassword(password: string): Promise<void> {
+		this.requireCrypto();
+		const info = this.keyInfo;
+		if (!info) throw new SpicyUnlockError('not_configured', 'No master password is set yet.');
+		if (!password) throw new SpicyUnlockError('wrong_password', 'Enter the master password.');
+		let cek: Uint8Array;
+		try {
+			const kek = await deriveWrappingKey(password, base64ToBytes(info.salt), info.iterations);
+			cek = await unwrapCek(info.wrappedCek, kek);
+		} catch {
+			throw new SpicyUnlockError('wrong_password', 'Wrong master password.');
+		}
+		try {
+			await this.storeChatKeyFromCek(cek, info.keyId);
+		} finally {
+			cek.fill(0);
+		}
+	}
+
+	/** Drop Spicy's content key from memory and require the code again (Chat is unaffected). */
 	lock(): void {
 		const wasUnlocked = this.unlocked;
 		this.clearMemoryKey();
@@ -463,11 +633,19 @@ class SpicyState {
 		if (wasUnlocked) this.sessionId += 1;
 	}
 
-	/** Forget this device's code + wrapped key (local only). Next time needs the master password. */
+	/** Forget this device's code + wrapped keys (local only). Next time needs the master password. */
 	async forgetDevice(): Promise<void> {
-		await kvDel(DEVICE_CACHE);
-		await chatNotifyKeyDel();
+		await Promise.all([
+			kvDel(DEVICE_CACHE),
+			kvDel(CHAT_KEY_CACHE),
+			kvDel(CHAT_LOCK_FLAG),
+			chatNotifyKeyDel()
+		]);
 		this.deviceCache = null;
+		this.chatKeyObj = null;
+		this.chatNotifyKeyObj = null;
+		this.chatLocked = false;
+		this.chatReady = false;
 		this.lock();
 	}
 
@@ -495,6 +673,12 @@ class SpicyState {
 		this.keyLoading = false;
 		this.metaLoaded = false;
 		this.metaPromise = null;
+		this.chatKeyObj = null;
+		this.chatNotifyKeyObj = null;
+		this.chatLocked = false;
+		this.chatReady = false;
+		this.chatKeyLoading = true;
+		this.chatStateLoaded = false;
 	}
 }
 

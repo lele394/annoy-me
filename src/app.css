@@ -607,6 +607,35 @@
 		);
 	}
 
+	/* Mobile keyboard open on Chat: hide the dock and pin the composer to the visible viewport
+	   bottom (--chat-kb-inset comes from visualViewport), so neither the dock nor scrolling can
+	   push the input under the keyboard. Restored automatically when the keyboard closes. */
+	html.chat-keyboard-open .nav-dock {
+		display: none;
+	}
+	html.chat-keyboard-open .chat-page {
+		padding-bottom: calc(
+			var(--chat-composer-height, 112px) + var(--chat-kb-inset, 0px) + 16px
+		);
+	}
+	html.chat-keyboard-open .chat-composer {
+		/* The element also has Tailwind utilities (sticky / bottom-[...] / z-20 / mt-3); since
+		   Tailwind's utilities layer wins over components, these overrides must be important. */
+		position: fixed !important;
+		left: 50%;
+		bottom: var(--chat-kb-inset, 0px) !important;
+		width: 100%;
+		max-width: 560px;
+		transform: translateX(-50%);
+		margin-top: 0 !important;
+		padding-inline: 20px;
+		z-index: 35 !important;
+	}
+	html.chat-keyboard-open .chat-bottom-blocker {
+		bottom: var(--chat-kb-inset, 0px);
+		height: calc(var(--chat-composer-height, 112px) + 38px);
+	}
+
 	/* Chat composer: auto-growing textarea (JS sets height; caps around 20+ lines then scrolls). */
 	.chat-input {
 		min-height: 44px;

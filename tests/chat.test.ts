@@ -22,6 +22,7 @@ import {
 	SPICY_CEK_BYTES,
 	bytesToBase64,
 	decryptString,
+	deriveChatKey,
 	deriveChatNotifyKey,
 	encryptString,
 	importCek
@@ -505,6 +506,30 @@ describe('chat notification previews', () => {
 		expect(mergeChatNotificationBody('', ['a', 'b', 'c'], 2)).toBe('b\nc');
 		expect(mergeChatNotificationBody('a\nb', ['c', 'd'], 3)).toBe('b\nc\nd');
 		expect(mergeChatNotificationBody('  ', [])).toBe('');
+	});
+
+	it('derives a dedicated one-way Chat key (non-extractable, separate from Spicy/CEK/notify keys)', async () => {
+		const cek = crypto.getRandomValues(new Uint8Array(SPICY_CEK_BYTES));
+		const chatKeyA = await deriveChatKey(cek);
+		const chatKeyB = await deriveChatKey(cek);
+		expect(chatKeyA).toBeInstanceOf(CryptoKey);
+		expect(chatKeyA.extractable).toBe(false);
+		expect(chatKeyA !== chatKeyB).toBe(true);
+
+		// Both devices deriving from the same vault CEK can read each other's Chat ciphertext.
+		const cipher = await encryptString(chatKeyA, 'chat message');
+		expect(await decryptString(chatKeyB, cipher)).toBe('chat message');
+
+		// A Chat key from another vault cannot read it.
+		const other = await deriveChatKey(crypto.getRandomValues(new Uint8Array(SPICY_CEK_BYTES)));
+		await expect(decryptString(other, cipher)).rejects.toThrow();
+
+		// One-way separation: the Chat key cannot decrypt Spicy content (CEK) or notification previews.
+		const contentKey = await importCek(cek);
+		await expect(decryptString(chatKeyA, await encryptString(contentKey, 'spicy secret'))).rejects.toThrow();
+		const notify = await deriveChatNotifyKey(cek);
+		await expect(decryptString(chatKeyA, await encryptString(notify.key, 'preview'))).rejects.toThrow();
+		await expect(deriveChatKey(new Uint8Array(16))).rejects.toThrow();
 	});
 
 	it('derives a one-way notification subkey from the content key', async () => {
