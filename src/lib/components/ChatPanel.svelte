@@ -24,13 +24,16 @@
 		CHAT_NOTIFY_TAG,
 		CHAT_REACTIONS,
 		buildChatNotifyLine,
+		buildChatReplyRef,
 		chatLocalBlobKeys,
 		chatLocalMediaFromWire,
+		chatReplyFallback,
 		normalizeChatAudioMime,
 		parseChatPayload,
 		type ChatLocalMedia,
 		type ChatLocalMessage,
 		type ChatMessageStatus,
+		type ChatReplyRef,
 		type ChatWireMedia,
 		type ChatWirePayload
 	} from '#lib/shared/chat.ts';
@@ -75,6 +78,9 @@
 		partner: ['owner', 'partner']
 	};
 	const E2E_POLL_MS = 2500;
+	/** Swipe-right-to-reply: drag distance that engages reply, and the maximum bubble offset. */
+	const SWIPE_REPLY_THRESHOLD = 56;
+	const SWIPE_REPLY_MAX = 84;
 
 	let me = $derived(session.me);
 	let myRole = $derived<Role>(me?.user.role ?? 'owner');
@@ -106,6 +112,19 @@
 	let reactingId = $state<string | null>(null);
 	let sendingReactionId = $state<string | null>(null);
 	const readInFlight = new Set<string>();
+	/** Reply target shown above the composer (snapshot of the quoted message). */
+	let replyTarget = $state<ChatReplyRef | null>(null);
+	/** Live bubble offset while a swipe-right-to-reply drag is in progress (reactive for the UI). */
+	let swipeView = $state<{ id: string; offset: number } | null>(null);
+	interface SwipeGesture {
+		id: string;
+		pointerId: number;
+		pointerType: string;
+		startX: number;
+		startY: number;
+		swiping: boolean;
+	}
+	let swipeGesture: SwipeGesture | null = null;
 
 	let listEl = $state<HTMLDivElement | undefined>(undefined);
 	let composerEl = $state<HTMLDivElement | undefined>(undefined);
@@ -496,7 +515,8 @@
 								sender: env.sender,
 								text: payload.text,
 								media: localMedia,
-								reactions: { owner: null, partner: null }
+								reactions: { owner: null, partner: null },
+								...(payload.replyTo ? { replyTo: payload.replyTo } : {})
 							};
 							await chatPutMessage(local);
 							added += 1;
@@ -853,6 +873,8 @@
 		const createdAt = Date.now();
 		const keys = chatLocalBlobKeys(id);
 		const savedDraft = draft;
+		// Plain copy: $state proxies cannot be structured-cloned into IndexedDB.
+		const savedReply: ChatReplyRef | null = replyTarget ? { ...replyTarget } : null;
 		const savedAttachment = att;
 		const savedVoice = voice ? { blob: voice, durationMs: Math.max(1, Math.round(voiceDurationMs)) } : null;
 		let inserted = false;
@@ -917,11 +939,13 @@
 				text,
 				media: localMedia,
 				reactions: { owner: null, partner: null },
-				status: 'sending'
+				status: 'sending',
+				...(savedReply ? { replyTo: savedReply } : {})
 			};
 			await chatPutMessage(optimistic);
 			inserted = true;
 			draft = '';
+			replyTarget = null;
 			clearAttachment();
 			clearRecordedVoice();
 			voiceError = null;
@@ -958,7 +982,8 @@
 				id,
 				createdAt,
 				text,
-				media: wire
+				media: wire,
+				...(savedReply ? { replyTo: savedReply } : {})
 			};
 			sendStage = 'encrypting';
 			const cipher = await encryptString(key, JSON.stringify(payload));
@@ -998,6 +1023,7 @@
 				await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
 				await jumpToLatest().catch(() => {});
 				draft = savedDraft;
+				replyTarget = savedReply;
 				if (savedAttachment) {
 					attachment = {
 						...savedAttachment,
@@ -1043,6 +1069,19 @@
 
 	/** Mobile double-tap on a bubble (two quick primary touch taps close together) → ❤️ reaction. */
 	function onBubblePointerUp(event: PointerEvent, message: ChatLocalMessage): void {
+		const g = swipeGesture;
+		if (g && g.id === message.id && g.pointerId === event.pointerId) {
+			if (g.swiping) {
+				swipeGesture = null;
+				const offset = swipeOffset(message.id);
+				swipeView = null;
+				lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
+				if (offset >= SWIPE_REPLY_THRESHOLD) beginReply(message);
+				return;
+			}
+			// A simple tap/click without a horizontal drag: clear the gesture and continue.
+			swipeGesture = null;
+		}
 		if (event.pointerType !== 'touch' || !event.isPrimary) return;
 		if (isInteractiveTarget(event.target)) return;
 		const now = performance.now();
@@ -1098,10 +1137,12 @@
 		}
 		const previous = message.reactions[myRole] ?? null;
 		sendingReactionId = message.id;
+		// Plain snapshot first: $state proxies (message + nested media/replyTo) cannot be stored in IDB.
+		const plain = $state.snapshot(message) as ChatLocalMessage;
 		// Optimistic local update (kept even if the relay is slow; rolled back on failure).
 		const optimistic: ChatLocalMessage = {
-			...message,
-			reactions: { ...message.reactions, [myRole]: next }
+			...plain,
+			reactions: { ...plain.reactions, [myRole]: next }
 		};
 		messages = messages.map((m) => (m.id === message.id ? optimistic : m));
 		try {
@@ -1137,6 +1178,104 @@
 		} finally {
 			sendingReactionId = null;
 		}
+	}
+
+	// ---- swipe-to-reply + reply composer ---------------------------------------------------
+
+	function replySnippet(reply: ChatReplyRef): string {
+		return reply.preview || chatReplyFallback(reply.mediaKind);
+	}
+
+	function replySender(reply: ChatReplyRef): string {
+		return reply.sender === myRole ? 'You' : otherName;
+	}
+
+	/** Engage "replying to": show the quote above the composer and focus the input. */
+	function beginReply(message: ChatLocalMessage): void {
+		replyTarget = buildChatReplyRef({
+			id: message.id,
+			sender: message.sender,
+			text: message.text,
+			mediaKind: message.media?.kind ?? null
+		});
+		reactingId = null;
+		composerError = null;
+		attachMenuOpen = false;
+		if (!recording && !voiceBlob) {
+			requestAnimationFrame(() => {
+				if (!disposed) textareaEl?.focus({ preventScroll: true });
+			});
+		}
+	}
+
+	function cancelReply(): void {
+		replyTarget = null;
+	}
+
+	function swipeOffset(id: string): number {
+		return swipeView?.id === id ? swipeView.offset : 0;
+	}
+
+	function swipeProgress(id: string): number {
+		return Math.min(1, swipeOffset(id) / SWIPE_REPLY_THRESHOLD);
+	}
+
+	function swipeReady(id: string): boolean {
+		return swipeOffset(id) >= SWIPE_REPLY_THRESHOLD;
+	}
+
+	/**
+	 * Swipe-to-reply gesture: press on a bubble, drag right past SWIPE_REPLY_THRESHOLD and release.
+	 * Vertical/diagonal drags are ignored (normal scrolling). Works with touch, pen and mouse; the
+	 * bubble follows the finger with the reply arrow fading/scaling in on the left of the row.
+	 */
+	function onBubblePointerDown(event: PointerEvent, message: ChatLocalMessage): void {
+		if (!event.isPrimary) return;
+		if (event.pointerType === 'mouse' && event.button !== 0) return;
+		if (isInteractiveTarget(event.target)) return;
+		if (swipeGesture) return;
+		swipeGesture = {
+			id: message.id,
+			pointerId: event.pointerId,
+			pointerType: event.pointerType,
+			startX: event.clientX,
+			startY: event.clientY,
+			swiping: false
+		};
+	}
+
+	function onBubblePointerMove(event: PointerEvent, message: ChatLocalMessage): void {
+		const g = swipeGesture;
+		if (!g || g.id !== message.id || g.pointerId !== event.pointerId) return;
+		const dx = event.clientX - g.startX;
+		const dy = event.clientY - g.startY;
+		if (!g.swiping) {
+			// A vertical (or leftward) drag is not a swipe-to-reply: let scrolling/taps continue.
+			if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+				swipeGesture = null;
+				return;
+			}
+			if (dx < -8 && Math.abs(dx) > Math.abs(dy)) {
+				swipeGesture = null;
+				return;
+			}
+			if (dx < 8 || dx < Math.abs(dy) * 1.15) return;
+			g.swiping = true;
+			try {
+				(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+			} catch {
+				// pointer capture is best-effort
+			}
+			if (g.pointerType === 'mouse') window.getSelection()?.removeAllRanges();
+		}
+		if (event.cancelable) event.preventDefault();
+		swipeView = { id: message.id, offset: Math.max(0, Math.min(SWIPE_REPLY_MAX, dx)) };
+	}
+
+	function onBubblePointerCancel(event: PointerEvent): void {
+		if (!swipeGesture || swipeGesture.pointerId !== event.pointerId) return;
+		swipeGesture = null;
+		swipeView = null;
 	}
 
 	// ---- lifecycle -------------------------------------------------------------------------
@@ -1354,24 +1493,87 @@
 							</p>
 						{/if}
 
-						<div class="relative max-w-[80%]">
-							<!-- Thin sender-colour rim around the bubble; inner card holds the content.
-							     Double-click (desktop) or double-tap (touch) adds ❤️ as your reaction. -->
+						<!-- Swipe row: the reply arrow sits behind the bubble on the left and fades in as
+						     the bubble follows a rightward drag. -->
+						<div class="relative flex w-full {mine ? 'justify-end' : 'justify-start'}">
+							{#if !mine}
+								<!-- Incoming: arrow lives at the row's left edge behind the bubble. -->
+								<div
+									class="pointer-events-none absolute left-0 top-1/2 z-0 flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--pop-border)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-[opacity,background-color,color] duration-100"
+									style="opacity: {swipeProgress(message.id)}; transform: translateY(-50%) scale({0.65 + 0.35 * swipeProgress(message.id)}); background: {swipeReady(message.id) ? colorFor(message.sender) : 'var(--card)'}; color: {swipeReady(message.id) ? 'var(--on-accent)' : 'var(--ink)'};"
+									aria-hidden="true"
+								>
+									<Icon name="reply" size={18} />
+								</div>
+							{/if}
 							<div
-								class="touch-manipulation rounded-[20px] p-[2.5px] shadow-[2px_2px_0_0_var(--pop-shadow)] {mine
-									? 'rounded-br-[8px]'
-									: 'rounded-bl-[8px]'}"
-								style="background: {colorFor(message.sender)};"
-								role="group"
-								aria-label={`Message from ${mine ? 'you' : otherName} at ${clockOf(message.createdAt)}`}
-								onpointerup={(event) => onBubblePointerUp(event, message)}
-								ondblclick={(event) => onBubbleDoubleClick(event, message)}
+								class="relative z-10 max-w-[80%]"
+								style="transform: translateX({swipeOffset(message.id)}px); transition: {swipeView?.id === message.id
+									? 'none'
+									: 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)'};"
 							>
+								{#if mine}
+									<!-- Own message: arrow sits just left of the bubble's original spot and stays put
+									     (counter-translated) while the bubble slides right. -->
+									<div
+										class="pointer-events-none absolute top-1/2 z-0 flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--pop-border)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-[opacity,background-color,color] duration-100"
+										style="right: calc(100% + 8px); opacity: {swipeProgress(message.id)}; transform: translateX({-swipeOffset(message.id)}px) translateY(-50%) scale({0.65 + 0.35 * swipeProgress(message.id)}); background: {swipeReady(message.id) ? colorFor(message.sender) : 'var(--card)'}; color: {swipeReady(message.id) ? 'var(--on-accent)' : 'var(--ink)'};"
+										aria-hidden="true"
+									>
+										<Icon name="reply" size={18} />
+									</div>
+								{/if}
+								<!-- Thin sender-colour rim around the bubble; inner card holds the content.
+								     Double-click/tap adds ❤️; swipe right (or picker → reply) engages reply. -->
+								<div
+									class="rounded-[20px] p-[2.5px] shadow-[2px_2px_0_0_var(--pop-shadow)] {mine
+										? 'rounded-br-[8px]'
+										: 'rounded-bl-[8px]'}"
+									style="background: {colorFor(message.sender)}; touch-action: pan-y pinch-zoom;"
+									role="group"
+									aria-label={`Message from ${mine ? 'you' : otherName} at ${clockOf(message.createdAt)}`}
+									onpointerdown={(event) => onBubblePointerDown(event, message)}
+									onpointermove={(event) => onBubblePointerMove(event, message)}
+									onpointerup={(event) => onBubblePointerUp(event, message)}
+									onpointercancel={onBubblePointerCancel}
+									ondblclick={(event) => onBubbleDoubleClick(event, message)}
+								>
 								<div
 									class="rounded-[16.5px] bg-[var(--card)] px-3 pb-2 pt-2 {mine
 										? 'rounded-br-[6px]'
 										: 'rounded-bl-[6px]'}"
 								>
+									{#if message.replyTo}
+										<!-- Quoted snapshot of the message this one replies to (WhatsApp-style). -->
+										<div
+											class="mb-1.5 flex items-stretch gap-2 rounded-[10px] border border-[var(--hairline)] bg-[var(--paper)] px-2 py-1.5"
+											data-chat-reply
+										>
+											<span
+												class="w-[3px] shrink-0 rounded-full"
+												style="background: {colorFor(message.replyTo.sender)};"
+												aria-hidden="true"
+											></span>
+											<div class="min-w-0 flex-1">
+												<p
+													class="font-display text-[11px] font-semibold leading-none"
+													style="color: {colorFor(message.replyTo.sender)};"
+												>
+													{replySender(message.replyTo)}
+												</p>
+												<p class="mt-1 flex items-center gap-1 text-[12px] leading-snug text-[var(--ink-soft)]">
+													{#if message.replyTo.mediaKind === 'image'}
+														<Icon name="image" size={12} class="shrink-0" />
+													{:else if message.replyTo.mediaKind === 'video'}
+														<Icon name="video" size={12} class="shrink-0" />
+													{:else if message.replyTo.mediaKind === 'voice'}
+														<Icon name="mic" size={12} class="shrink-0" />
+													{/if}
+													<span class="line-clamp-2 break-words">{replySnippet(message.replyTo)}</span>
+												</p>
+											</div>
+										</div>
+									{/if}
 									{#if media?.kind === 'image'}
 										{#if urls?.full}
 											<img
@@ -1503,6 +1705,7 @@
 									</button>
 								{/if}
 							</div>
+							</div>
 						</div>
 
 						{#if reactionOpen}
@@ -1526,6 +1729,16 @@
 										{emoji}
 									</button>
 								{/each}
+								<span class="mx-0.5 h-5 w-px bg-[var(--hairline)]" aria-hidden="true"></span>
+								<button
+									type="button"
+									class="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-soft)] transition-transform hover:bg-[var(--sunken)] hover:text-[var(--ink)] active:scale-90"
+									aria-label="Reply to this message"
+									title="Reply"
+									onclick={() => beginReply(message)}
+								>
+									<Icon name="reply" size={16} />
+								</button>
 							</div>
 						{/if}
 					</div>
@@ -1552,6 +1765,47 @@
 				>
 					New messages ↓
 				</button>
+			{/if}
+
+			{#if replyTarget}
+				<!-- WhatsApp-style reply preview above the input: coloured bar, sender, snippet, X. -->
+				<div
+					class="mb-2 flex items-center gap-2 rounded-[16px] border-2 border-[var(--hairline)] bg-[var(--paper)] py-2 pl-2.5 pr-1.5"
+					data-chat-reply-banner
+				>
+					<span
+						class="h-9 w-1 shrink-0 rounded-full"
+						style="background: {colorFor(replyTarget.sender)};"
+						aria-hidden="true"
+					></span>
+					<div class="min-w-0 flex-1">
+						<p
+							class="font-display text-[12px] font-semibold leading-tight"
+							style="color: {colorFor(replyTarget.sender)};"
+						>
+							{replySender(replyTarget)}
+						</p>
+						<p class="mt-0.5 flex items-center gap-1 text-[12px] leading-snug text-[var(--ink-soft)]">
+							{#if replyTarget.mediaKind === 'image'}
+								<Icon name="image" size={12} class="shrink-0" />
+							{:else if replyTarget.mediaKind === 'video'}
+								<Icon name="video" size={12} class="shrink-0" />
+							{:else if replyTarget.mediaKind === 'voice'}
+								<Icon name="mic" size={12} class="shrink-0" />
+							{/if}
+							<span class="truncate">{replySnippet(replyTarget)}</span>
+						</p>
+					</div>
+					<button
+						type="button"
+						class="icon-btn !h-8 !w-8 shrink-0"
+						aria-label="Cancel reply"
+						title="Cancel reply"
+						onclick={cancelReply}
+					>
+						<Icon name="x" size={15} />
+					</button>
+				</div>
 			{/if}
 
 			{#if recording}

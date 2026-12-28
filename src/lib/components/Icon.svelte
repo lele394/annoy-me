@@ -17,6 +17,7 @@
 		pencil:
 			'<path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1z"/><path d="M14.5 6.5l3 3"/>',
 		send: '<path d="M21 3L10 14"/><path d="M21 3l-6.5 18-4-7.5L3 9.5 21 3z"/>',
+		reply: '<path d="M9 15l-5-5 5-5"/><path d="M4 10h9.5a6.5 6.5 0 0 1 6.5 6.5V19"/>',
 		lock: '<rect x="5" y="11" width="14" height="10" rx="3"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
 		battery: '<rect x="2" y="8" width="16" height="8" rx="3"/><path d="M22 11v2"/><path d="M5.5 11v2M8.5 11v2"/>',
 		activity: '<path d="M3 12h4l2.5-6 4 12 2.5-6h5"/>',

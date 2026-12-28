@@ -7,7 +7,10 @@ import { LIMITS } from '../src/lib/shared/constants.ts';
 import {
 	CHAT_NOTIFY_TAG,
 	CHAT_REACTIONS,
+	CHAT_REPLY_PREVIEW_MAX,
 	buildChatNotifyLine,
+	buildChatReplyRef,
+	chatReplyFallback,
 	mergeChatNotificationBody,
 	normalizeChatAudioMime,
 	parseChatPayload,
@@ -364,6 +367,51 @@ describe('chat wire payload validation + schemas', () => {
 		expect(normalizeChatAudioMime('audio/ogg;codecs=opus')).toBe('audio/ogg');
 		expect(normalizeChatAudioMime('audio/webm;codecs=opus')).toBe('audio/webm');
 		expect(normalizeChatAudioMime('video/mp4')).toBe('audio/webm');
+	});
+
+	it('accepts and validates reply references embedded in messages', () => {
+		const base = { v: 1, type: 'message', id: 'msg_12345678', createdAt: 1234, text: 'sure', media: null };
+		const reply = { id: 'msg_abcdefgh', sender: 'partner', preview: 'Earlier\nmessage', mediaKind: null };
+		expect(parseChatPayload({ ...base, replyTo: reply })).toEqual({
+			...base,
+			replyTo: { id: 'msg_abcdefgh', sender: 'partner', preview: 'Earlier message', mediaKind: null }
+		});
+		expect(
+			parseChatPayload({ ...base, replyTo: { id: 'msg_abcdefgh', sender: 'owner', preview: '', mediaKind: 'image' } })
+		).toMatchObject({ replyTo: { id: 'msg_abcdefgh', sender: 'owner', preview: '', mediaKind: 'image' } });
+		// No replyTo (or null) keeps the payload identical to older non-reply messages.
+		expect(parseChatPayload(base)).toEqual(base);
+		expect(parseChatPayload({ ...base, replyTo: null })).toEqual(base);
+
+		expect(parseChatPayload({ ...base, replyTo: 'nope' })).toBeNull();
+		expect(parseChatPayload({ ...base, replyTo: { ...reply, id: 'bad id!' } })).toBeNull();
+		expect(parseChatPayload({ ...base, replyTo: { ...reply, id: base.id } })).toBeNull(); // cannot reply to itself
+		expect(parseChatPayload({ ...base, replyTo: { ...reply, sender: 'third' } })).toBeNull();
+		expect(parseChatPayload({ ...base, replyTo: { ...reply, mediaKind: 'file' } })).toBeNull();
+		expect(parseChatPayload({ ...base, replyTo: { ...reply, preview: 42 } })).toBeNull();
+		expect(
+			parseChatPayload({ ...base, replyTo: { ...reply, preview: 'x'.repeat(CHAT_REPLY_PREVIEW_MAX + 1) } })
+		).toBeNull();
+		expect(parseChatPayload({ ...base, replyTo: { ...reply, preview: '   ', mediaKind: null } })).toBeNull();
+
+		// Building a reply snapshot flattens whitespace, clips long text and labels media fallbacks.
+		const built = buildChatReplyRef({
+			id: 'msg_12345678',
+			sender: 'owner',
+			text: 'a\nb'.repeat(200),
+			mediaKind: 'video'
+		});
+		expect(built.preview.length).toBeLessThanOrEqual(CHAT_REPLY_PREVIEW_MAX);
+		expect(built.preview).not.toContain('\n');
+		expect(built.preview.endsWith('…')).toBe(true);
+		expect(built.mediaKind).toBe('video');
+		expect(
+			buildChatReplyRef({ id: 'msg_12345678', sender: 'partner', text: '  hi \n there ', mediaKind: null }).preview
+		).toBe('hi there');
+		expect(chatReplyFallback('image')).toBe('Photo');
+		expect(chatReplyFallback('video')).toBe('Video');
+		expect(chatReplyFallback('voice')).toBe('Voice message');
+		expect(chatReplyFallback(null)).toBe('Message');
 	});
 
 	it('validates envelope creation + ack schemas', () => {

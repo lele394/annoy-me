@@ -583,6 +583,8 @@
 	   anchoring must stay out of the way while the Chat panel is mounted. */
 	html.chat-scroll-lock {
 		overflow-anchor: none;
+		/* Own bubbles slide right past the edge while swiping to reply; clip instead of scrolling. */
+		overflow-x: clip;
 	}
 	.chat-list {
 		overflow-anchor: none;

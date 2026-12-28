@@ -13,6 +13,44 @@ export const CHAT_BLOB_ID_RE = /^chb_[A-Za-z0-9_-]{8,64}$/;
 
 export type ChatMediaKind = 'image' | 'video' | 'voice';
 
+/** Max characters kept in an embedded reply snippet (the quoted preview carried with a reply). */
+export const CHAT_REPLY_PREVIEW_MAX = 240;
+
+/**
+ * Snapshot of the message being replied to (stored locally + encrypted inside the reply). The
+ * quoted snippet is flattened to one line so bubbles can render it even after the original scrolls
+ * out of the local window, without a lookup.
+ */
+export interface ChatReplyRef {
+	id: string;
+	sender: Role;
+	preview: string;
+	mediaKind: ChatMediaKind | null;
+}
+
+/** Build the embedded reply snapshot from a message-like source (client side). */
+export function buildChatReplyRef(source: {
+	id: string;
+	sender: Role;
+	text: string;
+	mediaKind: ChatMediaKind | null;
+}): ChatReplyRef {
+	const flat = source.text.replace(/\s+/g, ' ').trim();
+	const preview =
+		flat.length > CHAT_REPLY_PREVIEW_MAX
+			? `${flat.slice(0, CHAT_REPLY_PREVIEW_MAX - 1).trimEnd()}…`
+			: flat;
+	return { id: source.id, sender: source.sender, preview, mediaKind: source.mediaKind };
+}
+
+/** Display fallback for a quoted reply that has no text snippet (media-only messages). */
+export function chatReplyFallback(mediaKind: ChatMediaKind | null): string {
+	if (mediaKind === 'image') return 'Photo';
+	if (mediaKind === 'video') return 'Video';
+	if (mediaKind === 'voice') return 'Voice message';
+	return 'Message';
+}
+
 /** Media info kept in the local plaintext message (blobs live in IndexedDB under `<id>:full|thumb`). */
 export interface ChatLocalMedia {
 	kind: ChatMediaKind;
@@ -45,6 +83,8 @@ export interface ChatLocalMessage {
 	status?: ChatMessageStatus;
 	/** Incoming messages only: this device already sent a read receipt for it. */
 	readReceiptSent?: boolean;
+	/** Snapshot of the message this one replies to (absent on non-replies / older records). */
+	replyTo?: ChatReplyRef | null;
 }
 
 /** Media descriptor encrypted inside a message payload (uses server relay blob ids). */
@@ -67,6 +107,8 @@ export type ChatWirePayload =
 			createdAt: number;
 			text: string;
 			media: ChatWireMedia | null;
+			/** Optional quoted-message snapshot (absent/null for messages that aren't replies). */
+			replyTo?: ChatReplyRef;
 	  }
 	| {
 			v: 1;
@@ -141,6 +183,23 @@ function parseWireMedia(raw: unknown): ChatWireMedia | null | undefined {
 	};
 }
 
+function parseReplyRef(raw: unknown): ChatReplyRef | null {
+	if (!isRecord(raw)) return null;
+	if (typeof raw.id !== 'string' || !CHAT_ENVELOPE_ID_RE.test(raw.id)) return null;
+	if (raw.sender !== 'owner' && raw.sender !== 'partner') return null;
+	if (typeof raw.preview !== 'string') return null;
+	const preview = raw.preview.replace(/\s+/g, ' ').trim();
+	if (preview.length > CHAT_REPLY_PREVIEW_MAX) return null;
+	const mediaRaw = raw.mediaKind;
+	if (mediaRaw !== null && mediaRaw !== undefined && mediaRaw !== 'image' && mediaRaw !== 'video' && mediaRaw !== 'voice') {
+		return null;
+	}
+	const mediaKind = mediaRaw ?? null;
+	// A quote must say something: either a text snippet or a media kind (Photo / Video / Voice).
+	if (!preview && !mediaKind) return null;
+	return { id: raw.id, sender: raw.sender, preview, mediaKind };
+}
+
 /**
  * Validate a decrypted JSON payload from a relayed Chat envelope. Returns a clean object with
  * only known fields, or null when the payload is malformed/unsupported (never throws).
@@ -172,7 +231,21 @@ export function parseChatPayload(raw: unknown): ChatWirePayload | null {
 		const media = parseWireMedia(raw.media);
 		if (media === undefined) return null;
 		if (!raw.text.trim() && !media) return null;
-		return { v: 1, type: 'message', id: raw.id, createdAt, text: raw.text, media };
+		let replyTo: ChatReplyRef | undefined;
+		if (raw.replyTo !== undefined && raw.replyTo !== null) {
+			const reply = parseReplyRef(raw.replyTo);
+			if (!reply || reply.id === raw.id) return null;
+			replyTo = reply;
+		}
+		return {
+			v: 1,
+			type: 'message',
+			id: raw.id,
+			createdAt,
+			text: raw.text,
+			media,
+			...(replyTo ? { replyTo } : {})
+		};
 	}
 	return null;
 }
