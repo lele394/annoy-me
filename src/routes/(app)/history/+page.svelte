@@ -4,7 +4,7 @@
 	import { page } from '$app/state';
 	import { api, errorMessage } from '#lib/client/api.ts';
 	import { cachedMessages } from '#lib/client/idb.ts';
-	import { formatClock, formatCoords, timeAgo } from '#lib/client/format.ts';
+	import { formatClock, formatCoords, formatDurationMs, timeAgo } from '#lib/client/format.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { waitForSheetHistory } from '#lib/client/sheet-history.ts';
@@ -17,6 +17,7 @@
 	import PhotoMap from '#lib/components/PhotoMap.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
+	import StorageFootprint from '#lib/components/StorageFootprint.svelte';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import { groupByDay } from '#lib/shared/day-group.ts';
 	import {
@@ -62,7 +63,7 @@
 		return role === myRole ? myColor : otherColor;
 	}
 
-	let photos = $state<Message[]>([]); // newest first, pictures + drawings
+	let photos = $state<Message[]>([]); // newest first, pictures + drawings + voice messages
 	let hasMore = $state(false);
 	let loading = $state(true);
 	let loadingOlder = $state(false);
@@ -195,8 +196,9 @@
 		}
 	}
 
-	// The timeline lists pictures (photos and videos) and drawings; the map shows only the newest N
-	// located photos (Settings → History, default 30). Drawings and videos never carry a location.
+	// The timeline lists pictures (photos and videos), drawings and voice messages; the map shows
+	// only the newest N located photos (Settings → History, default 30). Drawings, videos and voice
+	// messages never carry a location.
 	let mapLimit = $derived(me?.config.historyMapLimit ?? 30);
 	let pictures = $derived(photos.filter((photo) => photo.kind === 'picture'));
 	let locatedPhotos = $derived(pictures.filter((photo) => photo.location !== null));
@@ -229,7 +231,7 @@
 		message: Message | null;
 		tripItem: TripHistoryItem | null;
 		thumbUrl: string | null;
-		mediaKind: 'picture' | 'drawing' | 'trip-photo' | 'trip-video';
+		mediaKind: 'picture' | 'drawing' | 'voice' | 'trip-photo' | 'trip-video';
 		isVideo: boolean;
 		unread: boolean;
 		likes: Likes;
@@ -240,16 +242,24 @@
 	}
 
 	/**
-	 * Merged timeline tiles, newest first: pictures & drawings by send time, plus trip photos and
-	 * videos by the day they were taken (else when they were added) when the setting is on. Only a
-	 * sliding window of `timelineWindow` tiles is rendered, grouped by local calendar day.
+	 * Merged timeline tiles, newest first: pictures, drawings & voice messages by send time, plus
+	 * trip photos and videos by the day they were taken (else when they were added) when the
+	 * setting is on. Only a sliding window of `timelineWindow` tiles is rendered, grouped by local
+	 * calendar day.
 	 */
 	let allTiles = $derived.by(() => {
 		const tiles: TimelineTile[] = [];
 		for (const photo of activePhotos) {
 			const sender = photo.sender === myRole ? 'you' : otherName;
+			const voice = photo.kind === 'voice';
 			const video = photo.kind === 'picture' && isVideoMime(photo.media?.mime);
-			const kindWord = photo.kind === 'drawing' ? 'Doodle' : video ? 'Video' : 'Picture';
+			const kindWord = voice
+				? 'Voice message'
+				: photo.kind === 'drawing'
+					? 'Doodle'
+					: video
+						? 'Video'
+						: 'Picture';
 			const when = tripDayLabel(Date.parse(photo.createdAt), nowMs);
 			tiles.push({
 				key: `m-${photo.seq}`,
@@ -257,8 +267,8 @@
 				createdMs: Date.parse(photo.createdAt) || 0,
 				message: photo,
 				tripItem: null,
-				thumbUrl: photo.media?.thumbUrl ?? null,
-				mediaKind: photo.kind === 'drawing' ? 'drawing' : 'picture',
+				thumbUrl: voice ? null : (photo.media?.thumbUrl ?? null),
+				mediaKind: voice ? 'voice' : photo.kind === 'drawing' ? 'drawing' : 'picture',
 				isVideo: video,
 				unread: photo.sender !== myRole && !photo.readAt,
 				likes: photo.likes ?? emptyLikes(),
@@ -502,7 +512,7 @@
 		if (!navigator.onLine || session.readOnly) {
 			offlineMode = true;
 			photos = (await cachedMessages()).filter(
-				(message) => message.kind === 'picture' || message.kind === 'drawing'
+				(message) => message.kind === 'picture' || message.kind === 'drawing' || message.kind === 'voice'
 			);
 			loading = false;
 			return;
@@ -863,11 +873,13 @@
 		const message = detail;
 		if (!message || deleting) return;
 		const noun =
-			message.kind === 'drawing'
-				? 'doodle'
-				: isVideoMime(message.media?.mime)
-					? 'video'
-					: 'picture';
+			message.kind === 'voice'
+				? 'voice message'
+				: message.kind === 'drawing'
+					? 'doodle'
+					: isVideoMime(message.media?.mime)
+						? 'video'
+						: 'picture';
 		if (!window.confirm(`Delete this ${noun} for good?`)) return;
 		deleting = true;
 		try {
@@ -1193,7 +1205,34 @@
 									class="relative aspect-square overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
 									aria-label={tile.ariaLabel}
 								>
-									{#if tile.thumbUrl}
+									{#if tile.mediaKind === 'voice'}
+										<!-- Voice messages have no thumbnail: a butter-yellow voice tile with a mic,
+										     waveform bars and the recording length, matching the Voice tab / KindTile. -->
+										<span
+											class="relative flex h-full w-full flex-col items-center justify-center gap-1.5 bg-[linear-gradient(145deg,var(--butter)_0%,var(--butter-soft)_55%,var(--card)_100%)] p-2"
+										>
+											<span
+												class="flex h-11 w-11 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+												aria-hidden="true"
+											>
+												<Icon name="mic" size={22} />
+											</span>
+											<span class="flex h-4 items-end gap-[3px]" aria-hidden="true">
+												<span class="h-1.5 w-[3px] rounded-full bg-[var(--pop-border)]/65"></span>
+												<span class="h-3 w-[3px] rounded-full bg-[var(--pop-border)]/65"></span>
+												<span class="h-4 w-[3px] rounded-full bg-[var(--pop-border)]/80"></span>
+												<span class="h-2.5 w-[3px] rounded-full bg-[var(--pop-border)]/65"></span>
+												<span class="h-1 w-[3px] rounded-full bg-[var(--pop-border)]/55"></span>
+											</span>
+											<span
+												class="rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)] px-2 py-px font-display text-[11px] font-semibold leading-[15px] tabular-nums text-[var(--ink)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+											>
+												{tile.message?.media?.durationMs
+													? formatDurationMs(tile.message.media.durationMs)
+													: 'Voice'}
+											</span>
+										</span>
+									{:else if tile.thumbUrl}
 										<img src={tile.thumbUrl} alt="" class="h-full w-full object-cover" loading="lazy" />
 									{:else}
 										<span class="flex h-full w-full items-center justify-center text-[var(--ink-soft)]">
@@ -1328,9 +1367,11 @@
 	open={detail !== null}
 	title={detail?.kind === 'drawing'
 		? 'Doodle'
-		: isVideoMime(detail?.media?.mime)
-			? 'Video'
-			: 'Picture'}
+		: detail?.kind === 'voice'
+			? 'Voice message'
+			: isVideoMime(detail?.media?.mime)
+				? 'Video'
+				: 'Picture'}
 	onclose={() => (detail = null)}
 >
 	{#if detail}
@@ -1471,6 +1512,14 @@
 					<Icon name="suitcase" size={16} /> Open trip
 				</a>
 			</div>
+
+			<StorageFootprint
+				totalBytes={tripItemDetail.media.storageBytes}
+				fullLabel={isVideoMime(tripItemDetail.media.mime) ? 'Video' : 'Photo'}
+				fullBytes={tripItemDetail.media.sizeBytes}
+				thumbLabel={isVideoMime(tripItemDetail.media.mime) ? 'Poster' : 'Thumbnail'}
+				thumbBytes={Math.max(0, tripItemDetail.media.storageBytes - tripItemDetail.media.sizeBytes)}
+			/>
 		</div>
 	{/if}
 </Sheet>

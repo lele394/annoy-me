@@ -224,7 +224,7 @@
 		if (busy) return;
 		if (
 			!window.confirm(
-				'Erase every Spicy photo, note and the master password for both of you? This cannot be undone.'
+				'Erase every Spicy photo, video, note and the master password for both of you? This cannot be undone.'
 			)
 		) {
 			return;
@@ -305,7 +305,7 @@
 	</div>
 	<div class="px-4 pb-4 pt-3">
 		<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-			An extra-private, end-to-end encrypted space for photos and shared notes. The master password derives the
+			An extra-private, end-to-end encrypted space for photos, videos and shared notes. The master password derives the
 			keys on your devices and is never sent to the server — the server only stores ciphertext. Set the same
 			master password on every device; the 6-digit code is chosen per device and unlocks the Spicy tab.
 		</p>
@@ -378,7 +378,7 @@
 				</button>
 				<p class="mt-2 text-xs leading-relaxed text-[var(--ink-soft)]">
 					No length limit — a few words or a sentence works. It never leaves your devices: the key is derived
-					locally and only the wrapped key is stored on the server. If you lose it, the Spicy photos and notes
+					locally and only the wrapped key is stored on the server. If you lose it, the Spicy photos, videos and notes
 					can't be recovered.
 				</p>
 			</form>
@@ -471,7 +471,7 @@
 
 			<div class="mt-3 flex items-start justify-between gap-3 border-t-2 border-dashed border-[var(--hairline)] pt-3">
 				<p class="text-xs leading-snug text-[var(--ink-soft)]">
-					Erasing removes every Spicy photo, note and the master password for both of you. It cannot be undone.
+					Erasing removes every Spicy photo, video, note and the master password for both of you. It cannot be undone.
 				</p>
 				<button
 					type="button"
@@ -484,12 +484,12 @@
 			</div>
 		{/if}
 
-		<!-- Spicy-specific notifications (new Spicy photo or note) -->
+		<!-- Spicy-specific notifications (new Spicy photo, video or note) -->
 		<div class="mt-4 flex items-start justify-between gap-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] px-3.5 py-3">
 			<div class="min-w-0">
 				<p class="font-display text-[15px] leading-tight">Spicy notifications</p>
 				<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
-					Notify me when {otherName} adds a Spicy photo or note — "Something spicy happened 🔥".
+					Notify me when {otherName} adds a Spicy photo, video or note — "Something spicy happened 🔥".
 				</p>
 			</div>
 			<Switch
@@ -546,7 +546,7 @@
 <Sheet open={changeOpen} title="Change master password" onclose={closeChange}>
 	<form onsubmit={submitChange} autocomplete="off">
 		<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-			Your new master password re-wraps the same content key — photos and notes stay readable. A device's saved
+			Your new master password re-wraps the same content key — photos, videos and notes stay readable. A device's saved
 			6-digit code keeps working; other devices only need the new master password if their code is cleared.
 		</p>
 		<label class="field-label mt-4" for="spicy-current-pw">Current master password</label>

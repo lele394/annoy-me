@@ -263,3 +263,177 @@ export async function decryptToBlob(
 ): Promise<Blob> {
 	return bytesToBlob(await decryptRaw(key, data), mime);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Chunked AES-256-GCM for large files (Spicy videos). One-shot encryption copies the whole file
+// several times; splitting it into 4 MiB chunks keeps memory bounded on phones. Format:
+//
+//   header (12 bytes): "AMC1" | chunkSize (uint32 BE) | chunkCount (uint32 BE)
+//   chunks:            [12-byte random IV][AES-GCM ciphertext + 16-byte tag] ...
+//
+// Every chunk has its own fresh IV and is authenticated with additional data = header || chunk
+// index (uint32 BE), so swapping, duplicating, truncating or re-ordering chunks fails. The header
+// only reveals the chunk size and count (the ciphertext length already reveals the file size).
+// Photos keep using the single-shot `[IV][ciphertext+tag]` format above.
+// ---------------------------------------------------------------------------------------------
+
+export const SPICY_CHUNKED_MAGIC = new Uint8Array([0x41, 0x4d, 0x43, 0x31]); // "AMC1"
+export const SPICY_CHUNK_HEADER_BYTES = 12;
+export const SPICY_LARGE_CHUNK_BYTES = 4 * 1024 * 1024;
+export const SPICY_LARGE_MAX_CHUNK_BYTES = 16 * 1024 * 1024;
+export const SPICY_LARGE_MAX_CHUNKS = 10_000;
+
+function largeHeader(chunkSize: number, chunkCount: number): Uint8Array<ArrayBuffer> {
+	const header = new Uint8Array(SPICY_CHUNK_HEADER_BYTES);
+	header.set(SPICY_CHUNKED_MAGIC, 0);
+	const dv = new DataView(header.buffer);
+	dv.setUint32(4, chunkSize, false);
+	dv.setUint32(8, chunkCount, false);
+	return header;
+}
+
+/** Per-chunk additional authenticated data: 12-byte header + 4-byte big-endian chunk index. */
+function chunkAad(header: Uint8Array, index: number): Uint8Array<ArrayBuffer> {
+	const aad = new Uint8Array(SPICY_CHUNK_HEADER_BYTES + 4);
+	aad.set(header, 0);
+	new DataView(aad.buffer).setUint32(SPICY_CHUNK_HEADER_BYTES, index, false);
+	return aad;
+}
+
+export interface EncryptLargeOptions {
+	/** Plaintext bytes per chunk (default 4 MiB; tests use tiny values). */
+	chunkSize?: number;
+}
+
+/**
+ * Encrypt a large Blob (e.g. a video) with AES-256-GCM in independently authenticated chunks.
+ * Memory stays bounded to roughly one chunk at a time; the result is an opaque
+ * `application/octet-stream` Blob (still with the ciphertext size ≈ plaintext + tiny overhead).
+ */
+export async function encryptLargeBlob(
+	key: CryptoKey,
+	blob: Blob,
+	opts: EncryptLargeOptions = {}
+): Promise<Blob> {
+	const subtle = getSubtle();
+	const chunkSize = opts.chunkSize ?? SPICY_LARGE_CHUNK_BYTES;
+	if (
+		!Number.isInteger(chunkSize) ||
+		chunkSize < 1 ||
+		chunkSize > SPICY_LARGE_MAX_CHUNK_BYTES
+	) {
+		throw new SpicyCryptoError('invalid_data', 'Invalid chunk size.');
+	}
+	const total = blob.size;
+	const chunkCount = Math.max(1, Math.ceil(total / chunkSize));
+	if (chunkCount > SPICY_LARGE_MAX_CHUNKS) {
+		throw new SpicyCryptoError('invalid_data', 'That file is too large to encrypt.');
+	}
+	const header = largeHeader(chunkSize, chunkCount);
+	const parts: BlobPart[] = [header];
+	for (let index = 0; index < chunkCount; index += 1) {
+		const start = index * chunkSize;
+		const end = Math.min(total, start + chunkSize);
+		const plain = new Uint8Array(await blob.slice(start, end).arrayBuffer());
+		const iv = randomBytes(SPICY_IV_BYTES);
+		const cipher = new Uint8Array(
+			await subtle.encrypt(
+				{ name: 'AES-GCM', iv: bytesSource(iv), additionalData: chunkAad(header, index) },
+				key,
+				bytesSource(plain)
+			)
+		);
+		const out = new Uint8Array(iv.length + cipher.length);
+		out.set(iv, 0);
+		out.set(cipher, iv.length);
+		parts.push(out);
+	}
+	return new Blob(parts, { type: 'application/octet-stream' });
+}
+
+/**
+ * Decrypt a chunked AES-256-GCM ciphertext (from `encryptLargeBlob`) into a Blob with the given
+ * MIME type. Rejects bad magic/lengths/framing as `invalid_data` and any tampering, reordering,
+ * truncation or wrong key as `decrypt_failed`.
+ */
+export async function decryptLargeBlob(
+	key: CryptoKey,
+	data: Uint8Array,
+	mime = 'application/octet-stream'
+): Promise<Blob> {
+	const subtle = getSubtle();
+	if (!(data instanceof Uint8Array) || data.length < SPICY_CHUNK_HEADER_BYTES) {
+		throw new SpicyCryptoError('invalid_data', 'That encrypted file is too short.');
+	}
+	for (let i = 0; i < SPICY_CHUNKED_MAGIC.length; i += 1) {
+		if (data[i] !== SPICY_CHUNKED_MAGIC[i]) {
+			throw new SpicyCryptoError('invalid_data', 'That encrypted file has an unknown format.');
+		}
+	}
+	const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+	const chunkSize = dv.getUint32(4, false);
+	const chunkCount = dv.getUint32(8, false);
+	if (
+		chunkSize < 1 ||
+		chunkSize > SPICY_LARGE_MAX_CHUNK_BYTES ||
+		chunkCount < 1 ||
+		chunkCount > SPICY_LARGE_MAX_CHUNKS
+	) {
+		throw new SpicyCryptoError('invalid_data', 'That encrypted file has an invalid header.');
+	}
+	// Every chunk holds at least an IV + tag (28 bytes).
+	if (data.length < SPICY_CHUNK_HEADER_BYTES + chunkCount * SPICY_MIN_CIPHER_BYTES) {
+		throw new SpicyCryptoError('invalid_data', 'That encrypted file is incomplete.');
+	}
+	const header = data.subarray(0, SPICY_CHUNK_HEADER_BYTES);
+	const parts: BlobPart[] = [];
+	let offset = SPICY_CHUNK_HEADER_BYTES;
+	for (let index = 0; index < chunkCount; index += 1) {
+		const remaining = data.length - offset;
+		const isLast = index === chunkCount - 1;
+		let plainLength: number;
+		if (!isLast) {
+			plainLength = chunkSize;
+			if (remaining < SPICY_IV_BYTES + plainLength + SPICY_TAG_BYTES) {
+				throw new SpicyCryptoError('invalid_data', 'That encrypted file is incomplete.');
+			}
+		} else {
+			const cipherLength = remaining - SPICY_IV_BYTES;
+			if (cipherLength < SPICY_TAG_BYTES) {
+				throw new SpicyCryptoError('invalid_data', 'That encrypted file is incomplete.');
+			}
+			plainLength = cipherLength - SPICY_TAG_BYTES;
+			if (plainLength > chunkSize || (chunkCount > 1 && plainLength === 0)) {
+				throw new SpicyCryptoError('invalid_data', 'That encrypted file has an invalid length.');
+			}
+		}
+		const iv = data.subarray(offset, offset + SPICY_IV_BYTES);
+		const cipherStart = offset + SPICY_IV_BYTES;
+		const cipherEnd = cipherStart + plainLength + SPICY_TAG_BYTES;
+		const cipher = data.subarray(cipherStart, cipherEnd);
+		offset = cipherEnd;
+		let plain: Uint8Array<ArrayBuffer>;
+		try {
+			plain = new Uint8Array(
+				await subtle.decrypt(
+					{ name: 'AES-GCM', iv: bytesSource(iv), additionalData: chunkAad(header, index) },
+					key,
+					bytesSource(cipher)
+				)
+			);
+		} catch {
+			throw new SpicyCryptoError(
+				'decrypt_failed',
+				"Couldn't decrypt — the key is wrong or the data is damaged."
+			);
+		}
+		if (plain.length !== plainLength) {
+			throw new SpicyCryptoError('decrypt_failed', 'The decrypted file has an unexpected length.');
+		}
+		parts.push(plain);
+	}
+	if (offset !== data.length) {
+		throw new SpicyCryptoError('invalid_data', 'That encrypted file has trailing data.');
+	}
+	return new Blob(parts, { type: mime });
+}

@@ -30,8 +30,8 @@ export const TEXT_KINDS: readonly MessageKind[] = ['silent', 'notify'];
 
 /**
  * Interaction-log retention: keep only the newest `limit` text interactions (silent notes + notify
- * messages). Pictures and drawings are saved forever and are never pruned or counted.
- * `limit <= 0` disables pruning. Returns how many rows were deleted.
+ * messages). Pictures, videos, drawings and voice messages are saved forever and are never pruned
+ * or counted. `limit <= 0` disables pruning. Returns how many rows were deleted.
  */
 export function pruneOldInteractions(
 	database: Db = db(),
@@ -451,11 +451,12 @@ export interface PhotoHistoryQuery {
 }
 
 /**
- * Every picture **and drawing** sent by either person (newest first), with media info, both
- * people's likes (`likes`), the caller's own like (`favorite`) and the saved location of pictures.
- * Feeds the History page: the timeline shows both kinds as tiles and can be filtered to items
- * liked by you, by the other person, or by both (`likedBy`); only pictures can carry a location,
- * so the map naturally only picks up located pictures.
+ * Every picture, drawing **and voice message** sent by either person (newest first), with media
+ * info, both people's likes (`likes`), the caller's own like (`favorite`) and the saved location
+ * of pictures. Feeds the History timeline: pictures, videos, doodles and voice messages appear as
+ * tiles and the list can be filtered to items liked by you, by the other person, or by both
+ * (`likedBy`; voice messages cannot be liked, so they only appear unfiltered). Only photos can
+ * carry a location, so the map naturally only picks up located photos.
  */
 export function listPhotoHistory(query: PhotoHistoryQuery): { photos: Message[]; hasMore: boolean } {
 	const { before, limit } = query;
@@ -472,13 +473,13 @@ export function listPhotoHistory(query: PhotoHistoryQuery): { photos: Message[];
 	if (before !== undefined) {
 		rows = db()
 			.prepare(
-				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing')${likeClause} AND m.seq < ? ORDER BY m.seq DESC LIMIT ?`
+				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing', 'voice')${likeClause} AND m.seq < ? ORDER BY m.seq DESC LIMIT ?`
 			)
 			.all(before, limit + 1) as unknown as MessageRow[];
 	} else {
 		rows = db()
 			.prepare(
-				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing')${likeClause} ORDER BY m.seq DESC LIMIT ?`
+				`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing', 'voice')${likeClause} ORDER BY m.seq DESC LIMIT ?`
 			)
 			.all(limit + 1) as unknown as MessageRow[];
 	}

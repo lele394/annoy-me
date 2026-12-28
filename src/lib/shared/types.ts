@@ -91,6 +91,12 @@ export interface MessageMedia {
 	originalUrl: string;
 	/** Voice recordings only: length of the recording in milliseconds (null for pictures/videos). */
 	durationMs: number | null;
+	/**
+	 * Whole stored footprint of this upload on the server: the original/full file (`sizeBytes`) plus
+	 * its stored WebP thumbnail/poster (and nothing else — voice recordings have no thumbnail).
+	 * Temporary derivative caches are not counted here.
+	 */
+	storageBytes: number;
 }
 
 export type PhotoLocationSource = 'exif' | 'device';
@@ -331,6 +337,8 @@ export interface SpicyItem {
 	fullBytes: number;
 	thumbBytes: number;
 	metaBytes: number;
+	/** Whole stored footprint on the server: encrypted full + encrypted thumbnail/poster + encrypted metadata. */
+	storageBytes: number;
 	/** True when the signed-in caller likes (flamed) this picture — their own like. */
 	favorite: boolean;
 	/** Who likes this picture — both people's likes (metadata only; never picture content). */
@@ -360,12 +368,21 @@ export interface SpicyNote {
 	updatedAt: string;
 }
 
-/** Decrypted per-image metadata (only ever exists inside the encrypted `meta` blob). */
+/**
+ * Decrypted per-item metadata (only ever exists inside the encrypted `meta` blob). Older photos
+ * have no `kind`/`mime`/`durationSec` — treat a missing `kind` as `'image'`.
+ */
 export interface SpicyImageMeta {
 	v: 1;
 	caption: string;
 	width: number;
 	height: number;
+	/** 'video' for encrypted clips; absent or 'image' for photos. */
+	kind?: 'image' | 'video';
+	/** Playable MIME of an encrypted video (e.g. video/mp4, video/quicktime, video/webm). */
+	mime?: string;
+	/** Video length in seconds (null when the browser couldn't read it). */
+	durationSec?: number | null;
 }
 
 export interface SpicyKeyResponse {
@@ -424,6 +441,24 @@ export interface FirstAccountResponse {
 	user: User;
 	device: DeviceInfo;
 	invite: { id: string; url: string; expiresAt: string; role: Role; kind: InviteKind };
+}
+
+/**
+ * Cached size of the server's DATA_DIR (Settings → Data & backups). Every file under the data
+ * folder is counted once; `computedAt` is when the cached scan ran.
+ */
+export interface StorageUsage {
+	totalBytes: number;
+	uploadsBytes: number;
+	spicyBytes: number;
+	cacheBytes: number;
+	databaseBytes: number;
+	otherBytes: number;
+	computedAt: string;
+}
+
+export interface StorageUsageResponse {
+	usage: StorageUsage;
 }
 
 /** Returned by `POST /admin/reset`: where the old data was moved and what it contained. */

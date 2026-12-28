@@ -772,7 +772,7 @@ describe('voice messages', () => {
 		]);
 	}
 
-	it('attaches an audio recording as a voice message, not as a picture or in history/likes', async () => {
+	it('attaches an audio recording as a voice message: in the History timeline, but not as a picture or in likes', async () => {
 		const partner = authFor('partner');
 		const owner = authFor('owner');
 		const recording = await media.createVoiceMediaFromUpload(fakeWebm(32), 4200, partner.user.id);
@@ -827,11 +827,21 @@ describe('voice messages', () => {
 			'conflict'
 		);
 
-		// Voice messages are part of the shared thread and push, but stay out of photo history and likes.
+		// Voice messages are part of the shared thread, History timeline and push, but stay out of
+		// likes and the like-filtered lists (they have no location, so the map ignores them too).
 		const ownerPage = messages.listMessages(owner, { limit: 100 });
 		expect(ownerPage.messages.some((m) => m.seq === created.message.seq && m.kind === 'voice')).toBe(true);
 		const history = messages.listPhotoHistory({ limit: 100 });
-		expect(history.photos.some((p) => p.seq === created.message.seq)).toBe(false);
+		const listedVoice = history.photos.find((p) => p.seq === created.message.seq);
+		expect(listedVoice).toMatchObject({
+			kind: 'voice',
+			location: null,
+			favorite: false,
+			likes: { owner: false, partner: false },
+			media: { id: recording.id, mime: 'audio/webm', durationMs: 4200 }
+		});
+		expect(messages.listPhotoHistory({ limit: 100, likedBy: 'me' }).photos.some((p) => p.seq === created.message.seq)).toBe(false);
+		expect(messages.listPhotoHistory({ limit: 100, likedBy: 'both' }).photos.some((p) => p.seq === created.message.seq)).toBe(false);
 		expectApiError(() => messages.setMessageFavorite(owner, created.message.seq, true), 400, 'validation_error');
 
 		// Location is rejected on voice messages.

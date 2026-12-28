@@ -63,8 +63,16 @@ export const LIMITS = {
 	/** Shared "until we see each other again" countdown: label length and how far ahead it can be set. */
 	countdownLabelMax: 60,
 	countdownHorizonDays: 3650,
-	/** Spicy (E2E encrypted): sizes are for the ciphertext blobs the server accepts. */
+	/**
+	 * Spicy (E2E encrypted): sizes are for the ciphertext blobs the server accepts. Photos are
+	 * re-encoded to JPEG ≤ 8 MB before encryption; videos are encrypted as-is in 4 MiB chunks (the
+	 * original file can be up to 60 MB; `spicyMaxFullPartBytes` leaves room for the chunk framing
+	 * and GCM tags in the encrypted full part). The server cannot tell photos from videos, so its
+	 * hard cap on the full part is the video-sized one.
+	 */
 	spicyMaxFullBytes: 8 * 1024 * 1024,
+	spicyMaxVideoBytes: 60 * 1024 * 1024,
+	spicyMaxFullPartBytes: 61 * 1024 * 1024,
 	spicyMaxThumbBytes: 1024 * 1024,
 	spicyMaxMetaBytes: 16 * 1024,
 	spicyMaxNoteBytes: 128 * 1024,

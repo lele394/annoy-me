@@ -61,9 +61,11 @@ export const GET = api(async (event) => {
 });
 
 /**
- * Upload one encrypted picture as multipart/form-data with three ciphertext fields:
- * `full` (encrypted image), `thumb` (encrypted thumbnail) and `meta` (encrypted JSON metadata).
- * The server stores the bytes untouched in DATA_DIR/spicy — it never decodes or inspects them.
+ * Upload one encrypted timeline item (photo or video) as multipart/form-data with three
+ * ciphertext fields: `full` (encrypted photo/video, up to the video-sized hard cap),
+ * `thumb` (encrypted thumbnail or video poster) and `meta` (encrypted JSON metadata, which says
+ * whether it is a photo or a video). The server stores the bytes untouched in DATA_DIR/spicy —
+ * it never decodes, sniffs or inspects them and cannot tell photos from videos.
  */
 export const POST = api(async (event) => {
 	const auth = requireAuth(event);
@@ -75,7 +77,7 @@ export const POST = api(async (event) => {
 		throw new ApiError(
 			400,
 			'validation_error',
-			'Send the encrypted picture as multipart/form-data fields "full", "thumb" and "meta".'
+			'Send the encrypted item as multipart/form-data fields "full", "thumb" and "meta".'
 		);
 	}
 	const full = form.get('full');
@@ -84,8 +86,8 @@ export const POST = api(async (event) => {
 	if (!(full instanceof File) || !(thumb instanceof File) || !(meta instanceof File)) {
 		throw new ApiError(400, 'validation_error', 'Send the encrypted fields "full", "thumb" and "meta".');
 	}
-	if (full.size > LIMITS.spicyMaxFullBytes) {
-		throw new ApiError(413, 'payload_too_large', 'That encrypted picture is too large.');
+	if (full.size > LIMITS.spicyMaxFullPartBytes) {
+		throw new ApiError(413, 'payload_too_large', 'That encrypted file is too large.');
 	}
 	if (thumb.size > LIMITS.spicyMaxThumbBytes) {
 		throw new ApiError(413, 'payload_too_large', 'That encrypted thumbnail is too large.');

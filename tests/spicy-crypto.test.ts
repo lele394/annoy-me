@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
 	SPICY_CEK_BYTES,
+	SPICY_CHUNK_HEADER_BYTES,
+	SPICY_CHUNKED_MAGIC,
 	SPICY_CODE_ITERATIONS,
 	SPICY_IV_BYTES,
 	SPICY_MASTER_ITERATIONS,
@@ -10,12 +12,14 @@ import {
 	base64ToBytes,
 	bytesToBase64,
 	bytesToBlob,
+	decryptLargeBlob,
 	decryptRaw,
 	decryptString,
 	decryptStringFromBase64,
 	decryptToBlob,
 	deriveWrappingKey,
 	encryptBlob,
+	encryptLargeBlob,
 	encryptRaw,
 	encryptString,
 	encryptStringToBase64,
@@ -27,6 +31,7 @@ import {
 	unwrapCek,
 	wrapCek
 } from '../src/lib/shared/spicy-crypto.ts';
+import { normalizeSpicyMeta } from '../src/lib/shared/spicy-meta.ts';
 import { SpicyKeyPutSchema, SpicyNoteBodySchema } from '../src/lib/shared/schemas.ts';
 
 // Keep PBKDF2 cheap in unit tests; production defaults are checked separately below.
@@ -238,6 +243,165 @@ describe('spicy crypto: content encryption (AES-256-GCM)', () => {
 		expect(new Uint8Array(await decrypted.arrayBuffer())).toEqual(plainBytes);
 		const wrongBlobKey = await importCek(generateCek());
 		await expectCryptoError(() => decryptToBlob(wrongBlobKey, cipherBytes, 'image/jpeg'), 'decrypt_failed');
+	});
+});
+
+describe('spicy crypto: chunked AES-256-GCM for large files (videos)', () => {
+	it('round-trips multi-chunk videos byte-for-byte with a fresh IV per chunk and versioned framing', async () => {
+		const key = await importCek(generateCek());
+		// 3 chunks of 64 bytes: 64 + 64 + 37 bytes.
+		const plain = bytes(165, 13);
+		const cipher = await encryptLargeBlob(key, bytesToBlob(plain, 'video/webm'), { chunkSize: 64 });
+		expect(cipher.type).toBe('application/octet-stream');
+		const cipherBytes = new Uint8Array(await cipher.arrayBuffer());
+		expect(Array.from(cipherBytes.subarray(0, 4))).toEqual(Array.from(SPICY_CHUNKED_MAGIC));
+		const dv = new DataView(cipherBytes.buffer);
+		expect(dv.getUint32(4, false)).toBe(64);
+		expect(dv.getUint32(8, false)).toBe(3);
+		// header (12) + 3 chunks × (12-byte IV + 16-byte tag) + 165 plaintext bytes.
+		expect(cipherBytes.length).toBe(SPICY_CHUNK_HEADER_BYTES + 165 + 3 * 28);
+		// Plaintext bytes must not appear in the ciphertext.
+		expect(Buffer.from(cipherBytes).includes(Buffer.from(plain.subarray(0, 32)))).toBe(false);
+		// Fresh IVs per chunk and for a second encryption of the same file.
+		const chunk1Start = SPICY_CHUNK_HEADER_BYTES;
+		const chunk2Start = chunk1Start + SPICY_IV_BYTES + 64 + 16;
+		expect(Array.from(cipherBytes.subarray(0, 12))).not.toEqual([0]);
+		expect(Array.from(cipherBytes.subarray(chunk1Start, chunk1Start + 12))).not.toEqual(
+			Array.from(cipherBytes.subarray(chunk2Start, chunk2Start + 12))
+		);
+		const again = new Uint8Array(
+			await (await encryptLargeBlob(key, bytesToBlob(plain, 'video/webm'), { chunkSize: 64 })).arrayBuffer()
+		);
+		expect(Array.from(again.subarray(chunk1Start, chunk1Start + 12))).not.toEqual(
+			Array.from(cipherBytes.subarray(chunk1Start, chunk1Start + 12))
+		);
+
+		const decrypted = await decryptLargeBlob(key, cipherBytes, 'video/webm');
+		expect(decrypted.type).toBe('video/webm');
+		expect(new Uint8Array(await decrypted.arrayBuffer())).toEqual(plain);
+		const decryptedMp4 = await decryptLargeBlob(key, cipherBytes, 'video/mp4');
+		expect(decryptedMp4.type).toBe('video/mp4');
+	});
+
+	it('uses 4 MiB chunks by default (two chunks for a 4 MiB + 123 byte file)', async () => {
+		const key = await importCek(generateCek());
+		const chunkSize = 4 * 1024 * 1024;
+		const plain = bytes(chunkSize + 123, 31);
+		const cipher = await encryptLargeBlob(key, bytesToBlob(plain, 'video/mp4'));
+		const cipherBytes = new Uint8Array(await cipher.arrayBuffer());
+		const dv = new DataView(cipherBytes.buffer);
+		expect(dv.getUint32(4, false)).toBe(chunkSize);
+		expect(dv.getUint32(8, false)).toBe(2);
+		expect(cipherBytes.length).toBe(SPICY_CHUNK_HEADER_BYTES + plain.length + 2 * 28);
+		const out = await decryptLargeBlob(key, cipherBytes, 'video/mp4');
+		const decrypted = new Uint8Array(await out.arrayBuffer());
+		expect(decrypted.length).toBe(plain.length);
+		expect(decrypted.subarray(0, 64)).toEqual(plain.subarray(0, 64));
+		expect(decrypted.subarray(chunkSize - 32, chunkSize + 32)).toEqual(plain.subarray(chunkSize - 32, chunkSize + 32));
+		expect(decrypted.subarray(-64)).toEqual(plain.subarray(-64));
+	});
+
+	it('handles exact chunk multiples and empty files', async () => {
+		const key = await importCek(generateCek());
+		for (const length of [0, 1, 64, 128, 192]) {
+			const plain = bytes(length, length + 5);
+			const cipher = await encryptLargeBlob(key, bytesToBlob(plain, 'video/mp4'), { chunkSize: 64 });
+			const cipherBytes = new Uint8Array(await cipher.arrayBuffer());
+			const expectedChunks = Math.max(1, Math.ceil(length / 64));
+			expect(new DataView(cipherBytes.buffer).getUint32(8, false)).toBe(expectedChunks);
+			expect(cipherBytes.length).toBe(SPICY_CHUNK_HEADER_BYTES + length + expectedChunks * 28);
+			const out = await decryptLargeBlob(key, cipherBytes, 'video/mp4');
+			expect(new Uint8Array(await out.arrayBuffer())).toEqual(plain);
+		}
+	});
+
+	it('rejects wrong keys, tampering, chunk reordering, truncation and trailing data', async () => {
+		const key = await importCek(generateCek());
+		const wrongKey = await importCek(generateCek());
+		const cipherBytes = new Uint8Array(
+			await (await encryptLargeBlob(key, bytesToBlob(bytes(165, 21), 'video/mp4'), { chunkSize: 64 })).arrayBuffer()
+		);
+		await expectCryptoError(() => decryptLargeBlob(wrongKey, cipherBytes, 'video/mp4'), 'decrypt_failed');
+
+		// Flip a ciphertext byte → authentication fails.
+		const tampered = new Uint8Array(cipherBytes);
+		tampered[tampered.length - 1] ^= 0x01;
+		await expectCryptoError(() => decryptLargeBlob(key, tampered, 'video/mp4'), 'decrypt_failed');
+
+		// Swap chunk 0 and chunk 1 (same length): each chunk is bound to its index via AAD.
+		const firstStart = SPICY_CHUNK_HEADER_BYTES;
+		const firstLen = SPICY_IV_BYTES + 64 + 16;
+		const secondStart = firstStart + firstLen;
+		const secondLen = SPICY_IV_BYTES + 64 + 16;
+		const swapped = new Uint8Array(cipherBytes);
+		swapped.set(cipherBytes.subarray(secondStart, secondStart + secondLen), firstStart);
+		swapped.set(cipherBytes.subarray(firstStart, firstStart + firstLen), secondStart);
+		await expectCryptoError(() => decryptLargeBlob(key, swapped, 'video/mp4'), 'decrypt_failed');
+
+		// Truncated chunk data (last chunk cut) → decrypt/invalid failure, never partial success.
+		await expectCryptoError(() => decryptLargeBlob(key, cipherBytes.subarray(0, cipherBytes.length - 1), 'video/mp4'), 'decrypt_failed');
+		// Dropping the whole last chunk leaves trailing framing inconsistent → invalid_data.
+		const firstTwoChunks = cipherBytes.subarray(0, secondStart + secondLen);
+		await expectCryptoError(() => decryptLargeBlob(key, firstTwoChunks, 'video/mp4'), 'invalid_data');
+		// Trailing bytes that would push the last chunk past the configured chunk size are invalid
+		// framing (a few extra bytes fail GCM authentication as decrypt_failed instead).
+		const withExtra = new Uint8Array(cipherBytes.length + 28);
+		withExtra.set(cipherBytes);
+		await expectCryptoError(() => decryptLargeBlob(key, withExtra, 'video/mp4'), 'invalid_data');
+		const withOneExtra = new Uint8Array(cipherBytes.length + 1);
+		withOneExtra.set(cipherBytes);
+		await expectCryptoError(() => decryptLargeBlob(key, withOneExtra, 'video/mp4'), 'decrypt_failed');
+
+		// Bad magic / header / sizes.
+		const badMagic = new Uint8Array(cipherBytes);
+		badMagic[0] = 0x00;
+		await expectCryptoError(() => decryptLargeBlob(key, badMagic, 'video/mp4'), 'invalid_data');
+		const badChunkSize = new Uint8Array(cipherBytes);
+		new DataView(badChunkSize.buffer).setUint32(4, 0, false);
+		await expectCryptoError(() => decryptLargeBlob(key, badChunkSize, 'video/mp4'), 'invalid_data');
+		const badChunkCount = new Uint8Array(cipherBytes);
+		new DataView(badChunkCount.buffer).setUint32(8, 0, false);
+		await expectCryptoError(() => decryptLargeBlob(key, badChunkCount, 'video/mp4'), 'invalid_data');
+		await expectCryptoError(() => decryptLargeBlob(key, new Uint8Array(4), 'video/mp4'), 'invalid_data');
+		// Single-shot ciphertext is not valid chunked ciphertext, and vice versa.
+		const single = await encryptRaw(key, bytes(50, 3));
+		await expectCryptoError(() => decryptLargeBlob(key, single, 'video/mp4'), 'invalid_data');
+	});
+
+	it('normalises decrypted Spicy metadata (old photos, new photos, videos)', () => {
+		expect(normalizeSpicyMeta({ caption: 'old', width: 10, height: 20 })).toEqual({
+			v: 1,
+			caption: 'old',
+			width: 10,
+			height: 20,
+			kind: 'image'
+		});
+		expect(normalizeSpicyMeta({ caption: 'new', width: 10, height: 20, kind: 'image' })).toMatchObject({
+			kind: 'image'
+		});
+		expect(
+			normalizeSpicyMeta({
+				caption: 'clip',
+				width: 320,
+				height: 180,
+				kind: 'video',
+				mime: 'video/webm',
+				durationSec: 1.5
+			})
+		).toEqual({
+			v: 1,
+			caption: 'clip',
+			width: 320,
+			height: 180,
+			kind: 'video',
+			mime: 'video/webm',
+			durationSec: 1.5
+		});
+		// Unknown MIME types fall back to video/mp4; bad durations become null; garbage is harmless.
+		expect(
+			normalizeSpicyMeta({ caption: 'x', width: 1, height: 2, kind: 'video', mime: 'text/html', durationSec: -1 })
+		).toMatchObject({ kind: 'video', mime: 'video/mp4', durationSec: null });
+		expect(normalizeSpicyMeta(null)).toEqual({ v: 1, caption: '', width: 0, height: 0, kind: 'image' });
 	});
 });
 

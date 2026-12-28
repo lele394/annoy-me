@@ -4,6 +4,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { config } from '../src/lib/server/config.ts';
 import { db } from '../src/lib/server/db/index.ts';
 import { ApiError } from '../src/lib/server/http.ts';
+import { LIMITS } from '../src/lib/shared/constants.ts';
 import { SpicyRatingPatchSchema } from '../src/lib/shared/schemas.ts';
 import { authFor, makeDevice, seedPair } from './helpers.ts';
 import type { AuthContext } from '../src/lib/server/services/auth.ts';
@@ -145,7 +146,8 @@ describe('spicy encrypted pictures', () => {
 			addedBy: 'owner',
 			fullBytes: 512,
 			thumbBytes: 96,
-			metaBytes: 48
+			metaBytes: 48,
+			storageBytes: 512 + 96 + 48
 		});
 		expect(Date.parse(created.createdAt)).toBeGreaterThan(0);
 		// Public listing contains no content, caption or wrapped key.
@@ -193,10 +195,12 @@ describe('spicy encrypted pictures', () => {
 			400,
 			'validation_error'
 		);
+		// The server accepts video-sized ciphertext (it cannot tell photos from videos), and rejects
+		// anything above the video-sized hard cap.
 		await expectApiErrorAsync(
 			() =>
 				spicy.createSpicyItem(owner, {
-					full: fakeCipher(8 * 1024 * 1024 + 1),
+					full: fakeCipher(LIMITS.spicyMaxFullPartBytes + 1),
 					thumb: fakeCipher(64),
 					meta: fakeCipher(64)
 				}),
@@ -226,6 +230,16 @@ describe('spicy encrypted pictures', () => {
 		// Nothing was stored by the rejected uploads.
 		expect(spicy.listSpicyItems().items).toEqual([]);
 		expect(fileCount(config.spicyDir)).toBe(0);
+
+		// A video-sized full part (above the 8 MB photo limit) is accepted and stored as opaque
+		// ciphertext, with its whole footprint reported.
+		const large = await spicy.createSpicyItem(owner, {
+			full: fakeCipher(9 * 1024 * 1024, 7),
+			thumb: fakeCipher(64, 8),
+			meta: fakeCipher(64, 9)
+		});
+		expect(large.fullBytes).toBe(9 * 1024 * 1024);
+		expect(large.storageBytes).toBe(9 * 1024 * 1024 + 128);
 	});
 
 	it('lists newest first with keyset pagination and lets either person delete (files included)', async () => {

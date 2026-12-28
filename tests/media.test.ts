@@ -157,12 +157,14 @@ describe('voice recordings', () => {
 			height: 0,
 			durationMs: 4200,
 			sizeBytes: fakeAudio('webm', 64).length,
+			storageBytes: fakeAudio('webm', 64).length,
 			fullUrl: `/api/v1/media/${created.id}`,
 			originalUrl: `/api/v1/media/${created.id}?variant=original`
 		});
 		const row = media.getMediaRow(created.id)!;
 		expect(row.mime).toBe('audio/webm');
 		expect(row.duration_ms).toBe(4200);
+		expect(row.thumb_size_bytes).toBe(0);
 		const fullPath = media.mediaFilePath(row, 'full');
 		const thumbPath = media.mediaFilePath(row, 'thumb');
 		expect(fullPath.endsWith('-full.webm')).toBe(true);
@@ -236,6 +238,19 @@ describe('createMediaFromUpload', () => {
 
 		// Thumbnails are much smaller than the stored JPEG.
 		expect(fs.statSync(thumbPath).size).toBeLessThan(fs.statSync(fullPath).size);
+		// Whole stored footprint = stored JPEG + WebP thumbnail (thumb size persisted on the row).
+		const thumbBytes = fs.statSync(thumbPath).size;
+		expect(row.thumb_size_bytes).toBe(thumbBytes);
+		expect(created.sizeBytes).toBe(fs.statSync(fullPath).size);
+		expect(created.storageBytes).toBe(created.sizeBytes + thumbBytes);
+		expect(media.getMediaApi(created.id)?.storageBytes).toBe(created.sizeBytes + thumbBytes);
+
+		// Legacy rows without a recorded thumb size get it lazily from disk.
+		const { db } = await import('../src/lib/server/db/index.ts');
+		db().prepare('UPDATE media SET thumb_size_bytes = NULL WHERE id = ?').run(created.id);
+		const legacy = media.getMediaApi(created.id);
+		expect(legacy?.storageBytes).toBe(created.sizeBytes + thumbBytes);
+		expect(media.getMediaRow(created.id)?.thumb_size_bytes).toBe(thumbBytes);
 
 		await media.deleteMediaRowAndFiles(row);
 	});
@@ -434,6 +449,7 @@ describe('createVideoMediaFromUpload (trip videos)', () => {
 		expect(created.width).toBe(1280);
 		expect(created.height).toBe(720);
 		expect(created.sizeBytes).toBe(video.length);
+		expect(created.storageBytes).toBe(video.length + fs.statSync(media.mediaFilePath(media.getMediaRow(created.id)!, 'thumb')).size);
 
 		const row = media.getMediaRow(created.id)!;
 		expect(row.mime).toBe('video/mp4');

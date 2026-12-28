@@ -11,7 +11,7 @@
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { update } from '#lib/client/update.svelte.ts';
-	import { formatClock, formatDateTime, timeAgo } from '#lib/client/format.ts';
+	import { formatBytes, formatClock, formatDateTime, timeAgo } from '#lib/client/format.ts';
 	import {
 		ACCENT_PRESETS,
 		DEFAULT_ACCENTS,
@@ -35,6 +35,8 @@
 		Role,
 		SharingSettings,
 		StatusResponse,
+		StorageUsage,
+		StorageUsageResponse,
 		TripPhotoOrder,
 		VersionResponse
 	} from '#lib/shared/types.ts';
@@ -95,6 +97,50 @@
 	let resetConfirm = $state('');
 	let resetting = $state(false);
 	let resetError = $state<string | null>(null);
+
+	// ---- server data-folder size (cached scan; Recompute asks the server to scan again)
+	let storageUsage = $state<StorageUsage | null>(null);
+	let storageLoading = $state(true);
+	let storageRecomputing = $state(false);
+	let storageError = $state<string | null>(null);
+
+	async function loadStorageUsage() {
+		if (navigator.onLine === false || session.readOnly) {
+			storageLoading = false;
+			storageError = "You're offline — storage size needs a connection.";
+			return;
+		}
+		try {
+			const res = await api.get<StorageUsageResponse>('/api/v1/storage/usage');
+			storageUsage = res.usage;
+			storageError = null;
+		} catch (err) {
+			storageError = errorMessage(err, "Couldn't load the storage size.");
+		} finally {
+			storageLoading = false;
+		}
+	}
+
+	async function recomputeStorage() {
+		if (storageRecomputing) return;
+		if (navigator.onLine === false || session.readOnly) {
+			toasts.show("You're offline — storage size needs a connection.", 'error');
+			return;
+		}
+		storageRecomputing = true;
+		storageError = null;
+		try {
+			const res = await api.post<StorageUsageResponse>('/api/v1/storage/usage/recompute');
+			storageUsage = res.usage;
+			toasts.show('Storage size updated', 'success');
+		} catch (err) {
+			const message = errorMessage(err, "Couldn't recompute the storage size.");
+			storageError = message;
+			toasts.show(message, 'error');
+		} finally {
+			storageRecomputing = false;
+		}
+	}
 
 	// ---- version: this app's build vs the server's running build vs the repo checkout
 	// `APP_BUILD` is baked into this page's bundle when it was built; `/api/v1/version` reports
@@ -166,6 +212,7 @@
 		accentInput = resolveAccentColor(myRole, me?.user.accentColor);
 		const ticker = window.setInterval(() => (nowMs = Date.now()), 20_000);
 		void load(true);
+		void loadStorageUsage();
 		void loadVersion();
 		const versionPoller = createVisiblePoller(() => void loadVersion(), 20_000);
 		versionPoller.start();
@@ -1032,11 +1079,62 @@
 			<h2 id="data-heading" class="font-display text-[19px]">Data &amp; backups</h2>
 			<Icon name="shield" size={19} class="text-[var(--ink-soft)]" />
 		</div>
+		<!-- Server data-folder size: cached scan + Recompute button -->
+		<div class="border-b-2 border-dashed border-[var(--hairline)] px-4 py-3.5" data-storage-usage>
+			<div class="flex items-start gap-3">
+				<span
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+					aria-hidden="true"
+				>
+					<Icon name="database" size={19} />
+				</span>
+				<div class="min-w-0 flex-1">
+					<p class="eyebrow text-[10px]">Server storage · data folder</p>
+					{#if storageUsage}
+						<p class="font-display text-[20px] leading-tight">{formatBytes(storageUsage.totalBytes)}</p>
+						<p class="text-xs leading-snug text-[var(--ink-soft)]">
+							Computed {timeAgo(storageUsage.computedAt, nowMs)} · {formatDateTime(storageUsage.computedAt)}
+						</p>
+					{:else if storageLoading}
+						<div class="skeleton mt-1 h-6 w-28"></div>
+						<div class="skeleton mt-1.5 h-3 w-44"></div>
+					{:else if storageError}
+						<p class="text-sm leading-snug text-[var(--ink-soft)]">{storageError}</p>
+					{:else}
+						<p class="text-sm leading-snug text-[var(--ink-soft)]">Not computed yet.</p>
+					{/if}
+				</div>
+				<button
+					type="button"
+					class="btn btn-sm shrink-0"
+					disabled={storageRecomputing || storageLoading}
+					onclick={() => void recomputeStorage()}
+				>
+					<Icon name="refresh" size={15} />
+					{storageRecomputing ? 'Computing…' : storageUsage ? 'Recompute' : 'Compute size'}
+				</button>
+			</div>
+			{#if storageUsage}
+				<div class="mt-3 flex flex-wrap gap-1.5" aria-label="Storage breakdown">
+					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Uploads {formatBytes(storageUsage.uploadsBytes)}</span>
+					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Spicy {formatBytes(storageUsage.spicyBytes)}</span>
+					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Cache {formatBytes(storageUsage.cacheBytes)}</span>
+					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Database {formatBytes(storageUsage.databaseBytes)}</span>
+					{#if storageUsage.otherBytes > 0}
+						<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Other {formatBytes(storageUsage.otherBytes)}</span>
+					{/if}
+				</div>
+				<p class="mt-2 text-[11px] leading-relaxed text-[var(--ink-soft)]">
+					Sums every file in the server's data folder: uploads &amp; thumbnails, Spicy ciphertext, picture caches and
+					database files. Tap Recompute after adding or deleting things.
+				</p>
+			{/if}
+		</div>
 		<ul class="space-y-2 px-4 py-3.5 text-sm leading-relaxed text-[var(--ink-soft)]">
 			<li>• Location spots are auto-deleted after the retention window (30 days by default).</li>
-			<li>• Pictures and messages stay until either of you deletes them.</li>
+			<li>• Photos, videos, voice messages and notes stay until either of you deletes them.</li>
 			<li>• Backups run on the server with <code class="rounded bg-[var(--sunken)] px-1 font-mono text-[12px]">npm run backup</code>. Deleted data can linger in old backups (up to ~4 weeks), so keep backups somewhere you trust.</li>
-			<li>• Everything lives on your server: one SQLite file plus the uploads folder.</li>
+			<li>• Everything lives on your server: one SQLite file plus the data folder (uploads, Spicy ciphertext, caches).</li>
 		</ul>
 		{#if isOwner}
 			<div class="border-t-2 border-dashed border-[var(--hairline)] px-4 py-3.5">

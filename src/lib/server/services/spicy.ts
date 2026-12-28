@@ -25,9 +25,12 @@ import type {
 import type { AuthContext } from './auth';
 import { enqueueSpicyPush } from './push';
 
-// The server treats everything here as opaque ciphertext. It never sniffs, decodes, normalises or
-// logs Spicy content. New pictures and notes enqueue a content-free doorbell push ("Something
-// spicy happened 🔥") for the other person, unless they turned Spicy notifications off.
+// The server treats everything here as opaque ciphertext (photos, videos, posters, metadata and
+// notes). It never sniffs, decodes, normalises or logs Spicy content. The server cannot tell a
+// photo from a video; the encrypted full part may be up to spicyMaxFullPartBytes (video-sized) and
+// the client keeps photos within spicyMaxFullBytes. New items and notes enqueue a content-free
+// doorbell push ("Something spicy happened 🔥") for the other person, unless they turned Spicy
+// notifications off.
 
 const ITEM_ID_RE = /^spi_[A-Za-z0-9_-]{8,64}$/;
 const NOTE_ID_RE = /^spn_[A-Za-z0-9_-]{8,64}$/;
@@ -176,7 +179,7 @@ export function setSpicyKey(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Encrypted pictures
+// Encrypted timeline items (photos and videos)
 // ---------------------------------------------------------------------------------------------
 
 /** Like timestamp column for a role (same per-person naming as messages / trip images). */
@@ -210,6 +213,7 @@ function itemRowToApi(row: SpicyItemRow, viewerRole: Role = 'owner'): SpicyItem 
 		fullBytes: row.full_bytes,
 		thumbBytes: row.thumb_bytes,
 		metaBytes: row.meta_bytes,
+		storageBytes: row.full_bytes + row.thumb_bytes + row.meta_bytes,
 		favorite: viewerRole === 'owner' ? likes.owner : likes.partner,
 		likes,
 		rating: itemRating(row)
@@ -244,14 +248,17 @@ async function removeItemFiles(id: string): Promise<void> {
 }
 
 /**
- * Store one encrypted picture (`full`, `thumb`, `meta` are ciphertext buffers produced on the
- * device). The bytes are written to DATA_DIR/spicy untouched — no sniffing, resizing or decoding.
+ * Store one encrypted timeline item — a photo or a video (`full`, `thumb`, `meta` are ciphertext
+ * buffers produced on the device). The bytes are written to DATA_DIR/spicy untouched — no
+ * sniffing, resizing or decoding. The server cannot distinguish photos from videos, so the full
+ * part accepts the video-sized ciphertext cap (the client enforces 8 MB for photos, 60 MB for
+ * videos); `thumb` is the encrypted thumbnail/poster and `meta` the encrypted JSON metadata.
  */
 export async function createSpicyItem(
 	auth: AuthContext,
 	parts: { full: Buffer; thumb: Buffer; meta: Buffer }
 ): Promise<SpicyItem> {
-	ensureCipherSize(parts.full, SPICY_MIN_CIPHER_BYTES, LIMITS.spicyMaxFullBytes, 'full');
+	ensureCipherSize(parts.full, SPICY_MIN_CIPHER_BYTES, LIMITS.spicyMaxFullPartBytes, 'full');
 	ensureCipherSize(parts.thumb, SPICY_MIN_CIPHER_BYTES, LIMITS.spicyMaxThumbBytes, 'thumb');
 	ensureCipherSize(parts.meta, SPICY_MIN_CIPHER_BYTES, LIMITS.spicyMaxMetaBytes, 'meta');
 	const id = newId('spi', 16);
@@ -274,7 +281,7 @@ export async function createSpicyItem(
 		throw err;
 	}
 	const row = db().prepare(`${SELECT_ITEM} WHERE i.id = ?`).get(id) as SpicyItemRow | undefined;
-	if (!row) throw new ApiError(500, 'internal_error', 'Could not save the Spicy picture.');
+	if (!row) throw new ApiError(500, 'internal_error', 'Could not save the Spicy item.');
 	return itemRowToApi(row, auth.user.role);
 }
 
@@ -410,7 +417,7 @@ export function getSpicyItem(id: string, viewerRole: Role = 'owner'): SpicyItem 
 	return row ? itemRowToApi(row, viewerRole) : null;
 }
 
-/** Read one ciphertext part (`full`, `thumb` or `meta`) of an item. Throws 404 when missing. */
+/** Read one ciphertext part (`full`, `thumb` or `meta`) of an item (photo or video ciphertext). Throws 404 when missing. */
 export async function readSpicyItemPart(
 	id: string,
 	part: SpicyItemPart
@@ -426,7 +433,7 @@ export async function readSpicyItemPart(
 	return { item, data };
 }
 
-/** Delete an encrypted picture (either person can) — removes the row and all three ciphertext files. */
+/** Delete an encrypted photo or video (either person can) — removes the row and all three ciphertext files. */
 export async function deleteSpicyItem(id: string): Promise<void> {
 	if (!ITEM_ID_RE.test(id)) throw new ApiError(404, 'not_found', 'Spicy item not found.');
 	const result = db().prepare('DELETE FROM spicy_items WHERE id = ?').run(id);

@@ -31,6 +31,7 @@
 	import LikeSummary from '#lib/components/LikeSummary.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
+	import StorageFootprint from '#lib/components/StorageFootprint.svelte';
 	import Switch from '#lib/components/Switch.svelte';
 	import TripMap from '#lib/components/TripMap.svelte';
 	import { likesAriaSuffix } from '#lib/shared/likes.ts';
@@ -1114,6 +1115,14 @@
 					</button>
 				</div>
 			{/if}
+
+			<StorageFootprint
+				totalBytes={viewer.media.storageBytes}
+				fullLabel={isVideo(viewer) ? 'Video' : 'Photo'}
+				fullBytes={viewer.media.sizeBytes}
+				thumbLabel={isVideo(viewer) ? 'Poster' : 'Thumbnail'}
+				thumbBytes={Math.max(0, viewer.media.storageBytes - viewer.media.sizeBytes)}
+			/>
 		</div>
 	{/if}
 </Sheet>

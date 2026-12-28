@@ -27,9 +27,34 @@ interface MediaRow {
 	storage_key: string;
 	created_at: number;
 	duration_ms: number | null;
+	/** Stored thumbnail/poster size; NULL on legacy rows (filled lazily from disk). */
+	thumb_size_bytes: number | null;
+}
+
+/**
+ * Stored thumbnail/poster size. New rows store it at upload time; legacy rows get it from the
+ * file on disk once and are updated in place (voice rows have no thumbnail → 0).
+ */
+function thumbSizeBytes(row: MediaRow): number {
+	if (row.thumb_size_bytes !== null && row.thumb_size_bytes !== undefined) return row.thumb_size_bytes;
+	let bytes = 0;
+	try {
+		bytes = fs.statSync(storagePaths(row.storage_key, row.mime).thumb).size;
+	} catch {
+		bytes = 0;
+	}
+	try {
+		db()
+			.prepare('UPDATE media SET thumb_size_bytes = ? WHERE id = ? AND thumb_size_bytes IS NULL')
+			.run(bytes, row.id);
+	} catch {
+		// best effort — the response still carries the measured size
+	}
+	return bytes;
 }
 
 function mediaToApi(row: MediaRow): MessageMedia {
+	const thumbBytes = thumbSizeBytes(row);
 	return {
 		id: row.id,
 		width: row.width,
@@ -39,7 +64,9 @@ function mediaToApi(row: MediaRow): MessageMedia {
 		thumbUrl: `/api/v1/media/${row.id}?variant=thumb`,
 		fullUrl: `/api/v1/media/${row.id}`,
 		originalUrl: `/api/v1/media/${row.id}?variant=original`,
-		durationMs: row.duration_ms ?? null
+		durationMs: row.duration_ms ?? null,
+		// Whole upload footprint on the server: full file + thumbnail/poster.
+		storageBytes: row.size_bytes + thumbBytes
 	};
 }
 
@@ -305,7 +332,8 @@ export async function createMediaFromUpload(
 		sha256,
 		storage_key: storageKey,
 		created_at: Date.now(),
-		duration_ms: null
+		duration_ms: null,
+		thumb_size_bytes: thumb.data.length
 	};
 	// Another upload of the same picture may have finished while this one was being encoded.
 	const raced = findDuplicateImage(sha256);
@@ -319,8 +347,8 @@ export async function createMediaFromUpload(
 	try {
 		db()
 			.prepare(
-				`INSERT INTO media (id, sender_id, mime, width, height, size_bytes, sha256, storage_key, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+				`INSERT INTO media (id, sender_id, mime, width, height, size_bytes, sha256, storage_key, created_at, thumb_size_bytes)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 			)
 			.run(
 				row.id,
@@ -331,7 +359,8 @@ export async function createMediaFromUpload(
 				row.size_bytes,
 				row.sha256,
 				row.storage_key,
-				row.created_at
+				row.created_at,
+				row.thumb_size_bytes
 			);
 	} catch (err) {
 		await fsp.rm(paths.full, { force: true }).catch(() => {});
@@ -403,13 +432,14 @@ export async function createVideoMediaFromUpload(
 		sha256: sha256hexBytes(video),
 		storage_key: storageKey,
 		created_at: Date.now(),
-		duration_ms: null
+		duration_ms: null,
+		thumb_size_bytes: thumb.data.length
 	};
 	try {
 		db()
 			.prepare(
-				`INSERT INTO media (id, sender_id, mime, width, height, size_bytes, sha256, storage_key, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+				`INSERT INTO media (id, sender_id, mime, width, height, size_bytes, sha256, storage_key, created_at, thumb_size_bytes)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 			)
 			.run(
 				row.id,
@@ -420,7 +450,8 @@ export async function createVideoMediaFromUpload(
 				row.size_bytes,
 				row.sha256,
 				row.storage_key,
-				row.created_at
+				row.created_at,
+				row.thumb_size_bytes
 			);
 	} catch (err) {
 		await fsp.rm(paths.full, { force: true }).catch(() => {});
@@ -478,13 +509,14 @@ export async function createVoiceMediaFromUpload(
 		sha256: sha256hexBytes(buffer),
 		storage_key: storageKey,
 		created_at: Date.now(),
-		duration_ms: duration
+		duration_ms: duration,
+		thumb_size_bytes: 0
 	};
 	try {
 		db()
 			.prepare(
-				`INSERT INTO media (id, sender_id, mime, width, height, size_bytes, sha256, storage_key, created_at, duration_ms)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+				`INSERT INTO media (id, sender_id, mime, width, height, size_bytes, sha256, storage_key, created_at, duration_ms, thumb_size_bytes)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 			)
 			.run(
 				row.id,
@@ -496,7 +528,8 @@ export async function createVoiceMediaFromUpload(
 				row.sha256,
 				row.storage_key,
 				row.created_at,
-				row.duration_ms
+				row.duration_ms,
+				row.thumb_size_bytes
 			);
 	} catch (err) {
 		await fsp.rm(paths.full, { force: true }).catch(() => {});

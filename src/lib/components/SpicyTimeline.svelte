@@ -1,9 +1,10 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api.ts';
-	import { formatClock, dayLabel } from '#lib/client/format.ts';
+	import { formatClock, dayLabel, formatDurationMs } from '#lib/client/format.ts';
+	import { isVideoFile } from '#lib/client/images.ts';
 	import { session } from '#lib/client/session.svelte.ts';
-	import { prepareSpicyImage } from '#lib/client/spicy-images.ts';
+	import { prepareSpicyImage, prepareSpicyVideo } from '#lib/client/spicy-images.ts';
 	import { spicy } from '#lib/client/spicy.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
@@ -17,13 +18,17 @@
 		type LikeFilterState
 	} from '#lib/shared/likes.ts';
 	import { ratingColor } from '#lib/shared/rating-color.ts';
+	import { normalizeSpicyMeta } from '#lib/shared/spicy-meta.ts';
 	import {
 		bytesToBlob,
+		decryptLargeBlob,
 		decryptRaw,
 		decryptString,
 		encryptBlob,
+		encryptLargeBlob,
 		encryptString
 	} from '#lib/shared/spicy-crypto.ts';
+	import { videoExtension } from '#lib/shared/media.ts';
 	import type {
 		Role,
 		SpicyImageMeta,
@@ -35,11 +40,14 @@
 	import LikeSummary from './LikeSummary.svelte';
 	import Pip from './Pip.svelte';
 	import Sheet from './Sheet.svelte';
+	import StorageFootprint from './StorageFootprint.svelte';
 
-	// The Spicy Timeline: encrypted pictures listed newest first, grouped by day like History.
-	// Ciphertext is fetched from /api/v1/spicy/items/{id}/{thumb|meta|full} and decrypted in memory
-	// with the unlocked content key; decrypted blobs are shown through blob: URLs that are revoked
-	// when this component unmounts (which happens on lock / leaving the section).
+	// The Spicy Timeline: encrypted photos and videos listed newest first, grouped by day like
+	// History. Ciphertext is fetched from /api/v1/spicy/items/{id}/{thumb|meta|full} and decrypted
+	// in memory with the unlocked content key; decrypted blobs are shown through blob: URLs that
+	// are revoked when this component unmounts / the detail closes (unmount happens on lock or
+	// leaving the section). Video payloads use chunked AES-GCM (`encryptLargeBlob` /
+	// `decryptLargeBlob`) and their encrypted metadata says kind: 'video' + the playable MIME.
 
 	const MAX_BATCH = 12;
 
@@ -150,10 +158,10 @@
 				decodeErrors = {};
 				hasMore = false;
 				nextCursor = null;
-				itemsError = errorMessage(err, "Couldn't load Spicy pictures.");
+				itemsError = errorMessage(err, "Couldn't load Spicy items.");
 				itemsLoaded = true;
 			} else {
-				toasts.show(errorMessage(err, "Couldn't load older pictures."), 'error');
+				toasts.show(errorMessage(err, "Couldn't load older items."), 'error');
 			}
 		} finally {
 			if (token === loadToken) itemsLoading = false;
@@ -168,7 +176,7 @@
 		void loadItems(true);
 	}
 
-	/** Clear both like filter buttons (back to all Spicy photos). */
+	/** Clear both like filter buttons (back to all Spicy items). */
 	function clearLikeFilters(): void {
 		if (itemsLoading) return;
 		likeByYou = false;
@@ -195,18 +203,11 @@
 						fetchCipher(`/api/v1/spicy/items/${item.id}/meta`)
 					]);
 					if (stale()) return;
-					// Metadata first (caption, original dimensions) — small JSON inside ciphertext.
+					// Metadata first (caption, dimensions, and photo-vs-video + MIME for videos) — small
+					// JSON inside ciphertext. Older photos simply have no kind and normalise to 'image'.
 					try {
-						const parsed = JSON.parse(await decryptString(key, metaCipher)) as Partial<SpicyImageMeta>;
-						metas = {
-							...metas,
-							[item.id]: {
-								v: 1,
-								caption: typeof parsed.caption === 'string' ? parsed.caption : '',
-								width: typeof parsed.width === 'number' ? parsed.width : 0,
-								height: typeof parsed.height === 'number' ? parsed.height : 0
-							}
-						};
+						const parsed = JSON.parse(await decryptString(key, metaCipher)) as unknown;
+						metas = { ...metas, [item.id]: normalizeSpicyMeta(parsed) };
 					} catch {
 						metaFailed = { ...metaFailed, [item.id]: true };
 					}
@@ -229,10 +230,15 @@
 		return `${dayLabel(iso, nowMs)} · ${formatClock(iso)}`;
 	}
 
+	function isVideoItem(item: SpicyItem): boolean {
+		return metas[item.id]?.kind === 'video';
+	}
+
 	function tileAria(item: SpicyItem): string {
 		const who = item.addedBy === myRole ? 'you' : otherName;
+		const kind = isVideoItem(item) ? 'video' : 'photo';
 		const ratingSuffix = item.rating !== null ? ` · rated ${item.rating}/5` : '';
-		return `Spicy photo from ${who}, ${itemWhen(item.createdAt)}${decodeErrors[item.id] ? ", couldn't decrypt" : ''}${ratingSuffix}${likesAriaSuffix(item.likes, myRole, otherName)}`;
+		return `Spicy ${kind} from ${who}, ${itemWhen(item.createdAt)}${decodeErrors[item.id] ? ", couldn't decrypt" : ''}${ratingSuffix}${likesAriaSuffix(item.likes, myRole, otherName)}`;
 	}
 
 	// ---- spiciness rating (0–5, whole steps): only the person who did NOT add the picture can rate
@@ -322,12 +328,14 @@
 		}
 	}
 
-	// ---- detail sheet (decrypts the full picture on demand)
+	// ---- detail sheet (decrypts the full photo/video on demand)
 	let detail = $state<SpicyItem | null>(null);
 	let detailUrl = $state<string | null>(null);
 	let detailLoading = $state(false);
 	let detailError = $state<string | null>(null);
 	let deleting = $state(false);
+	let detailMeta = $derived(detail ? metas[detail.id] : undefined);
+	let detailVideo = $derived(detailMeta?.kind === 'video');
 
 	async function loadDetail(item: SpicyItem): Promise<void> {
 		detailError = null;
@@ -336,15 +344,41 @@
 			revokeUrl(detailUrl);
 			detailUrl = null;
 		}
+		const current = () => !disposed && detail?.id === item.id && spicy.unlocked;
 		try {
 			const key = requireKey();
+			// Make sure the metadata is decrypted (it says photo vs video and the video MIME).
+			let meta: SpicyImageMeta | undefined = metas[item.id];
+			if (!meta || metaFailed[item.id]) {
+				try {
+					const metaCipher = await fetchCipher(`/api/v1/spicy/items/${item.id}/meta`);
+					if (!current()) return;
+					meta = normalizeSpicyMeta(JSON.parse(await decryptString(key, metaCipher)));
+					metas = { ...metas, [item.id]: meta };
+					if (metaFailed[item.id]) {
+						const next = { ...metaFailed };
+						delete next[item.id];
+						metaFailed = next;
+					}
+				} catch {
+					meta = undefined;
+				}
+			}
+			if (!current()) return;
 			const cipher = await fetchCipher(`/api/v1/spicy/items/${item.id}/full`);
-			if (disposed || detail?.id !== item.id || !spicy.unlocked) return;
-			const plain = await decryptRaw(key, cipher);
-			if (disposed || detail?.id !== item.id || !spicy.unlocked) return;
-			detailUrl = trackUrl(URL.createObjectURL(bytesToBlob(plain, 'image/jpeg')));
+			if (!current()) return;
+			let blob: Blob;
+			if (meta?.kind === 'video') {
+				// Videos are chunked AES-GCM; decrypt into a video/* Blob for the <video> element.
+				blob = await decryptLargeBlob(key, cipher, meta.mime || 'video/mp4');
+			} else {
+				// Photos are single-shot AES-GCM (IV || ciphertext + tag) decoded as JPEG.
+				blob = bytesToBlob(await decryptRaw(key, cipher), 'image/jpeg');
+			}
+			if (!current()) return;
+			detailUrl = trackUrl(URL.createObjectURL(blob));
 		} catch {
-			if (!disposed && detail?.id === item.id) detailError = "Couldn't decrypt this picture.";
+			if (!disposed && detail?.id === item.id) detailError = "Couldn't decrypt this Spicy item.";
 		} finally {
 			if (detail?.id === item.id) detailLoading = false;
 		}
@@ -376,7 +410,8 @@
 	async function deleteDetail(): Promise<void> {
 		const item = detail;
 		if (!item || deleting) return;
-		if (!window.confirm('Delete this Spicy photo for both of you? This cannot be undone.')) return;
+		const noun = detailVideo ? 'video' : 'photo';
+		if (!window.confirm(`Delete this Spicy ${noun} for both of you? This cannot be undone.`)) return;
 		deleting = true;
 		try {
 			await api.del(`/api/v1/spicy/items/${item.id}`);
@@ -397,7 +432,7 @@
 			closeDetailNow();
 			toasts.show('Deleted');
 		} catch (err) {
-			toasts.show(errorMessage(err, "Couldn't delete that photo."), 'error');
+			toasts.show(errorMessage(err, `Couldn't delete that ${detailVideo ? 'video' : 'photo'}.`), 'error');
 		} finally {
 			deleting = false;
 		}
@@ -417,10 +452,12 @@
 	interface PendingFile {
 		file: File;
 		previewUrl: string;
+		video: boolean;
 	}
 	let addOpen = $state(false);
 	let addFileInput = $state<HTMLInputElement | undefined>(undefined);
 	let addCameraInput = $state<HTMLInputElement | undefined>(undefined);
+	let addRecordInput = $state<HTMLInputElement | undefined>(undefined);
 	let pending = $state<PendingFile[]>([]);
 	let caption = $state('');
 	let adding = $state(false);
@@ -466,13 +503,24 @@
 	function addPickedFiles(incoming: File[]): void {
 		if (incoming.length === 0) return;
 		addError = null;
+		const maxVideoMb = Math.round(LIMITS.spicyMaxVideoBytes / (1024 * 1024));
+		const tooLargeVideo = incoming.some(
+			(file) => isVideoFile(file) && file.size > LIMITS.spicyMaxVideoBytes
+		);
+		// Oversized videos are skipped (they never reach encryption/upload); other files continue.
+		const usable = incoming.filter(
+			(file) => !(isVideoFile(file) && (file.size <= 0 || file.size > LIMITS.spicyMaxVideoBytes))
+		);
 		const room = MAX_BATCH - pending.length;
-		const accepted = incoming.slice(0, Math.max(0, room));
-		if (incoming.length > accepted.length) {
-			addError = `You can add up to ${MAX_BATCH} photos at a time.`;
+		const accepted = usable.slice(0, Math.max(0, room));
+		if (tooLargeVideo) {
+			addError = `That video is too large — Spicy videos can be up to ${maxVideoMb} MB.`;
+		} else if (incoming.length > accepted.length) {
+			addError = `You can add up to ${MAX_BATCH} photos or videos at a time.`;
 		}
 		const next: PendingFile[] = accepted.map((file) => ({
 			file,
+			video: isVideoFile(file),
 			previewUrl: trackPendingPreview(URL.createObjectURL(file))
 		}));
 		pending = [...pending, ...next];
@@ -507,18 +555,54 @@
 				const current = pending[0];
 				const total = added + pending.length;
 				addProgress = `Encrypting ${added + 1} of ${total}…`;
-				const prepared = await prepareSpicyImage(current.file);
-				const meta: SpicyImageMeta = {
-					v: 1,
-					caption: text,
-					width: prepared.width,
-					height: prepared.height
-				};
-				const [fullCipher, thumbCipher, metaPlain] = await Promise.all([
-					encryptBlob(key, prepared.full),
-					encryptBlob(key, prepared.thumb),
-					encryptString(key, JSON.stringify(meta))
-				]);
+				let meta: SpicyImageMeta;
+				let fullCipher: Blob;
+				let thumbCipher: Blob;
+				let metaPlain: Uint8Array;
+				let localThumb: Blob;
+				if (current.video) {
+					// Videos: original bytes in chunked AES-GCM + canvas poster JPEG + encrypted JSON meta.
+					const prepared = await prepareSpicyVideo(current.file);
+					if (disposed) return;
+					meta = {
+						v: 1,
+						caption: text,
+						width: prepared.width,
+						height: prepared.height,
+						kind: 'video',
+						mime: prepared.mime,
+						durationSec: prepared.durationSec
+					};
+					const encrypted = await Promise.all([
+						encryptLargeBlob(key, prepared.full),
+						encryptBlob(key, prepared.thumb),
+						encryptString(key, JSON.stringify(meta))
+					]);
+					fullCipher = encrypted[0];
+					thumbCipher = encrypted[1];
+					metaPlain = encrypted[2];
+					localThumb = prepared.thumb;
+				} else {
+					// Photos: re-encoded canvas JPEGs (metadata stripped) in single-shot AES-GCM.
+					const prepared = await prepareSpicyImage(current.file);
+					if (disposed) return;
+					meta = {
+						v: 1,
+						caption: text,
+						width: prepared.width,
+						height: prepared.height,
+						kind: 'image'
+					};
+					const encrypted = await Promise.all([
+						encryptBlob(key, prepared.full),
+						encryptBlob(key, prepared.thumb),
+						encryptString(key, JSON.stringify(meta))
+					]);
+					fullCipher = encrypted[0];
+					thumbCipher = encrypted[1];
+					metaPlain = encrypted[2];
+					localThumb = prepared.thumb;
+				}
 				addProgress = `Uploading ${added + 1} of ${total}…`;
 				const form = new FormData();
 				form.append('full', fullCipher, 'full.bin');
@@ -526,8 +610,8 @@
 				form.append('meta', bytesToBlob(metaPlain), 'meta.bin');
 				const res = await api.upload<{ item: SpicyItem }>('/api/v1/spicy/items', form);
 				if (disposed) return;
-				// Show the picture straight away from the local plaintext thumbnail (no re-download).
-				const thumbUrl = trackUrl(URL.createObjectURL(prepared.thumb));
+				// Show the item straight away from the local plaintext thumbnail/poster (no re-download).
+				const thumbUrl = trackUrl(URL.createObjectURL(localThumb));
 				thumbs = { ...thumbs, [res.item.id]: thumbUrl };
 				metas = { ...metas, [res.item.id]: meta };
 				items = [res.item, ...items];
@@ -540,17 +624,17 @@
 			addProgress = '';
 			caption = '';
 			toasts.show(
-				added === 1 ? 'Added 1 photo to Spicy 🔒' : `Added ${added} photos to Spicy 🔒`,
+				added === 1 ? 'Added 1 item to Spicy 🔒' : `Added ${added} items to Spicy 🔒`,
 				'success'
 			);
 		} catch (err) {
 			addError =
 				err instanceof Error && !(err as { status?: number }).status
 					? err.message
-					: errorMessage(err, "Couldn't add that photo. Try again.");
+					: errorMessage(err, "Couldn't add that item. Try again.");
 			if (added > 0) {
 				toasts.show(
-					added === 1 ? 'Added 1 photo before the error' : `Added ${added} photos before the error`,
+					added === 1 ? 'Added 1 item before the error' : `Added ${added} items before the error`,
 					'default'
 				);
 			}
@@ -596,13 +680,13 @@
 		<p class="text-sm text-[var(--ink-soft)]">
 			{#if itemsLoaded}
 				<span class="font-display font-semibold text-[var(--ink)]">{items.length}{hasMore ? '+' : ''}</span>
-				{items.length === 1 ? 'photo' : 'photos'}
+				{items.length === 1 ? 'item' : 'items'}
 			{:else}
 				Decrypting…
 			{/if}
 		</p>
 		<button type="button" class="btn btn-sm btn-coral shrink-0" onclick={openAdd}>
-			<Icon name="plus" size={16} /> Add photos
+			<Icon name="plus" size={16} /> Add photos &amp; videos
 		</button>
 	</div>
 
@@ -633,17 +717,17 @@
 			</div>
 			{#if activeLikeFilter === 'both'}
 				<span class="text-xs text-[var(--ink-soft)]">
-					Showing Spicy photos liked by both of you
+					Showing Spicy items liked by both of you
 					<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
 				</span>
 			{:else if activeLikeFilter === 'me'}
 				<span class="text-xs text-[var(--ink-soft)]">
-					Showing Spicy photos liked by you
+					Showing Spicy items liked by you
 					<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
 				</span>
 			{:else if activeLikeFilter === 'other'}
 				<span class="text-xs text-[var(--ink-soft)]">
-					Showing Spicy photos liked by {otherName}
+					Showing Spicy items liked by {otherName}
 					<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
 				</span>
 			{/if}
@@ -675,23 +759,23 @@
 				<Pip size={104} pose="happy" soft />
 				<h2 class="mt-2 text-[22px] leading-tight">
 					{#if activeLikeFilter === 'both'}
-						No Spicy photos liked by both yet
+						No Spicy items liked by both yet
 					{:else if activeLikeFilter === 'me'}
-						You haven't liked any Spicy photos yet
+						You haven't liked any Spicy items yet
 					{:else}
 						Nothing liked by {otherName} yet
 					{/if}
 				</h2>
 				<button type="button" class="btn mt-4" onclick={clearLikeFilters}>
-					<Icon name="chevron-left" size={16} /> Show all photos
+					<Icon name="chevron-left" size={16} /> Show all items
 				</button>
 			</div>
 		{:else}
 			<div class="card-pop mt-4 flex flex-col items-center px-6 py-8 text-center">
 				<Pip size={104} pose="wink" soft />
-				<h2 class="mt-2 text-[22px] leading-tight">No Spicy photos yet</h2>
+				<h2 class="mt-2 text-[22px] leading-tight">No Spicy photos or videos yet</h2>
 				<button type="button" class="btn btn-primary mt-4" onclick={openAdd}>
-					<Icon name="plus" size={18} /> Add photos
+					<Icon name="plus" size={18} /> Add photos &amp; videos
 				</button>
 			</div>
 		{/if}
@@ -718,6 +802,16 @@
 								<span class="skeleton absolute inset-0 !rounded-none" aria-hidden="true"></span>
 								<span class="absolute inset-0 flex items-center justify-center text-[var(--ink-soft)]" aria-hidden="true">
 									<Icon name="lock" size={20} />
+								</span>
+							{/if}
+							{#if thumbs[item.id] && isVideoItem(item)}
+								<!-- Encrypted video: poster frame + play badge, like trip videos in History -->
+								<span class="pointer-events-none absolute inset-0 flex items-center justify-center" aria-hidden="true">
+									<span
+										class="flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)]/90 text-[var(--ink)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+									>
+										<Icon name="play" size={16} />
+									</span>
 								</span>
 							{/if}
 							{#if item.likes.owner || item.likes.partner}
@@ -767,8 +861,8 @@
 	{/if}
 </div>
 
-<!-- Detail: decrypts the full picture on demand -->
-<Sheet open={detail !== null} title="Spicy photo" onclose={closeDetail}>
+<!-- Detail: decrypts the full photo or video on demand -->
+<Sheet open={detail !== null} title={detailVideo ? 'Spicy video' : 'Spicy photo'} onclose={closeDetail}>
 	{#if detail}
 		<div class="space-y-4">
 			<div class="flex items-center gap-3">
@@ -787,7 +881,7 @@
 			</div>
 
 			{#if detailLoading}
-				<div class="skeleton aspect-square w-full !rounded-[20px]"></div>
+				<div class="skeleton w-full !rounded-[20px] {detailVideo ? 'aspect-video' : 'aspect-square'}"></div>
 				<p class="flex items-center justify-center gap-2 text-center text-xs text-[var(--ink-soft)]" role="status">
 					<Icon name="lock" size={14} /> Decrypting on this device…
 				</p>
@@ -799,21 +893,43 @@
 					</button>
 				</div>
 			{:else if detailUrl}
-				<figure class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]">
-					<img src={detailUrl} alt="Spicy, decrypted on this device" class="block max-h-[58dvh] w-full object-contain" />
-				</figure>
+				{#if detailVideo}
+					<figure
+						class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-black shadow-[3px_3px_0_0_var(--pop-shadow)]"
+					>
+						<!-- svelte-ignore a11y_media_has_caption -->
+						<video
+							src={detailUrl}
+							poster={thumbs[detail.id]}
+							controls
+							playsinline
+							preload="metadata"
+							class="block max-h-[58dvh] w-full bg-black object-contain"
+							aria-label="Spicy video, decrypted on this device"
+						></video>
+					</figure>
+				{:else}
+					<figure class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]">
+						<img src={detailUrl} alt="Spicy, decrypted on this device" class="block max-h-[58dvh] w-full object-contain" />
+					</figure>
+				{/if}
 			{/if}
 
-			{#if metas[detail.id]?.caption}
+			{#if detailMeta?.caption}
 				<p class="rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-3 text-sm leading-relaxed whitespace-pre-wrap break-words">
-					{metas[detail.id].caption}
+					{detailMeta.caption}
+				</p>
+			{/if}
+			{#if detailMeta?.kind === 'video' && detailMeta.durationSec}
+				<p class="flex items-center gap-1.5 text-xs text-[var(--ink-soft)]">
+					<Icon name="video" size={14} /> {formatDurationMs(detailMeta.durationSec * 1000)} video
 				</p>
 			{/if}
 			{#if metaFailed[detail.id]}
-				<p class="text-xs text-[var(--ink-soft)]">This photo's caption couldn't be decrypted.</p>
+				<p class="text-xs text-[var(--ink-soft)]">This item's details couldn't be decrypted.</p>
 			{/if}
 
-			<!-- Spiciness rating: only the person who didn't add the photo can grade it -->
+			<!-- Spiciness rating: only the person who didn't add the item can grade it -->
 			{#if detail.addedBy === myRole}
 				<div class="flex items-center justify-between gap-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] px-3.5 py-3">
 					<div class="min-w-0">
@@ -821,9 +937,9 @@
 						<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
 							{#if detail.rating !== null}
 								Rated <span class="font-semibold text-[var(--ink)]">{detail.rating}/5</span> by {otherName} — only
-								they can rate a photo you added.
+								they can rate something you added.
 							{:else}
-								Not rated yet — only {otherName} can rate a photo you added.
+								Not rated yet — only {otherName} can rate something you added.
 							{/if}
 						</p>
 					</div>
@@ -912,24 +1028,39 @@
 					{likingId === detail.id ? 'Saving…' : detail.favorite ? 'Liked' : 'Like'}
 				</button>
 				{#if detailUrl}
-					<a class="btn btn-sm" href={detailUrl} download={`spicy-${detail.id}.jpg`} rel="noopener">
-						<Icon name="download" size={16} /> Save image
+					<a
+						class="btn btn-sm"
+						href={detailUrl}
+						download={`spicy-${detail.id}.${detailVideo ? videoExtension(detailMeta?.mime) : 'jpg'}`}
+						rel="noopener"
+					>
+						<Icon name="download" size={16} /> {detailVideo ? 'Save video' : 'Save image'}
 					</a>
 				{/if}
 				<button type="button" class="btn btn-sm btn-danger" disabled={deleting} onclick={deleteDetail}>
 					<Icon name="trash" size={16} /> {deleting ? 'Deleting…' : 'Delete'}
 				</button>
 			</div>
+
+			<StorageFootprint
+				totalBytes={detail.storageBytes}
+				fullLabel={detailVideo ? 'Encrypted video' : 'Encrypted photo'}
+				fullBytes={detail.fullBytes}
+				thumbLabel={detailVideo ? 'Encrypted poster' : 'Encrypted thumbnail'}
+				thumbBytes={detail.thumbBytes}
+				metaLabel="Encrypted details"
+				metaBytes={detail.metaBytes}
+			/>
 		</div>
 	{/if}
 </Sheet>
 
-<!-- Add photos: choose / take → encode → encrypt → upload -->
+<!-- Add photos & videos: choose / take / record → encrypt on device → upload ciphertext -->
 <Sheet open={addOpen} title="Add to Spicy" onclose={closeAdd}>
 	<input
 		bind:this={addFileInput}
 		type="file"
-		accept="image/*"
+		accept="image/*,video/*"
 		multiple
 		class="sr-only"
 		tabindex="-1"
@@ -946,26 +1077,62 @@
 		aria-hidden="true"
 		onchange={onAddPicked}
 	/>
+	<input
+		bind:this={addRecordInput}
+		type="file"
+		accept="video/*"
+		capture="environment"
+		class="sr-only"
+		tabindex="-1"
+		aria-hidden="true"
+		onchange={onAddPicked}
+	/>
 	{#if pending.length === 0}
 		<div class="grid grid-cols-2 gap-2">
-			<button type="button" class="btn" onclick={() => addFileInput?.click()}>
-				<Icon name="image" size={18} /> Choose photos
+			<button type="button" class="btn col-span-2" onclick={() => addFileInput?.click()}>
+				<Icon name="image" size={18} /> Choose photos or videos
 			</button>
 			<button type="button" class="btn btn-sky" onclick={() => addCameraInput?.click()}>
 				<Icon name="camera" size={18} /> Take photo
 			</button>
+			<button type="button" class="btn btn-sky" onclick={() => addRecordInput?.click()}>
+				<Icon name="video" size={18} /> Record video
+			</button>
 		</div>
+		<p class="mt-3 text-center text-xs leading-relaxed text-[var(--ink-soft)]">
+			Photos and videos are encrypted on this device before upload. Videos up to
+			{Math.round(LIMITS.spicyMaxVideoBytes / (1024 * 1024))} MB.
+		</p>
 	{:else}
-		<div class="mt-4 grid grid-cols-3 gap-2 min-[520px]:grid-cols-4" aria-label="Selected photos">
+		<div class="mt-4 grid grid-cols-3 gap-2 min-[520px]:grid-cols-4" aria-label="Selected photos and videos">
 			{#each pending as entry, index (entry.previewUrl)}
 				<div
 					class="relative aspect-square overflow-hidden rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
 				>
-					<img src={entry.previewUrl} alt="" class="h-full w-full object-cover" />
+					{#if entry.video}
+						<!-- svelte-ignore a11y_media_has_caption -->
+						<video
+							src={`${entry.previewUrl}#t=0.1`}
+							muted
+							playsinline
+							preload="metadata"
+							class="h-full w-full bg-black object-cover"
+							aria-label="Selected video preview"
+						></video>
+						<span class="pointer-events-none absolute inset-0 flex items-center justify-center" aria-hidden="true">
+							<span
+								class="flex h-8 w-8 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)]/90 text-[var(--ink)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+							>
+								<Icon name="play" size={14} />
+							</span>
+						</span>
+					{:else}
+						<img src={entry.previewUrl} alt="" class="h-full w-full object-cover" />
+					{/if}
 					<button
 						type="button"
 						class="absolute right-1 top-1 flex h-7 w-7 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)] text-[var(--ink)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
-						aria-label={`Remove ${entry.file.name || 'photo'}`}
+						aria-label={`Remove ${entry.file.name || (entry.video ? 'video' : 'photo')}`}
 						disabled={adding}
 						onclick={() => removePending(index)}
 					>
@@ -977,7 +1144,7 @@
 		<div class="mt-2 grid grid-cols-2 gap-2">
 			<button
 				type="button"
-				class="btn btn-sm"
+				class="btn btn-sm col-span-2"
 				disabled={adding || pending.length >= MAX_BATCH}
 				onclick={() => addFileInput?.click()}
 			>
@@ -990,6 +1157,14 @@
 				onclick={() => addCameraInput?.click()}
 			>
 				<Icon name="camera" size={16} /> Take photo
+			</button>
+			<button
+				type="button"
+				class="btn btn-sm btn-sky"
+				disabled={adding || pending.length >= MAX_BATCH}
+				onclick={() => addRecordInput?.click()}
+			>
+				<Icon name="video" size={16} /> Record video
 			</button>
 		</div>
 		<label class="field-label mt-4" for="spicy-caption">Caption (optional)</label>
@@ -1025,7 +1200,7 @@
 				{addProgress || 'Encrypting…'}
 			{:else}
 				<Icon name="lock" size={19} /> Encrypt &amp; add
-				{pending.length === 1 ? 'photo' : `${pending.length} photos`}
+				{pending.length === 1 ? (pending[0].video ? 'video' : 'photo') : `${pending.length} items`}
 			{/if}
 		</button>
 		<button type="button" class="btn btn-quiet btn-block mt-2" disabled={adding} onclick={closeAdd}>

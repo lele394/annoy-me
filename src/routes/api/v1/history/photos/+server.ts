@@ -3,9 +3,10 @@ import { requireAuth } from '#lib/server/guards.ts';
 import { listPhotoHistory } from '#lib/server/services/messages.ts';
 
 /**
- * Timeline + map data: every picture and drawing from both people, newest first, with both
- * people's likes, the caller's own `favorite` flag and the saved location of pictures (drawings
- * never carry one, so they only appear in the timeline).
+ * Timeline + map data: every picture, drawing and voice message from both people, newest first,
+ * with both people's likes, the caller's own `favorite` flag and the saved location of pictures.
+ * Drawings, videos and voice messages never carry a location, so they only appear in the timeline
+ * (voice messages cannot be liked either).
  *
  * `likedBy=me|other|both` restricts the list to items liked by the caller, the other person, or
  * both people (timeline like filters; `before` paging works the same). The legacy `favorite=1`

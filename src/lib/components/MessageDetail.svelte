@@ -6,6 +6,7 @@
 	import Icon from './Icon.svelte';
 	import KindTile from './KindTile.svelte';
 	import LikeSummary from './LikeSummary.svelte';
+	import StorageFootprint from './StorageFootprint.svelte';
 
 	interface Props {
 		message: Message;
@@ -55,6 +56,25 @@
 
 	let own = $derived(message.sender === viewerRole);
 	let senderName = $derived(own ? 'You' : otherName);
+	let storage = $derived.by(() => {
+		const media = message.media;
+		if (!media) return null;
+		const audio = isAudioMime(media.mime);
+		const thumbBytes = Math.max(0, media.storageBytes - media.sizeBytes);
+		return {
+			totalBytes: media.storageBytes,
+			fullBytes: media.sizeBytes,
+			thumbBytes: audio ? 0 : thumbBytes,
+			fullLabel: audio
+				? 'Voice recording'
+				: video
+					? 'Video'
+					: message.kind === 'drawing'
+						? 'Drawing'
+						: 'Photo',
+			thumbLabel: video ? 'Poster' : 'Thumbnail'
+		};
+	});
 	let location = $derived(message.location);
 	let mapUrl = $derived(
 		location
@@ -232,5 +252,15 @@
 				<Icon name="trash" size={16} /> {busy ? 'Deleting…' : 'Delete'}
 			</button>
 		</div>
+	{/if}
+
+	{#if storage}
+		<StorageFootprint
+			totalBytes={storage.totalBytes}
+			fullLabel={storage.fullLabel}
+			fullBytes={storage.fullBytes}
+			thumbLabel={storage.thumbLabel}
+			thumbBytes={storage.thumbBytes}
+		/>
 	{/if}
 </div>
