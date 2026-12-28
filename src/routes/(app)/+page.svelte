@@ -13,9 +13,7 @@
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import { dayLabel, timeAgo } from '#lib/client/format.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
-	import { SILENT_NOTES_ENABLED } from '#lib/shared/constants.ts';
 	import { formatDistance, haversineMeters } from '#lib/shared/distance.ts';
-	import Composer from '#lib/components/Composer.svelte';
 	import CountdownCard from '#lib/components/CountdownCard.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import MessageDetail from '#lib/components/MessageDetail.svelte';
@@ -36,25 +34,7 @@
 		StatusResponse
 	} from '#lib/shared/types.ts';
 
-	type ComposeKind = 'silent' | 'notify' | 'picture' | 'drawing' | 'voice';
-
-	const SEND_TILES: Array<{
-		id: ComposeKind;
-		label: string;
-		hint: string;
-		icon: string;
-		bg: string;
-	}> = [
-		{ id: 'notify', label: 'Notify', hint: 'buzz their phone', icon: 'bell', bg: 'var(--coral)' },
-		{ id: 'picture', label: 'Picture', hint: 'photo or video', icon: 'image', bg: 'var(--sky)' },
-		{ id: 'drawing', label: 'Draw', hint: 'doodle for them', icon: 'pencil', bg: 'var(--mint)' },
-		{ id: 'voice', label: 'Voice', hint: 'record a message', icon: 'mic', bg: 'var(--butter)' },
-		// Quiet notes are stashed behind SILENT_NOTES_ENABLED; the composer still has the code.
-		{ id: 'silent', label: 'Quiet note', hint: 'no buzz', icon: 'send', bg: 'var(--butter)' }
-	];
-
 	let me = $derived(session.me);
-	let config = $derived(me?.config);
 	let myRole = $derived(me?.user.role ?? 'owner');
 	let otherRole = $derived<Role>(myRole === 'owner' ? 'partner' : 'owner');
 	let otherName = $derived(
@@ -70,13 +50,6 @@
 	}
 	/** True until user two has joined via the 24-hour invite link — Home shows the invite card. */
 	let waitingForPerson = $derived(Boolean(me?.partner && !me.partner.claimed));
-	let sendTiles = $derived(
-		SEND_TILES.filter(
-			(tile) =>
-				(tile.id !== 'silent' || SILENT_NOTES_ENABLED) &&
-				(tile.id !== 'drawing' || config?.drawingEnabled)
-		)
-	);
 
 	// ---- the shared thread (both people's messages)
 	let messages = $state<Message[]>([]); // newest first
@@ -122,8 +95,6 @@
 	}
 
 	// ---- ui
-	let composerOpen = $state(false);
-	let composerTab = $state<ComposeKind>('notify');
 	let showInstall = $state(false);
 	let installing = $state(false);
 	let creatingInvite = $state(false);
@@ -497,17 +468,6 @@
 		}
 	}
 
-	function openComposer(tab: ComposeKind) {
-		composerTab = tab;
-		composerOpen = true;
-	}
-
-	function onSent(message: Message) {
-		messages = [message, ...messages.filter((item) => item.seq !== message.seq)];
-		lastSeq = Math.max(lastSeq, message.seq);
-		void cacheMessages([message]);
-	}
-
 	async function dismissInstall() {
 		showInstall = false;
 		await kvSet('installAck', true);
@@ -801,33 +761,6 @@
 		<Icon name="chevron-right" size={20} class="shrink-0 text-[var(--ink-soft)]" />
 	</a>
 
-	<!-- send something (both roles) -->
-	<section class="mt-7" aria-labelledby="send-heading">
-		<div class="flex items-end justify-between gap-2">
-			<h2 id="send-heading" class="text-[24px] leading-none">Send something</h2>
-		</div>
-		<div class="mt-3 grid grid-cols-2 gap-2.5">
-			{#each sendTiles as tile (tile.id)}
-				<button
-					type="button"
-					class="card-pop-sm flex items-center gap-3 !rounded-[20px] p-3 text-left transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
-					onclick={() => openComposer(tile.id)}
-				>
-					<span
-						class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-2 border-[var(--pop-border)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
-						style="background: {tile.bg};"
-					>
-						<Icon name={tile.icon} size={21} />
-					</span>
-					<span class="min-w-0">
-						<span class="block font-display text-[16px] font-semibold leading-tight">{tile.label}</span>
-						<span class="block truncate text-xs leading-tight text-[var(--ink-soft)]">{tile.hint}</span>
-					</span>
-				</button>
-			{/each}
-		</div>
-	</section>
-
 	<!-- shared thread -->
 	<section id="messages" class="mt-7 scroll-mt-4" aria-labelledby="thread-heading">
 		<div class="flex items-center justify-between gap-2">
@@ -943,13 +876,3 @@
 		</p>
 	{/if}
 </Sheet>
-
-{#if composerOpen && config}
-	<Composer
-		open={composerOpen}
-		initialTab={composerTab}
-		config={config}
-		onclose={() => (composerOpen = false)}
-		onsent={onSent}
-	/>
-{/if}

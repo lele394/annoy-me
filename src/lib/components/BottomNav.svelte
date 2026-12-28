@@ -15,12 +15,13 @@
 		match: (path: string) => boolean;
 	}
 
-	// Same four tabs for both people: Home (latest + shared thread + composer), Chat (E2E encrypted,
-	// stored locally on devices), History (picture timeline & photo map) and Spicy (end-to-end
-	// encrypted photos & shared notes). Chat and Spicy share the E2E vault (master password / 6-digit
-	// code). Settings is reached from the Home header (its small avatar/settings button), so Home
-	// stays highlighted while Settings is open. The live map is a page reached from Home (and
-	// Settings → Sharing).
+	// Same five tabs for both people, with Send (the paperplane) in the exact centre (3rd):
+	// Home (latest + shared thread), Chat (E2E encrypted, stored locally on devices), Send (the
+	// dedicated "send something" page for messages, photos/videos, doodles and voice notes),
+	// History (picture timeline & photo map) and Spicy (end-to-end encrypted photos & shared
+	// notes). Chat and Spicy share the E2E vault (master password / 6-digit code). Settings is
+	// reached from the Home header (its small avatar/settings button), so Home stays highlighted
+	// while Settings is open. The live map is a page reached from Home (and Settings → Sharing).
 	const ITEMS: NavItem[] = [
 		{
 			href: '/',
@@ -38,6 +39,12 @@
 			label: 'Chat',
 			icon: 'chat',
 			match: (p) => p.startsWith('/chat')
+		},
+		{
+			href: '/send',
+			label: 'Send',
+			icon: 'send',
+			match: (p) => p.startsWith('/send')
 		},
 		{
 			href: '/history',
