@@ -199,6 +199,35 @@ export async function decryptRaw(key: CryptoKey, data: Uint8Array): Promise<Uint
 	}
 }
 
+/**
+ * Derive the device-local Chat notification key from the content key (HKDF-SHA-256, 32 bytes).
+ * It encrypts push-notification preview lines on the sending device and is stored (raw) in a
+ * separate small IndexedDB so the service worker can show previews while the app is closed/locked.
+ * It is a one-way subkey: it cannot be used to decrypt Spicy/Chat content or recover the CEK.
+ */
+export async function deriveChatNotifyKey(
+	cek: Uint8Array
+): Promise<{ raw: Uint8Array<ArrayBuffer>; key: CryptoKey }> {
+	const subtle = getSubtle();
+	if (!(cek instanceof Uint8Array) || cek.length !== SPICY_CEK_BYTES) {
+		throw new SpicyCryptoError('invalid_data', 'Invalid content key.');
+	}
+	const base = await subtle.importKey('raw', bytesSource(cek), 'HKDF', false, ['deriveBits']);
+	const bits = await subtle.deriveBits(
+		{
+			name: 'HKDF',
+			hash: 'SHA-256',
+			salt: new Uint8Array(0),
+			info: encoder.encode('annoy-me chat notification key v1')
+		},
+		base,
+		256
+	);
+	const raw = new Uint8Array(bits);
+	const key = await subtle.importKey('raw', bytesSource(raw), 'AES-GCM', false, ['encrypt', 'decrypt']);
+	return { raw, key };
+}
+
 /** Wrap the CEK with a key-encryption key → base64(iv || ciphertext). */
 export async function wrapCek(cek: Uint8Array, wrappingKey: CryptoKey): Promise<string> {
 	if (!(cek instanceof Uint8Array) || cek.length !== SPICY_CEK_BYTES) {

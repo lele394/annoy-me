@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 import { assets, immutable } from '$app/manifest';
+import { CHAT_NOTIFY_TAG, mergeChatNotificationBody } from './lib/shared/chat.ts';
 
 declare const self: ServiceWorkerGlobalScope;
 declare const __BUILD_ID__: string;
@@ -12,13 +13,132 @@ const PRECACHE = [...immutable.map((entry) => entry.path), ...assets.map((entry)
 
 interface PushHint {
 	v?: number;
-	type?: 'message' | 'test' | 'location_request' | 'spicy';
+	type?: 'message' | 'test' | 'location_request' | 'spicy' | 'chat';
 	seq?: number;
 	kind?: string;
 	title?: string;
 	body?: string;
+	/** Chat only: encrypted preview lines, decrypted locally with the notification subkey. */
+	previews?: string[];
 	tag?: string;
 	url?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Chat notifications: decrypt preview lines locally and append them to the existing "chat"
+// notification (same tag replaces it). If the previous notification was dismissed/deleted it is
+// no longer returned by getNotifications, so the body starts fresh with the new line(s). Pushes
+// are serialized through a queue so rapid messages don't race and drop lines.
+// ---------------------------------------------------------------------------
+
+const NOTIFY_DB = 'annoy-me-notify';
+const NOTIFY_KEY = 'chatNotifyKey';
+let chatNotifyQueue: Promise<void> = Promise.resolve();
+
+function base64ToBytesLocal(value: string): Uint8Array | null {
+	try {
+		const binary = atob(value);
+		const out = new Uint8Array(binary.length);
+		for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+		return out;
+	} catch {
+		return null;
+	}
+}
+
+function readChatNotifyKeyRaw(): Promise<string | undefined> {
+	return new Promise((resolve) => {
+		let request: IDBOpenDBRequest;
+		try {
+			request = indexedDB.open(NOTIFY_DB, 1);
+		} catch {
+			resolve(undefined);
+			return;
+		}
+		request.onupgradeneeded = () => {
+			const db = request.result;
+			if (!db.objectStoreNames.contains('keys')) db.createObjectStore('keys');
+		};
+		request.onerror = () => resolve(undefined);
+		request.onsuccess = () => {
+			const db = request.result;
+			try {
+				const get = db.transaction('keys', 'readonly').objectStore('keys').get(NOTIFY_KEY);
+				get.onsuccess = () => {
+					const value = get.result;
+					db.close();
+					resolve(typeof value === 'string' ? value : undefined);
+				};
+				get.onerror = () => {
+					db.close();
+					resolve(undefined);
+				};
+			} catch {
+				db.close();
+				resolve(undefined);
+			}
+		};
+	});
+}
+
+async function decryptChatPreview(key: CryptoKey, base64: string): Promise<string | null> {
+	try {
+		const data = base64ToBytesLocal(base64);
+		if (!data || data.length < 28) return null;
+		const plain = await crypto.subtle.decrypt(
+			{ name: 'AES-GCM', iv: data.subarray(0, 12) },
+			key,
+			data.subarray(12)
+		);
+		return new TextDecoder().decode(plain);
+	} catch {
+		return null;
+	}
+}
+
+async function showChatNotification(hint: PushHint): Promise<void> {
+	const previews = Array.isArray(hint.previews) ? hint.previews : [];
+	let key: CryptoKey | null = null;
+	const rawKey = await readChatNotifyKeyRaw();
+	if (rawKey) {
+		const bytes = base64ToBytesLocal(rawKey);
+		if (bytes) {
+			try {
+				key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['decrypt']);
+			} catch {
+				key = null;
+			}
+		}
+	}
+	const lines: string[] = [];
+	if (key) {
+		for (const preview of previews) {
+			const line = await decryptChatPreview(key, preview);
+			if (line && line.trim()) lines.push(line.trim().slice(0, 160));
+		}
+	}
+	if (lines.length === 0) lines.push('New message');
+
+	const tag = hint.tag || CHAT_NOTIFY_TAG;
+	let existingBody = '';
+	try {
+		const existing = await self.registration.getNotifications({ tag });
+		if (existing.length > 0) existingBody = existing[existing.length - 1].body ?? '';
+	} catch {
+		existingBody = '';
+	}
+	const body = mergeChatNotificationBody(existingBody, lines) || 'New message';
+	await self.registration.showNotification(hint.title || 'Chat', {
+		body,
+		tag,
+		renotify: true,
+		icon: '/icons/icon-192.png',
+		badge: '/icons/badge-72.png',
+		data: { url: hint.url || '/chat', kind: 'chat' },
+		timestamp: Date.now()
+	} as NotificationOptions);
+	const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+	for (const client of clients) client.postMessage({ type: 'chat-received' });
 }
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
@@ -129,6 +249,16 @@ self.addEventListener('push', (event) => {
 	} catch {
 		// keep defaults
 	}
+	if (hint.type === 'chat') {
+		event.waitUntil(
+			(chatNotifyQueue = chatNotifyQueue
+				.then(() => showChatNotification(hint))
+				.catch(() => {
+					// never break the queue for the next chat push
+				}))
+		);
+		return;
+	}
 	const isTest = hint.type === 'test';
 	const isLocationRequest = hint.type === 'location_request';
 	const isSpicy = hint.type === 'spicy';
@@ -181,7 +311,7 @@ self.addEventListener('notificationclick', (event) => {
 	const data = (event.notification.data ?? {}) as {
 		url?: string;
 		seq?: number;
-		kind?: 'message' | 'location_request' | 'spicy';
+		kind?: 'message' | 'location_request' | 'spicy' | 'chat';
 	};
 	const target = new URL(data.url || '/', self.location.origin).href;
 	event.waitUntil(
@@ -199,7 +329,9 @@ self.addEventListener('notificationclick', (event) => {
 						? { type: 'location-request' }
 						: data.kind === 'spicy'
 							? { type: 'open-spicy' }
-							: { type: 'open-message', seq: data.seq ?? null }
+							: data.kind === 'chat'
+								? { type: 'open-chat' }
+								: { type: 'open-message', seq: data.seq ?? null }
 				);
 				return;
 			}

@@ -139,6 +139,7 @@
 			if (!data) return;
 			if (data.type === 'location-request') telemetry.refreshNow();
 			if (data.type === 'open-spicy') void goto('/spicy');
+			if (data.type === 'open-chat') void goto('/chat');
 		};
 		// Any 401 while signed in (device removed, install reset, session revoked on the server) ends
 		// this session locally and sends the device to /join (which offers first-account setup on a

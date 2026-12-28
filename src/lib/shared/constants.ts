@@ -102,6 +102,12 @@ export const LIMITS = {
 	chatMaxBlobsPerEnvelope: 4,
 	chatEnvelopeTtlDays: 7,
 	chatOrphanBlobHours: 24,
+	/** Chat push notifications: encrypted preview ciphertext cap, lines kept in one notification. */
+	chatNotifyPreviewMaxBytes: 1024,
+	chatNotifyLinesMax: 12,
+	/** Ephemeral "Chat is open" presence: ping interval on the client, expiry on the server. */
+	chatPresencePingMs: 8000,
+	chatPresenceTtlMs: 20_000,
 	chatWindowSize: 60,
 	chatWindowStep: 30,
 	chatPageDefault: 50,

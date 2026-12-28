@@ -10,7 +10,7 @@
 //  - a device cache is bound to the vault's keyId; a reset / new master password invalidates it.
 
 import { api, errorMessage } from './api.ts';
-import { kvDel, kvGet, kvSet } from './idb.ts';
+import { chatNotifyKeyDel, chatNotifyKeySet, kvDel, kvGet, kvSet } from './idb.ts';
 import type { SpicyKeyInfo, SpicyKeyResponse } from '#lib/shared/types.ts';
 import {
 	SPICY_CODE_ITERATIONS,
@@ -20,6 +20,7 @@ import {
 	SpicyCryptoError,
 	base64ToBytes,
 	bytesToBase64,
+	deriveChatNotifyKey,
 	deriveWrappingKey,
 	generateCek,
 	importCek,
@@ -99,12 +100,23 @@ class SpicyState {
 
 	private cek: Uint8Array | null = null;
 	private cekKey: CryptoKey | null = null;
+	private notifyKey: CryptoKey | null = null;
 	private metaLoaded = false;
 	private metaPromise: Promise<void> | null = null;
 
 	/** AES-GCM key for Spicy content while unlocked (null when locked). */
 	get key(): CryptoKey | null {
 		return this.unlocked ? this.cekKey : null;
+	}
+
+	/**
+	 * AES-GCM key derived from the CEK for Chat push-notification preview lines. While unlocked it
+	 * is held in memory for sending; the raw key is also persisted in the small `annoy-me-notify`
+	 * IndexedDB so the service worker can decrypt previews while the app is closed (it cannot read
+	 * Spicy/Chat content with it).
+	 */
+	get chatNotifyKey(): CryptoKey | null {
+		return this.unlocked ? this.notifyKey : null;
 	}
 
 	get hasKey(): boolean {
@@ -194,12 +206,22 @@ class SpicyState {
 		if (this.cek) this.cek.fill(0);
 		this.cek = null;
 		this.cekKey = null;
+		this.notifyKey = null;
 	}
 
-	private holdKey(cek: Uint8Array, key: CryptoKey): void {
+	private async holdKey(cek: Uint8Array, key: CryptoKey): Promise<void> {
 		this.clearMemoryKey();
 		this.cek = cek;
 		this.cekKey = key;
+		try {
+			const derived = await deriveChatNotifyKey(cek);
+			this.notifyKey = derived.key;
+			await chatNotifyKeySet(bytesToBase64(derived.raw));
+			derived.raw.fill(0);
+		} catch {
+			// Without the notification subkey, sends simply omit the encrypted push preview.
+			this.notifyKey = null;
+		}
 	}
 
 	// -----------------------------------------------------------------------------------------
@@ -231,7 +253,7 @@ class SpicyState {
 			});
 			if (!res.key) throw new Error('Missing key info');
 			const key = await importCek(cek);
-			this.holdKey(cek, key);
+			await this.holdKey(cek, key);
 			this.keyInfo = res.key;
 			this.keyError = null;
 			this.metaLoaded = true;
@@ -264,7 +286,7 @@ class SpicyState {
 			throw new SpicyUnlockError('wrong_password', 'Wrong master password.');
 		}
 		const key = await importCek(cek);
-		this.holdKey(cek, key);
+		await this.holdKey(cek, key);
 		this.unlocked = false;
 		this.pendingCode = true;
 	}
@@ -387,7 +409,7 @@ class SpicyState {
 			throw new SpicyUnlockError('wrong_code', 'Wrong code — try again.');
 		}
 		const key = await importCek(cek);
-		this.holdKey(cek, key);
+		await this.holdKey(cek, key);
 		this.pendingCode = false;
 		this.unlocked = true;
 		this.sessionId += 1;
@@ -444,6 +466,7 @@ class SpicyState {
 	/** Forget this device's code + wrapped key (local only). Next time needs the master password. */
 	async forgetDevice(): Promise<void> {
 		await kvDel(DEVICE_CACHE);
+		await chatNotifyKeyDel();
 		this.deviceCache = null;
 		this.lock();
 	}
@@ -456,12 +479,13 @@ class SpicyState {
 		this.deviceCache = null;
 		this.keyLoading = false;
 		this.metaLoaded = true;
-		await Promise.all([kvDel(KEY_CACHE), kvDel(DEVICE_CACHE)]);
+		await Promise.all([kvDel(KEY_CACHE), kvDel(DEVICE_CACHE), chatNotifyKeyDel()]);
 		this.lock();
 	}
 
 	/** Clear all in-memory state after sign-out / session expiry (IndexedDB is wiped separately). */
 	resetState(): void {
+		void chatNotifyKeyDel();
 		this.clearMemoryKey();
 		this.unlocked = false;
 		this.pendingCode = false;

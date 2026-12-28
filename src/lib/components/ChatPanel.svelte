@@ -21,7 +21,9 @@
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import {
+		CHAT_NOTIFY_TAG,
 		CHAT_REACTIONS,
+		buildChatNotifyLine,
 		chatLocalBlobKeys,
 		chatLocalMediaFromWire,
 		normalizeChatAudioMime,
@@ -956,11 +958,24 @@
 			};
 			sendStage = 'encrypting';
 			const cipher = await encryptString(key, JSON.stringify(payload));
+			// Encrypted notification preview line (the server can't read it; the recipient's service
+			// worker decrypts + appends it to the existing Chat notification).
+			let preview: string | undefined;
+			const notifyKey = spicy.chatNotifyKey;
+			if (notifyKey) {
+				try {
+					const line = buildChatNotifyLine(text, localMedia?.kind ?? null);
+					preview = bytesToBase64(await encryptString(notifyKey, line));
+				} catch {
+					preview = undefined;
+				}
+			}
 			sendStage = 'uploading';
 			await api.post('/api/v1/chat/envelopes', {
 				id,
 				ciphertext: bytesToBase64(cipher),
-				blobIds
+				blobIds,
+				...(preview ? { preview } : {})
 			});
 			relayAccepted = true;
 
@@ -1073,22 +1088,78 @@
 		return status === 'sending' ? 'Sending' : status === 'sent' ? 'Received' : 'Read';
 	}
 
+	/** Tell the server whether this user currently has Chat open + visible (skips/cancels pushes). */
+	function sendChatPresence(active: boolean): void {
+		if (typeof fetch === 'undefined') return;
+		try {
+			void fetch('/api/v1/chat/presence', {
+				method: 'POST',
+				credentials: 'same-origin',
+				keepalive: true,
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ active })
+			}).catch(() => {});
+		} catch {
+			// best effort — the server presence expires after 20 s anyway
+		}
+	}
+
+	async function dismissChatNotifications(): Promise<void> {
+		try {
+			if (!('serviceWorker' in navigator)) return;
+			const reg = await navigator.serviceWorker.getRegistration();
+			if (!reg) return;
+			const notifications = await reg.getNotifications({ tag: CHAT_NOTIFY_TAG });
+			for (const notification of notifications) notification.close();
+		} catch {
+			// notifications unavailable / permission denied
+		}
+	}
+
+	function onPageHide(): void {
+		sendChatPresence(false);
+	}
+
+	/** The service worker tells open pages when a Chat push arrives; refresh right away. */
+	function onServiceWorkerMessage(event: MessageEvent): void {
+		const data = event.data as { type?: string } | null;
+		if (data?.type === 'chat-received' && !disposed && spicy.unlocked) void syncEnvelopes();
+	}
+
 	function onVisibilityChange(): void {
-		if (document.visibilityState === 'visible' && spicy.unlocked) {
-			void syncEnvelopes();
-			void sendReadReceiptsForVisible();
+		if (document.visibilityState === 'visible') {
+			if (spicy.unlocked) {
+				sendChatPresence(true);
+				void dismissChatNotifications();
+				void syncEnvelopes();
+				void sendReadReceiptsForVisible();
+			}
+		} else {
+			sendChatPresence(false);
 		}
 	}
 
 	let observer: ResizeObserver | null = null;
 	let ticker: number | undefined;
+	let presenceTimer: number | undefined;
 
 	onMount(async () => {
 		lastScrollY = window.scrollY;
 		document.documentElement.classList.add('chat-scroll-lock');
 		document.addEventListener('visibilitychange', onVisibilityChange);
+		window.addEventListener('pagehide', onPageHide);
 		window.addEventListener('scroll', onScroll, { passive: true });
 		window.addEventListener('resize', onResize);
+		if ('serviceWorker' in navigator) {
+			navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
+		}
+		if (document.visibilityState === 'visible') {
+			sendChatPresence(true);
+			void dismissChatNotifications();
+		}
+		presenceTimer = window.setInterval(() => {
+			if (document.visibilityState === 'visible' && spicy.unlocked) sendChatPresence(true);
+		}, LIMITS.chatPresencePingMs);
 		await tick();
 		if (typeof ResizeObserver !== 'undefined') {
 			observer = new ResizeObserver(() => {
@@ -1121,11 +1192,17 @@
 
 	onDestroy(() => {
 		disposed = true;
+		sendChatPresence(false);
 		document.documentElement.classList.remove('chat-scroll-lock');
 		document.removeEventListener('visibilitychange', onVisibilityChange);
+		window.removeEventListener('pagehide', onPageHide);
 		window.removeEventListener('scroll', onScroll);
 		window.removeEventListener('resize', onResize);
+		if ('serviceWorker' in navigator) {
+			navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage);
+		}
 		if (rafId) cancelAnimationFrame(rafId);
+		if (presenceTimer) clearInterval(presenceTimer);
 		if (ticker) clearInterval(ticker);
 		stopPoller?.();
 		observer?.disconnect();

@@ -189,6 +189,50 @@ export function chatLocalMediaFromWire(media: ChatWireMedia): ChatLocalMedia {
 	};
 }
 
+/** IndexedDB key (database `annoy-me-notify`) holding the 32-byte chat notification key, base64. */
+export const CHAT_NOTIFY_KV_KEY = 'chatNotifyKey';
+/** Notification tag used for every Chat push so new lines replace the previous notification. */
+export const CHAT_NOTIFY_TAG = 'chat';
+
+function clipLine(text: string, max: number): string {
+	const flat = text.replace(/\s+/g, ' ').trim();
+	return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+}
+
+/**
+ * One notification line for a chat message (encrypted before it leaves the device; the service
+ * worker decrypts it locally). Flattened to a single line so each message adds one line.
+ */
+export function buildChatNotifyLine(text: string, mediaKind: ChatMediaKind | null): string {
+	const caption = clipLine(text, 90);
+	if (mediaKind === 'image') return `📷 Photo${caption ? ` — ${caption}` : ''}`;
+	if (mediaKind === 'video') return `🎥 Video${caption ? ` — ${caption}` : ''}`;
+	if (mediaKind === 'voice') return `🎤 Voice message${caption ? ` — ${caption}` : ''}`;
+	return caption || 'New message';
+}
+
+/**
+ * Append new chat notification lines to the body of an existing notification, keeping the newest
+ * `maxLines`. When the previous notification is gone (dismissed/deleted), `existingBody` is empty
+ * and the result starts fresh with the new line(s).
+ */
+export function mergeChatNotificationBody(
+	existingBody: string | null | undefined,
+	newLines: readonly string[],
+	maxLines = LIMITS.chatNotifyLinesMax
+): string {
+	const previous = (existingBody ?? '')
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter(Boolean);
+	const incoming = newLines
+		.map((line) => line.replace(/\s+/g, ' ').trim())
+		.filter(Boolean);
+	const combined = [...previous, ...incoming];
+	const cap = Math.max(1, Math.floor(maxLines));
+	return combined.slice(-cap).join('\n');
+}
+
 /** Base MIME without codec parameters (e.g. `audio/mp4;codecs=…` → `audio/mp4`). */
 export function baseMime(mime: string | null | undefined): string {
 	return (mime ?? '').split(';')[0].trim().toLowerCase();

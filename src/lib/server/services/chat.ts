@@ -7,8 +7,9 @@ import { newId } from '../ids';
 import { LIMITS } from '#lib/shared/constants.ts';
 import { CHAT_BLOB_ID_RE, CHAT_ENVELOPE_ID_RE } from '#lib/shared/chat.ts';
 import type { ChatEnvelope, ChatEnvelopeListResponse } from '#lib/shared/types.ts';
-import { SPICY_MIN_CIPHER_BYTES } from '#lib/shared/spicy-crypto.ts';
+import { SPICY_MIN_CIPHER_BYTES, isValidBase64Within } from '#lib/shared/spicy-crypto.ts';
 import type { AuthContext } from './auth.ts';
+import { enqueueChatPush } from './push.ts';
 
 // Chat is end-to-end encrypted and its history lives on the devices (IndexedDB). The server is
 // only a short-lived encrypted relay: opaque envelopes + opaque encrypted media blobs are kept
@@ -199,6 +200,8 @@ export interface CreateChatEnvelopeInput {
 	id: string;
 	ciphertext: Buffer;
 	blobIds?: string[];
+	/** Optional encrypted notification preview line (base64) for message envelopes. */
+	preview?: string | null;
 }
 
 export interface CreateChatEnvelopeResult {
@@ -236,6 +239,16 @@ export async function createChatEnvelope(
 	for (const blobId of blobIds) {
 		if (typeof blobId !== 'string' || !BLOB_RE.test(blobId)) {
 			throw new ApiError(400, 'validation_error', 'One of the referenced chat blobs is invalid.');
+		}
+	}
+	const preview = input.preview ?? null;
+	if (preview !== null) {
+		if (
+			typeof preview !== 'string' ||
+			preview.length < 40 ||
+			!isValidBase64Within(preview, LIMITS.chatNotifyPreviewMaxBytes)
+		) {
+			throw new ApiError(400, 'validation_error', 'preview must be a small encrypted preview line (base64).');
 		}
 	}
 
@@ -278,6 +291,11 @@ export async function createChatEnvelope(
 				auth.device.id,
 				now
 			);
+			// Message envelopes may carry an encrypted notification preview line. Reactions/read
+			// receipts have no preview and therefore never notify.
+			if (preview) {
+				enqueueChatPush(d, { senderId: auth.user.id, senderName: auth.user.displayName, previews: [preview] }, now);
+			}
 		});
 	} catch (err) {
 		// Concurrent retry with the same id: return the stored envelope if it is ours.

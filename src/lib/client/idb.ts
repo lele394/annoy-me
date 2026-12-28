@@ -257,6 +257,51 @@ export async function chatGetBlob(key: string): Promise<Blob | null> {
 	}
 }
 
+// ------------------------------------------- chat notification preview key (service worker reads)
+
+const NOTIFY_DB = 'annoy-me-notify';
+const NOTIFY_DB_VERSION = 1;
+
+function openNotifyDb(): Promise<IDBPDatabase> {
+	if (typeof indexedDB === 'undefined') return Promise.reject(new Error('IndexedDB unavailable'));
+	return openDB(NOTIFY_DB, NOTIFY_DB_VERSION, {
+		upgrade(db) {
+			if (!db.objectStoreNames.contains('keys')) db.createObjectStore('keys');
+		}
+	});
+}
+
+export async function chatNotifyKeySet(value: string): Promise<void> {
+	try {
+		const db = await openNotifyDb();
+		await db.put('keys', value, 'chatNotifyKey');
+		db.close();
+	} catch {
+		// best effort
+	}
+}
+
+export async function chatNotifyKeyGet(): Promise<string | undefined> {
+	try {
+		const db = await openNotifyDb();
+		const value = await db.get('keys', 'chatNotifyKey');
+		db.close();
+		return typeof value === 'string' ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export async function chatNotifyKeyDel(): Promise<void> {
+	try {
+		const db = await openNotifyDb();
+		await db.clear('keys');
+		db.close();
+	} catch {
+		// ignore
+	}
+}
+
 export async function clearLocalData(): Promise<void> {
 	try {
 		const db = await getDb();
@@ -270,4 +315,5 @@ export async function clearLocalData(): Promise<void> {
 	} catch {
 		// ignore
 	}
+	await chatNotifyKeyDel();
 }

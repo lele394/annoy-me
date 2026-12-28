@@ -6,9 +6,11 @@ import { newId } from '../ids';
 import { ApiError } from '../http';
 import { logger } from '../logger';
 import { USER_IDS } from '#lib/shared/constants.ts';
+import { CHAT_NOTIFY_TAG } from '#lib/shared/chat.ts';
 import { isVideoMime } from '#lib/shared/media.ts';
 import type { MessageKind, Platform } from '#lib/shared/types.ts';
 import type { AuthContext } from './auth';
+import { isChatPresenceActive } from './chat-presence';
 
 export type PushErrorCode =
 	| 'gone'
@@ -21,11 +23,13 @@ export type PushErrorCode =
 
 export interface PushHint {
 	v: 1;
-	type: 'message' | 'test' | 'location_request' | 'spicy';
+	type: 'message' | 'test' | 'location_request' | 'spicy' | 'chat';
 	seq?: number;
 	kind?: MessageKind;
 	title?: string;
 	body?: string;
+	/** Chat only: encrypted notification preview lines (the server can never read them). */
+	previews?: string[];
 	tag?: string;
 	url?: string;
 }
@@ -97,6 +101,18 @@ export function buildSpicyHint(senderName: string): PushHint {
 		body: SPICY_PUSH_BODY,
 		tag: 'spicy',
 		url: '/spicy'
+	};
+}
+
+/** Chat push: partner name + encrypted preview line(s); same tag so notifications replace/append. */
+export function buildChatHint(senderName: string, previews: string[]): PushHint {
+	return {
+		v: 1,
+		type: 'chat',
+		title: senderName || 'Chat',
+		previews: [...previews],
+		tag: CHAT_NOTIFY_TAG,
+		url: '/chat'
 	};
 }
 
@@ -248,6 +264,67 @@ export function enqueueSpicyPush(
 	return subs.length;
 }
 
+/**
+ * Enqueue a Chat notification for the other person's enabled subscriptions, unless they have the
+ * Chat tab open and visible right now (ephemeral presence; expired/missed pings count as away).
+ * The preview line(s) are already encrypted on the sending device; the server only relays them.
+ */
+export function enqueueChatPush(
+	database: DatabaseSync,
+	message: { senderId: string; senderName: string; previews: string[] },
+	now = Date.now()
+): number {
+	if (!config.pushEnabled || message.previews.length === 0) return 0;
+	const recipientId = message.senderId === USER_IDS.owner ? USER_IDS.partner : USER_IDS.owner;
+	if (isChatPresenceActive(recipientId, now)) return 0;
+	const subs = database
+		.prepare(
+			`SELECT id FROM push_subscriptions
+			 WHERE user_id = ? AND disabled_at IS NULL`
+		)
+		.all(recipientId) as Array<{ id: string }>;
+	if (subs.length === 0) return 0;
+	const hintJson = JSON.stringify(buildChatHint(message.senderName, message.previews));
+	const insert = database.prepare(
+		`INSERT INTO push_jobs
+		   (message_seq, subscription_id, provider, status, attempts, next_attempt_at, created_at, hint_json)
+		 VALUES (NULL, ?, 'webpush', 'pending', 0, ?, ?, ?)`
+	);
+	for (const sub of subs) insert.run(sub.id, now, now, hintJson);
+	return subs.length;
+}
+
+/**
+ * Cancel still-pending Chat push jobs for a user (called when their Chat tab becomes active — they
+ * are looking at the conversation, so a queued notification is no longer useful). Already-sent
+ * notifications are left alone (opening Chat dismisses the Chat notification on the device).
+ */
+export function cancelPendingChatPushesForUser(userId: string): number {
+	const database = db();
+	const rows = database
+		.prepare(
+			`SELECT j.id, j.hint_json
+			 FROM push_jobs j JOIN push_subscriptions s ON s.id = j.subscription_id
+			 WHERE s.user_id = ? AND j.status = 'pending' AND j.hint_json IS NOT NULL`
+		)
+		.all(userId) as Array<{ id: number; hint_json: string }>;
+	let cancelled = 0;
+	for (const row of rows) {
+		let type: string | undefined;
+		try {
+			type = (JSON.parse(row.hint_json) as { type?: string }).type;
+		} catch {
+			type = undefined;
+		}
+		if (type !== 'chat') continue;
+		const result = database
+			.prepare("UPDATE push_jobs SET status = 'cancelled', last_error = 'chat_active' WHERE id = ? AND status = 'pending'")
+			.run(row.id);
+		cancelled += Number(result.changes);
+	}
+	return cancelled;
+}
+
 // ---------------------------------------------------------------------------
 // Sending
 // ---------------------------------------------------------------------------
@@ -302,6 +379,7 @@ interface DueJobRow {
 	preview: number | null;
 	media_mime: string | null;
 	sender_name: string | null;
+	recipient_user_id: string;
 	endpoint: string;
 	p256dh: string;
 	auth: string;
@@ -344,7 +422,7 @@ export async function processPushJobs(now = Date.now()): Promise<number> {
 		.prepare(
 			`SELECT j.id AS job_id, j.message_seq, j.subscription_id, j.attempts, j.hint_json,
 			        m.kind, m.body, m.preview, md.mime AS media_mime, u.display_name AS sender_name,
-			        s.endpoint, s.p256dh, s.auth, s.failure_count
+			        s.user_id AS recipient_user_id, s.endpoint, s.p256dh, s.auth, s.failure_count
 			 FROM push_jobs j
 			 LEFT JOIN messages m ON m.seq = j.message_seq
 			 LEFT JOIN media md ON md.id = m.media_id
@@ -367,6 +445,13 @@ export async function processPushJobs(now = Date.now()): Promise<number> {
 			disabled_at: null
 		};
 		const hint = hintForJob(job);
+		if (hint.type === 'chat' && isChatPresenceActive(job.recipient_user_id)) {
+			// The recipient opened Chat after this job was queued — skip the notification.
+			db()
+				.prepare("UPDATE push_jobs SET status = 'cancelled', last_error = 'chat_active' WHERE id = ? AND status = 'pending'")
+				.run(job.job_id);
+			continue;
+		}
 		try {
 			await sendWebPush(sub, hint);
 			const done = Date.now();

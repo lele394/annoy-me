@@ -5,13 +5,24 @@ import { db } from '../src/lib/server/db/index.ts';
 import { ApiError } from '../src/lib/server/http.ts';
 import { LIMITS } from '../src/lib/shared/constants.ts';
 import {
+	CHAT_NOTIFY_TAG,
 	CHAT_REACTIONS,
+	buildChatNotifyLine,
+	mergeChatNotificationBody,
 	normalizeChatAudioMime,
 	parseChatPayload,
 	chatLocalBlobKeys,
 	chatLocalMediaFromWire
 } from '../src/lib/shared/chat.ts';
-import { ChatAckSchema, ChatEnvelopeCreateSchema } from '../src/lib/shared/schemas.ts';
+import { ChatAckSchema, ChatEnvelopeCreateSchema, ChatPresenceSchema } from '../src/lib/shared/schemas.ts';
+import {
+	SPICY_CEK_BYTES,
+	bytesToBase64,
+	decryptString,
+	deriveChatNotifyKey,
+	encryptString,
+	importCek
+} from '../src/lib/shared/spicy-crypto.ts';
 import { authFor, seedPair } from './helpers.ts';
 import type { AuthContext } from '../src/lib/server/services/auth.ts';
 
@@ -377,5 +388,208 @@ describe('chat wire payload validation + schemas', () => {
 		expect(ChatAckSchema.safeParse({ ids: ['msg_12345678'] }).success).toBe(true);
 		expect(ChatAckSchema.safeParse({ ids: [] }).success).toBe(false);
 		expect(ChatAckSchema.safeParse({ ids: ['bad id!'] }).success).toBe(false);
+	});
+
+	it('validates encrypted notification previews and presence payloads', async () => {
+		const ciphertext = fakeCipher(80).toString('base64');
+		const preview = fakeCipher(120, 3).toString('base64');
+		expect(ChatEnvelopeCreateSchema.safeParse({ id: 'msg_12345678', ciphertext, preview }).success).toBe(true);
+		expect(ChatEnvelopeCreateSchema.safeParse({ id: 'msg_12345678', ciphertext, preview: 'short' }).success).toBe(false);
+		expect(ChatEnvelopeCreateSchema.safeParse({ id: 'msg_12345678', ciphertext, preview: 'not base64!!!!' }).success).toBe(false);
+		expect(
+			ChatEnvelopeCreateSchema.safeParse({
+				id: 'msg_12345678',
+				ciphertext,
+				preview: fakeCipher(LIMITS.chatNotifyPreviewMaxBytes + 1).toString('base64')
+			}).success
+		).toBe(false);
+		expect(ChatPresenceSchema.safeParse({ active: true }).success).toBe(true);
+		expect(ChatPresenceSchema.safeParse({ active: false }).success).toBe(true);
+		expect(ChatPresenceSchema.safeParse({}).success).toBe(false);
+		expect(ChatPresenceSchema.safeParse({ active: 'yes' }).success).toBe(false);
+
+		await expectApiError(
+			() => chat.createChatEnvelope(partner, { id: envId(90), ciphertext: fakeCipher(80), preview: 'short' }),
+			400,
+			'validation_error'
+		);
+		await expectApiError(
+			() =>
+				chat.createChatEnvelope(partner, {
+					id: envId(90),
+					ciphertext: fakeCipher(80),
+					preview: fakeCipher(LIMITS.chatNotifyPreviewMaxBytes + 1).toString('base64')
+				}),
+			400,
+			'validation_error'
+		);
+		const accepted = await chat.createChatEnvelope(partner, {
+			id: envId(90),
+			ciphertext: fakeCipher(80),
+			preview
+		});
+		expect(accepted.replayed).toBe(false);
+	});
+});
+
+describe('chat notification previews', () => {
+	it('builds one flattened, clipped line per message', () => {
+		expect(buildChatNotifyLine('Hello there', null)).toBe('Hello there');
+		expect(buildChatNotifyLine('line one\nline two', null)).toBe('line one line two');
+		expect(buildChatNotifyLine('   ', null)).toBe('New message');
+		expect(buildChatNotifyLine('a'.repeat(200), null)).toHaveLength(90);
+		expect(buildChatNotifyLine('a'.repeat(200), null).endsWith('…')).toBe(true);
+		expect(buildChatNotifyLine('', 'image')).toBe('📷 Photo');
+		expect(buildChatNotifyLine('sunset', 'image')).toBe('📷 Photo — sunset');
+		expect(buildChatNotifyLine('clip\ncaption', 'video')).toBe('🎥 Video — clip caption');
+		expect(buildChatNotifyLine('', 'voice')).toBe('🎤 Voice message');
+	});
+
+	it('appends lines to the existing notification, starts fresh when it is gone, and keeps the newest lines', () => {
+		expect(mergeChatNotificationBody('', ['first'])).toBe('first');
+		expect(mergeChatNotificationBody(null, ['first'])).toBe('first');
+		expect(mergeChatNotificationBody(undefined, ['first'])).toBe('first');
+		expect(mergeChatNotificationBody('first', ['second'])).toBe('first\nsecond');
+		expect(mergeChatNotificationBody('first\nsecond', ['third', 'fourth'])).toBe('first\nsecond\nthird\nfourth');
+		expect(mergeChatNotificationBody('old one\nold two', ['line\nwith break'])).toBe(
+			'old one\nold two\nline with break'
+		);
+		expect(mergeChatNotificationBody('', ['a', 'b', 'c'], 2)).toBe('b\nc');
+		expect(mergeChatNotificationBody('a\nb', ['c', 'd'], 3)).toBe('b\nc\nd');
+		expect(mergeChatNotificationBody('  ', [])).toBe('');
+	});
+
+	it('derives a one-way notification subkey from the content key', async () => {
+		const cek = crypto.getRandomValues(new Uint8Array(SPICY_CEK_BYTES));
+		const first = await deriveChatNotifyKey(cek);
+		const second = await deriveChatNotifyKey(cek);
+		expect(first.raw).toHaveLength(32);
+		expect(Array.from(first.raw)).toEqual(Array.from(second.raw));
+		expect(bytesToBase64(first.raw)).not.toBe(bytesToBase64(cek));
+
+		const cipher = await encryptString(first.key, 'a preview line');
+		expect(await decryptString(second.key, cipher)).toBe('a preview line');
+
+		// A key derived from a different content key cannot read the preview.
+		const other = await deriveChatNotifyKey(crypto.getRandomValues(new Uint8Array(SPICY_CEK_BYTES)));
+		await expect(decryptString(other.key, cipher)).rejects.toThrow();
+
+		// The notification subkey cannot decrypt content encrypted with the content key.
+		const contentKey = await importCek(cek);
+		const content = await encryptString(contentKey, 'chat secret');
+		await expect(decryptString(first.key, content)).rejects.toThrow();
+
+		await expect(deriveChatNotifyKey(new Uint8Array(16))).rejects.toThrow();
+	});
+});
+
+describe('chat push relay', () => {
+	it('enqueues encrypted-preview pushes, skips/cancels them while the partner has Chat open, and expires presence', async () => {
+		const push = await import('../src/lib/server/services/push.ts');
+		const presence = await import('../src/lib/server/services/chat-presence.ts');
+		const previousPush = config.pushEnabled;
+		config.pushEnabled = true;
+		const now = Date.now();
+		const made: string[] = [];
+		const addSub = (id: string, userId: string, deviceId: string) => {
+			db()
+				.prepare(
+					`INSERT INTO push_subscriptions (id, device_id, user_id, endpoint, p256dh, auth, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+				)
+				.run(id, deviceId, userId, `https://push.example/${id}`, 'p256dh-test', 'auth-test', now, now);
+			made.push(id);
+		};
+		const jobsFor = () =>
+			db()
+				.prepare(
+					`SELECT j.id, j.status, j.last_error, j.hint_json
+					 FROM push_jobs j WHERE j.subscription_id IN (${made.map(() => '?').join(',')}) ORDER BY j.id`
+				)
+				.all(...made) as Array<{
+				id: number;
+				status: string;
+				last_error: string | null;
+				hint_json: string;
+			}>;
+		const preview = fakeCipher(140, 2).toString('base64');
+		try {
+			presence.clearChatPresence();
+			addSub('ps_chat_partner_1', 'usr_partner', partner.device.id);
+			addSub('ps_chat_partner_2', 'usr_partner', partner.device.id);
+			addSub('ps_chat_owner_1', 'usr_owner', owner1.device.id);
+
+			// Owner sends a message envelope with a preview → one job per partner subscription.
+			await chat.createChatEnvelope(owner1, { id: envId(70), ciphertext: fakeCipher(80), preview });
+			let jobs = jobsFor();
+			expect(jobs).toHaveLength(2);
+			for (const job of jobs) {
+				expect(job.status).toBe('pending');
+				expect(JSON.parse(job.hint_json)).toEqual({
+					v: 1,
+					type: 'chat',
+					title: 'Alex',
+					previews: [preview],
+					tag: CHAT_NOTIFY_TAG,
+					url: '/chat'
+				});
+				// The queued hint carries only the opaque preview, never message plaintext.
+				expect(job.hint_json).not.toContain('message text');
+			}
+
+			// Reactions / read receipts carry no preview → no notification.
+			await chat.createChatEnvelope(owner1, { id: envId(71), ciphertext: fakeCipher(80) });
+			expect(jobsFor()).toHaveLength(2);
+
+			// Partner has Chat open on one device → the message creates no jobs for them.
+			presence.setChatPresence('usr_partner', 'dev_open_a', true, now);
+			await chat.createChatEnvelope(owner1, { id: envId(72), ciphertext: fakeCipher(80), preview });
+			expect(jobsFor()).toHaveLength(2);
+
+			// Multiple devices: hiding one device does not clear another active one.
+			presence.setChatPresence('usr_partner', 'dev_open_b', true, now);
+			presence.setChatPresence('usr_partner', 'dev_open_a', false, now);
+			expect(presence.isChatPresenceActive('usr_partner', now + 1000)).toBe(true);
+			// Presence expires 20 s after the last ping.
+			expect(presence.isChatPresenceActive('usr_partner', now + LIMITS.chatPresenceTtlMs + 1)).toBe(false);
+			expect(presence.isChatPresenceActive('usr_partner', now + 2000)).toBe(false);
+
+			// Opening Chat cancels queued chat pushes for that user.
+			presence.setChatPresence('usr_partner', 'dev_open_b', true, now + 2000);
+			expect(push.cancelPendingChatPushesForUser('usr_partner')).toBe(2);
+			expect(push.cancelPendingChatPushesForUser('usr_partner')).toBe(0);
+			expect(jobsFor().map((job) => [job.status, job.last_error])).toEqual([
+				['cancelled', 'chat_active'],
+				['cancelled', 'chat_active']
+			]);
+
+			// A queued chat push is skipped if the recipient opens Chat before it is sent.
+			presence.setChatPresence('usr_partner', 'dev_open_b', false, now + 3000);
+			await chat.createChatEnvelope(owner1, { id: envId(73), ciphertext: fakeCipher(80), preview }, now + 3000);
+			expect(jobsFor()).toHaveLength(4);
+			presence.setChatPresence('usr_partner', 'dev_open_b', true, now + 3000);
+			await push.processPushJobs(now + 5000);
+			expect(jobsFor().slice(2).map((job) => [job.status, job.last_error])).toEqual([
+				['cancelled', 'chat_active'],
+				['cancelled', 'chat_active']
+			]);
+
+			// Once the presence is stale/away, the next message notifies again.
+			await chat.createChatEnvelope(
+				owner1,
+				{ id: envId(74), ciphertext: fakeCipher(80), preview },
+				now + LIMITS.chatPresenceTtlMs + 5000
+			);
+			jobs = jobsFor();
+			expect(jobs).toHaveLength(6);
+			expect(jobs.slice(4).every((job) => job.status === 'pending')).toBe(true);
+		} finally {
+			config.pushEnabled = previousPush;
+			presence.clearChatPresence();
+			for (const id of made) {
+				db().prepare('DELETE FROM push_jobs WHERE subscription_id = ?').run(id);
+				db().prepare('DELETE FROM push_subscriptions WHERE id = ?').run(id);
+			}
+		}
 	});
 });

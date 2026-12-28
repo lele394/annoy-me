@@ -113,7 +113,25 @@ export const ChatEnvelopeCreateSchema = z.object({
 		.array(z.string().regex(CHAT_BLOB_ID_RE, 'blobIds must be ids returned by /api/v1/chat/blobs'))
 		.max(LIMITS.chatMaxBlobsPerEnvelope)
 		.default([])
-		.refine((ids) => new Set(ids).size === ids.length, 'blobIds must be unique')
+		.refine((ids) => new Set(ids).size === ids.length, 'blobIds must be unique'),
+	/**
+	 * Optional encrypted push-notification preview line (base64 AES-GCM ciphertext under the
+	 * per-vault chat notification subkey). The server cannot read it; it only relays it in the
+	 * push payload so the recipient's service worker can decrypt + append it locally.
+	 */
+	preview: z
+		.string()
+		.refine(
+			(value) =>
+				value.length >= 40 && isValidBase64Within(value, LIMITS.chatNotifyPreviewMaxBytes),
+			`preview must be base64 of at most ${LIMITS.chatNotifyPreviewMaxBytes} bytes.`
+		)
+		.optional()
+});
+
+/** Chat-tab presence heartbeat (`active: false` on hide/unmount). */
+export const ChatPresenceSchema = z.object({
+	active: z.boolean()
 });
 
 /** Acknowledge that this device has stored (and decrypted) the listed envelopes. */

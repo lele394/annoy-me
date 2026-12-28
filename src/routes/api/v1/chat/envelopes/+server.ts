@@ -42,7 +42,8 @@ export const POST = api(async (event) => {
 	const result = await createChatEnvelope(auth, {
 		id: input.id,
 		ciphertext: Buffer.from(input.ciphertext, 'base64'),
-		blobIds: input.blobIds
+		blobIds: input.blobIds,
+		preview: input.preview ?? null
 	});
 	return json({ envelope: result }, result.replayed ? 200 : 201);
 });

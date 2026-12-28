@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
 	SPICY_PUSH_BODY,
+	buildChatHint,
 	buildLocationRequestHint,
 	buildMessageHint,
 	buildSpicyHint,
 	testHint
 } from '../src/lib/server/services/push.ts';
+import { CHAT_NOTIFY_TAG } from '../src/lib/shared/chat.ts';
 
 describe('buildMessageHint', () => {
 	it('uses the message text for a notify message with preview on', () => {
@@ -126,6 +128,35 @@ describe('buildSpicyHint', () => {
 			url: '/spicy'
 		});
 		expect(buildSpicyHint('').title).toBe('Spicy');
+	});
+});
+
+describe('buildChatHint', () => {
+	it('reuses the shared chat tag and opens /chat with the encrypted preview(s)', () => {
+		const first = 'cHJldmlldy0x';
+		const second = 'cHJldmlldy0y';
+		const hint = buildChatHint('Sam', [first, second]);
+		expect(hint).toEqual({
+			v: 1,
+			type: 'chat',
+			title: 'Sam',
+			previews: [first, second],
+			tag: CHAT_NOTIFY_TAG,
+			url: '/chat'
+		});
+		expect(CHAT_NOTIFY_TAG).toBe('chat');
+		// Copy the array so callers cannot mutate the hint afterwards.
+		hint.previews!.push('later');
+		expect(buildChatHint('Sam', [first]).previews).toEqual([first]);
+	});
+
+	it('falls back to a generic title and only carries the opaque preview strings', () => {
+		const preview = 'ZW5jcnlwdGVk';
+		const hint = buildChatHint('', [preview]);
+		expect(hint.title).toBe('Chat');
+		expect(Object.keys(hint).sort()).toEqual(['previews', 'tag', 'title', 'type', 'url', 'v']);
+		expect(hint.body).toBeUndefined();
+		expect(hint.previews).toEqual([preview]);
 	});
 });
 
