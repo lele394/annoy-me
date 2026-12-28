@@ -195,26 +195,27 @@
 		}
 	}
 
-	/** Collapse consecutive image/video messages sharing an albumId into one displayed album entry. */
+	/**
+	 * Collapse consecutive photo/video messages from the same sender on the same day into one
+	 * displayed album entry — whether they came from one multi-pick batch or several separate
+	 * sends in a row. Text/voice messages, the other person or a new day break the group.
+	 */
 	let entries = $derived.by(() => {
 		const out: ChatEntry[] = [];
+		const isPhotoOrVideo = (m: ChatLocalMessage): boolean =>
+			m.media !== null && (m.media.kind === 'image' || m.media.kind === 'video');
 		for (let i = 0; i < messages.length; i += 1) {
 			const message = messages[i];
-			const canAlbum =
-				Boolean(message.albumId) &&
-				message.media !== null &&
-				(message.media.kind === 'image' || message.media.kind === 'video');
-			if (canAlbum) {
+			if (isPhotoOrVideo(message)) {
+				const firstDay = dayOf(message.createdAt);
 				const group = [message];
 				let j = i + 1;
 				while (j < messages.length) {
 					const next = messages[j];
-					const nextMedia = next.media;
 					if (
-						next.albumId === message.albumId &&
 						next.sender === message.sender &&
-						nextMedia !== null &&
-						(nextMedia.kind === 'image' || nextMedia.kind === 'video')
+						isPhotoOrVideo(next) &&
+						dayOf(next.createdAt) === firstDay
 					) {
 						group.push(next);
 						j += 1;
@@ -223,7 +224,7 @@
 					}
 				}
 				out.push({
-					key: `album:${message.albumId}:${message.id}`,
+					key: `album:${message.id}`,
 					messages: group,
 					primary: message,
 					sender: message.sender,
@@ -245,13 +246,18 @@
 
 	function entryCaption(entry: ChatEntry): string {
 		if (!entry.album) return entry.primary.text;
-		return entry.messages.find((m) => m.text)?.text ?? '';
+		return entry.messages
+			.map((m) => m.text)
+			.filter((text) => text.trim().length > 0)
+			.join('\n');
 	}
 
-	function albumColsClass(count: number): string {
-		if (count === 2 || count === 4) return 'grid-cols-2';
-		if (count >= 3) return 'grid-cols-3';
-		return 'grid-cols-1';
+	/** First reply snapshot in an album group (keeps quote context when separately-sent media merge). */
+	function entryReplyTo(entry: ChatEntry): ChatReplyRef | null {
+		for (const m of entry.messages) {
+			if (m.replyTo) return m.replyTo;
+		}
+		return null;
 	}
 
 	function openViewer(entry: ChatEntry, startMessageId: string): void {
@@ -1864,10 +1870,13 @@
 					{const media = $derived(primary.media)}
 					{const urls = $derived(mediaUrls[primary.id])}
 					{const caption = $derived(entryCaption(entry))}
+					{const replyTo = $derived(entryReplyTo(entry))}
 					{const hasReactions = $derived(Boolean(primary.reactions.owner || primary.reactions.partner))}
 					{const status = $derived(entryStatus(entry))}
 					{const reactionOpen = $derived(reactingId === primary.id)}
 					{const showAlbum = $derived(entry.album && entry.messages.length > 1)}
+					{const visibleAlbumItems = $derived(showAlbum ? entry.messages.slice(0, 4) : [])}
+					{const albumOverflow = $derived(showAlbum ? Math.max(0, entry.messages.length - 4) : 0)}
 					{#if showDay}
 						<div class="flex justify-center pb-2 pt-4 first:pt-0">
 							<span
@@ -1946,7 +1955,7 @@
 										? 'rounded-br-[6px]'
 										: 'rounded-bl-[6px]'}"
 								>
-									{#if primary.replyTo}
+									{#if replyTo}
 										<!-- Quoted snapshot of the message this one replies to (WhatsApp-style). -->
 										<div
 											class="mb-1.5 flex items-stretch gap-2 rounded-[10px] border border-[var(--hairline)] bg-[var(--paper)] px-2 py-1.5"
@@ -1954,67 +1963,80 @@
 										>
 											<span
 												class="w-[3px] shrink-0 rounded-full"
-												style="background: {colorFor(primary.replyTo.sender)};"
+												style="background: {colorFor(replyTo.sender)};"
 												aria-hidden="true"
 											></span>
 											<div class="min-w-0 flex-1">
 												<p
 													class="font-display text-[11px] font-semibold leading-none"
-													style="color: {colorFor(primary.replyTo.sender)};"
+													style="color: {colorFor(replyTo.sender)};"
 												>
-													{replySender(primary.replyTo)}
+													{replySender(replyTo)}
 												</p>
 												<p class="mt-1 flex items-center gap-1 text-[12px] leading-snug text-[var(--ink-soft)]">
-													{#if primary.replyTo.mediaKind === 'image'}
+													{#if replyTo.mediaKind === 'image'}
 														<Icon name="image" size={12} class="shrink-0" />
-													{:else if primary.replyTo.mediaKind === 'video'}
+													{:else if replyTo.mediaKind === 'video'}
 														<Icon name="video" size={12} class="shrink-0" />
-													{:else if primary.replyTo.mediaKind === 'voice'}
+													{:else if replyTo.mediaKind === 'voice'}
 														<Icon name="mic" size={12} class="shrink-0" />
 													{/if}
-													<span class="line-clamp-2 break-words">{replySnippet(primary.replyTo)}</span>
+													<span class="line-clamp-2 break-words">{replySnippet(replyTo)}</span>
 												</p>
 											</div>
 										</div>
 									{/if}
 									{#if showAlbum}
-										<div class="grid w-[320px] max-w-full gap-1 {albumColsClass(entry.messages.length)}" data-chat-album-grid>
-											{#each entry.messages as item, itemIndex (item.id)}
+										<div class="grid w-[320px] max-w-full grid-cols-2 gap-1" data-chat-album-grid>
+											{#each visibleAlbumItems as item, itemIndex (item.id)}
 												{const itemMedia = $derived(item.media)}
 												{const itemUrls = $derived(mediaUrls[item.id])}
+												{const overflowTile = $derived(albumOverflow > 0 && itemIndex === 3)}
 												{#if itemUrls?.full && itemMedia}
 													<button
 														type="button"
 														class="relative block aspect-square w-full overflow-hidden rounded-[10px] border border-[var(--hairline)] bg-[var(--sunken)] transition-transform active:scale-[0.98]"
-														aria-label={`Open ${itemMedia.kind === 'video' ? 'video' : 'photo'} ${itemIndex + 1} of ${entry.messages.length} full screen`}
+														aria-label={overflowTile
+															? `Open album: ${entry.messages.length} photos and videos (${albumOverflow} more)`
+															: `Open ${itemMedia.kind === 'video' ? 'video' : 'photo'} ${itemIndex + 1} of ${entry.messages.length} full screen`}
 														onclick={() => openViewer(entry, item.id)}
 													>
 														{#if itemMedia.kind === 'video'}
 															<img
 																src={itemUrls.thumb ?? itemUrls.full}
 																alt=""
-																class="h-full w-full object-cover"
+																class="h-full w-full object-cover {overflowTile ? 'opacity-55 grayscale' : ''}"
 																loading="lazy"
 																draggable="false"
 															/>
-															<span
-																class="pointer-events-none absolute inset-0 flex items-center justify-center"
-																aria-hidden="true"
-															>
+															{#if !overflowTile}
 																<span
-																	class="flex h-9 w-9 items-center justify-center rounded-full border-2 border-white/70 bg-black/55 pl-0.5 text-white shadow-[1px_1px_0_0_rgba(0,0,0,0.25)]"
+																	class="pointer-events-none absolute inset-0 flex items-center justify-center"
+																	aria-hidden="true"
 																>
-																	<Icon name="play" size={17} />
+																	<span
+																		class="flex h-9 w-9 items-center justify-center rounded-full border-2 border-white/70 bg-black/55 pl-0.5 text-white shadow-[1px_1px_0_0_rgba(0,0,0,0.25)]"
+																	>
+																		<Icon name="play" size={17} />
+																	</span>
 																</span>
-															</span>
+															{/if}
 														{:else}
 															<img
 																src={itemUrls.full}
 																alt={item.text || `Photo ${itemIndex + 1}`}
-																class="h-full w-full object-cover"
+																class="h-full w-full object-cover {overflowTile ? 'opacity-55 grayscale' : ''}"
 																loading="lazy"
 																draggable="false"
 															/>
+														{/if}
+														{#if overflowTile}
+															<span
+																class="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45 font-display text-[26px] font-semibold leading-none text-white"
+																aria-hidden="true"
+															>
+																+{albumOverflow}
+															</span>
 														{/if}
 													</button>
 												{:else}
