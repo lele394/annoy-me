@@ -1,0 +1,60 @@
+# Dependabot — weekly dependency and GitHub Actions update PRs.
+#
+# This file configures *version* updates. Security updates are separate and controlled in the
+# repository settings (Settings → Security → Dependabot alerts + Dependabot security updates):
+# they open as soon as an advisory affects a dependency, skip cooldown, are not grouped below,
+# and are not capped by open-pull-requests-limit. CI (.github/workflows/ci.yml) runs on every
+# pull_request, including Dependabot's.
+version: 2
+
+updates:
+  # npm — package.json + package-lock.json (runtime dependencies and dev tooling)
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10
+    # Update the range in package.json together with the lockfile, so manifest and lock stay in sync.
+    versioning-strategy: "increase"
+    commit-message:
+      # `include: scope` appends (deps) / (deps-dev) → "chore(deps): bump …" (Conventional Commits).
+      prefix: "chore"
+      include: "scope"
+    # Let new releases sit for a few days before bumping so yanked or compromised versions are
+    # caught first; majors wait longest. Security updates bypass cooldown entirely.
+    cooldown:
+      default-days: 5
+      semver-major-days: 30
+      semver-minor-days: 7
+      semver-patch-days: 3
+    groups:
+      # Routine production minor/patch bumps go out as one PR; dev tooling as another.
+      # Major updates are left out of the groups and arrive as individual PRs so each breaking
+      # change is reviewed on its own. Security updates are not grouped either.
+      production-minor-patch:
+        applies-to: version-updates
+        dependency-type: "production"
+        update-types:
+          - "minor"
+          - "patch"
+      development-minor-patch:
+        applies-to: version-updates
+        dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # GitHub Actions — workflow files under .github/workflows
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+      include: "scope"
+    # Give action releases a week before bumping (supply-chain hygiene); security updates skip this.
+    cooldown:
+      default-days: 7
