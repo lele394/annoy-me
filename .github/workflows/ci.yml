@@ -37,4 +37,9 @@ jobs:
         run: npm test
 
       - name: Production build
+        # SvelteKit analyses the server routes during the build, which imports the production
+        # config: it needs a syntactically valid ORIGIN even though no real deployment URL is
+        # baked in (the running server still reads ORIGIN from its own .env / environment).
+        env:
+          ORIGIN: https://annoy.example.com
         run: npm run build
