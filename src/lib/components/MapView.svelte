@@ -188,6 +188,7 @@
 <div
 	class="relative isolate h-full w-full overflow-hidden rounded-[22px] border-2 border-[var(--pop-border)] shadow-[4px_4px_0_0_var(--pop-shadow)]"
 	style="background: var(--sunken);"
+	data-no-section-swipe
 >
 	<div bind:this={container} class="map-box h-full w-full" role="application" aria-label={ariaLabel}></div>
 

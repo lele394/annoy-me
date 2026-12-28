@@ -13,6 +13,7 @@
 	import { syncPush } from '#lib/client/push.ts';
 	import { APP_BUILD } from '#lib/shared/version.ts';
 	import BottomNav from '#lib/components/BottomNav.svelte';
+	import SectionSwipe from '#lib/components/SectionSwipe.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 
@@ -290,5 +291,6 @@
 		</div>
 	{/if}
 	{@render children()}
+	<SectionSwipe />
 	<BottomNav unread={unread.count} />
 {/if}
