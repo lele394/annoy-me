@@ -590,7 +590,12 @@
 				annoy <span style="color: {otherColor};">{otherName}</span>
 			</h1>
 		</div>
-		<a href="/settings" class="icon-btn card-pop-sm !h-11 !w-11 shrink-0" aria-label="Settings">
+		<a
+			href="/settings"
+			class="icon-btn card-pop-sm !h-11 !w-11 shrink-0"
+			aria-label="Settings"
+			title="Settings"
+		>
 			<Pip size={32} pose="happy" soft />
 		</a>
 	</header>

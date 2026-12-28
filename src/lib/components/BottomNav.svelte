@@ -15,17 +15,23 @@
 		match: (path: string) => boolean;
 	}
 
-	// Same five tabs for both people: Home (latest + shared thread + composer), Chat (E2E encrypted,
-	// stored locally on devices), History (picture timeline & photo map), Spicy (end-to-end
-	// encrypted photos & shared notes) and Settings. Chat and Spicy share the E2E vault (master
-	// password / 6-digit code). The live map is a page reached from Home (and Settings → Sharing).
+	// Same four tabs for both people: Home (latest + shared thread + composer), Chat (E2E encrypted,
+	// stored locally on devices), History (picture timeline & photo map) and Spicy (end-to-end
+	// encrypted photos & shared notes). Chat and Spicy share the E2E vault (master password / 6-digit
+	// code). Settings is reached from the Home header (its small avatar/settings button), so Home
+	// stays highlighted while Settings is open. The live map is a page reached from Home (and
+	// Settings → Sharing).
 	const ITEMS: NavItem[] = [
 		{
 			href: '/',
 			label: 'Home',
 			icon: 'inbox',
 			match: (p) =>
-				p === '/' || p.startsWith('/inbox') || p.startsWith('/sent') || p.startsWith('/map')
+				p === '/' ||
+				p.startsWith('/inbox') ||
+				p.startsWith('/sent') ||
+				p.startsWith('/map') ||
+				p.startsWith('/settings')
 		},
 		{
 			href: '/chat',
@@ -44,8 +50,7 @@
 			label: 'Spicy',
 			icon: 'flame',
 			match: (p) => p.startsWith('/spicy')
-		},
-		{ href: '/settings', label: 'Settings', icon: 'settings', match: (p) => p.startsWith('/settings') }
+		}
 	];
 
 	let pathname = $derived(page.url.pathname);
