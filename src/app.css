@@ -697,6 +697,30 @@
 	.draw-palette::-webkit-scrollbar {
 		display: none;
 	}
+	/* Palette swatches: seven presets + the custom colour well fill one phone row edge to edge
+	   (6 px gaps inside this container), so the colour well is always in frame; they cap at 40 px
+	   on wider screens. Sized from the tray's container width (cqw) so it also works when the
+   studio is narrower than the viewport; the 100vw line is the fallback for older browsers. The
+   custom-colour history scrolls in after the well. */
+	.draw-tray {
+		container-type: inline-size;
+	}
+	.draw-swatch {
+		width: clamp(30px, calc((100vw - 74px) / 8), 40px);
+		height: clamp(30px, calc((100vw - 74px) / 8), 40px);
+		width: clamp(30px, calc((100cqw - 42px) / 8), 40px);
+		height: clamp(30px, calc((100cqw - 42px) / 8), 40px);
+	}
+	/* Four tools only show text labels once the tray is wide enough (tablet/desktop); phones get
+	   icon-only buttons with the same accessible names/tooltips. */
+	.draw-tool-label {
+		display: none;
+	}
+	@container (min-width: 440px) {
+		.draw-tool-label {
+			display: inline;
+		}
+	}
 
 	/* ---------------------------------------------------------------- toasts */
 	.toast {

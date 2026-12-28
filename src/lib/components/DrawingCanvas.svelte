@@ -5,11 +5,12 @@
 		floodFill,
 		hexToRgba,
 		normalizeHexColor,
+		rgbaToHex,
 		type Rgba
 	} from '#lib/shared/flood-fill.ts';
 	import Icon from './Icon.svelte';
 
-	type Tool = 'pen' | 'eraser' | 'fill';
+	type Tool = 'pen' | 'eraser' | 'fill' | 'picker';
 	type Background = 'light' | 'dark';
 
 	interface Props {
@@ -22,20 +23,28 @@
 
 	let { bg = $bindable<Background>('light'), disabled = false, onchange }: Props = $props();
 
+	// Seven presets (Ink, Coral, Butter, Mint, Sky, Grape, White) + the custom colour well:
+	// together they fill one phone row, so the colour well stays in frame beside the presets.
+	// Picked/recent custom colours scroll in after it.
 	const COLORS = [
 		{ name: 'Ink', value: '#1f1b2d' },
 		{ name: 'Coral', value: '#ff6b5c' },
 		{ name: 'Butter', value: '#ffd447' },
 		{ name: 'Mint', value: '#5bd69b' },
 		{ name: 'Sky', value: '#6b9bff' },
-		{ name: 'Cherry', value: '#ff5a6e' },
 		{ name: 'Grape', value: '#a77bff' },
 		{ name: 'White', value: '#ffffff' }
 	];
-	const TOOLS: ReadonlyArray<{ id: Tool; label: string; icon: string }> = [
-		{ id: 'pen', label: 'Pen', icon: 'pencil' },
-		{ id: 'fill', label: 'Fill', icon: 'fill' },
-		{ id: 'eraser', label: 'Eraser', icon: 'eraser' }
+	const TOOLS: ReadonlyArray<{ id: Tool; label: string; hint: string; icon: string }> = [
+		{ id: 'pen', label: 'Pen', hint: 'Draw with a brush', icon: 'pencil' },
+		{ id: 'fill', label: 'Fill', hint: 'Fill a closed area with the current colour', icon: 'fill' },
+		{ id: 'eraser', label: 'Eraser', hint: 'Drag to erase', icon: 'eraser' },
+		{
+			id: 'picker',
+			label: 'Pick',
+			hint: 'Pick a colour from the canvas (release to use it)',
+			icon: 'eyedropper'
+		}
 	];
 	const BACKGROUNDS: Record<Background, string> = { light: '#ffffff', dark: '#17141f' };
 	const INK = '#1f1b2d';
@@ -43,9 +52,12 @@
 	const LOGICAL = 1000; // internal drawing resolution
 	const BRUSH = 18; // stroke width in logical units
 	const RECENT_KEY = 'am.draw.customColors';
-	const RECENT_MAX = 6;
+	const RECENT_MAX = 10; // custom colour history is capped at 10 (newest first)
 	const FRAME_MAX = 520;
 	const FRAME_MIN = 48;
+	/** Colour-picker loupe: 68 px circle floating above the pointer. */
+	const PICK_RADIUS = 34;
+	const PICK_GAP = 26; // distance between the pointer and the bottom of the loupe
 
 	type Point = { x: number; y: number };
 	type Action =
@@ -66,13 +78,38 @@
 	let activePointer: number | null = null;
 	let current: Extract<Action, { kind: 'stroke' }> | null = null;
 
+	// ---- colour picker (eyedropper): press to preview, release to commit
+	let picking = false;
+	let pickPointer: number | null = null;
+	/** Live sample while pressed: the colour under the cursor + where the loupe floats (client px). */
+	let pickPreview = $state<{
+		color: string;
+		x: number;
+		y: number;
+		pointerX: number;
+		pointerY: number;
+	} | null>(null);
+
 	let hasInk = $derived(actions.length > 0);
 	let isCustomColor = $derived(!COLORS.some((swatch) => swatch.value === color));
 	let customSelected = $derived(isCustomColor && tool !== 'eraser');
 	let toolLabel = $derived(
-		tool === 'eraser' ? 'Eraser' : tool === 'fill' ? `Fill · ${color.toUpperCase()}` : `Brush · ${color.toUpperCase()}`
+		tool === 'eraser'
+			? 'Eraser'
+			: tool === 'fill'
+				? `Fill · ${color.toUpperCase()}`
+				: tool === 'picker'
+					? `Pick · ${color.toUpperCase()}`
+					: `Brush · ${color.toUpperCase()}`
 	);
 	let canvasCursor = $derived(tool === 'fill' ? 'cell' : 'crosshair');
+	let emptyHint = $derived(
+		tool === 'fill'
+			? 'Tap a closed area to fill it'
+			: tool === 'picker'
+				? 'Press the canvas to pick a colour'
+				: 'Finger, mouse or stylus'
+	);
 
 	/** Ink or white text for a swatch fill (keeps checks / icons readable on custom colours). */
 	function textOn(hex: string): string {
@@ -199,10 +236,83 @@
 		onchange?.(true);
 	}
 
+	/** Hex colour of the canvas pixel under a pointer (current background + strokes + fills). */
+	function sampleAt(event: { clientX: number; clientY: number }): string {
+		const ctx = ctxOf();
+		if (!ctx) return color;
+		const point = position(event);
+		const x = Math.min(LOGICAL - 1, Math.max(0, Math.floor(point.x)));
+		const y = Math.min(LOGICAL - 1, Math.max(0, Math.floor(point.y)));
+		const pixel = ctx.getImageData(x, y, 1, 1).data;
+		return rgbaToHex({ r: pixel[0], g: pixel[1], b: pixel[2], a: 255 });
+	}
+
+	/**
+	 * Update the floating loupe while the picker pointer is down. The loupe is a big colour circle
+	 * floating PICK_GAP px above the cursor (clamped inside the viewport); a small dot marks the
+	 * exact sample point. Nothing is committed here — the colour is only applied on release.
+	 */
+	function updatePickPreview(event: { clientX: number; clientY: number }): void {
+		const sampled = sampleAt(event);
+		// Keep the whole loupe in the viewport with a small inset; near the top it may sit almost
+		// against the edge so it still floats above the pointer.
+		const margin = PICK_RADIUS + 4;
+		const viewportW = typeof window !== 'undefined' ? window.innerWidth : 400;
+		const x = Math.min(Math.max(event.clientX, margin), Math.max(margin, viewportW - margin));
+		const y = Math.max(margin, event.clientY - PICK_RADIUS - PICK_GAP);
+		pickPreview = { color: sampled, x, y, pointerX: event.clientX, pointerY: event.clientY };
+	}
+
+	function startPick(event: PointerEvent): void {
+		event.preventDefault();
+		try {
+			canvasEl?.setPointerCapture(event.pointerId);
+		} catch {
+			// pointer capture is best effort
+		}
+		pickPointer = event.pointerId;
+		picking = true;
+		updatePickPreview(event);
+	}
+
+	/** Lift / declick: validate the pixel under the release point, commit it as the custom colour. */
+	function finishPick(event: PointerEvent): void {
+		if (!picking || event.pointerId !== pickPointer) return;
+		event.preventDefault();
+		const picked = sampleAt(event);
+		try {
+			canvasEl?.releasePointerCapture(event.pointerId);
+		} catch {
+			// ignore
+		}
+		picking = false;
+		pickPointer = null;
+		pickPreview = null;
+		chooseColor(picked);
+		rememberCustom(picked);
+	}
+
+	/** Pointer cancelled (system gesture / call): drop the preview without assigning a colour. */
+	function cancelPick(event: PointerEvent): void {
+		if (!picking || event.pointerId !== pickPointer) return;
+		try {
+			canvasEl?.releasePointerCapture(event.pointerId);
+		} catch {
+			// ignore
+		}
+		picking = false;
+		pickPointer = null;
+		pickPreview = null;
+	}
+
 	function startStroke(event: PointerEvent): void {
-		if (disabled || active) return; // one stroke at a time: a second finger/palm is ignored
+		if (disabled || active || picking) return; // one stroke/pick at a time: a second finger is ignored
 		if (event.pointerType === 'mouse' && event.button !== 0) return;
 		event.preventDefault();
+		if (tool === 'picker') {
+			startPick(event);
+			return;
+		}
 		if (tool === 'fill') {
 			applyFill(position(event));
 			return;
@@ -231,6 +341,12 @@
 	}
 
 	function moveStroke(event: PointerEvent): void {
+		if (picking) {
+			if (event.pointerId !== pickPointer) return;
+			event.preventDefault();
+			updatePickPreview(event);
+			return;
+		}
 		if (!active || !current || event.pointerId !== activePointer) return;
 		event.preventDefault();
 		const ctx = ctxOf();
@@ -256,6 +372,10 @@
 	}
 
 	function endStroke(event: PointerEvent): void {
+		if (picking) {
+			finishPick(event);
+			return;
+		}
 		if (!active || !current) return;
 		if (event.pointerId !== activePointer) return;
 		active = false;
@@ -269,6 +389,15 @@
 		}
 		actions = [...actions, finished];
 		onchange?.(true);
+	}
+
+	/** pointercancel: a cancelled pick is discarded; a cancelled stroke keeps what was drawn. */
+	function cancelPointer(event: PointerEvent): void {
+		if (picking) {
+			cancelPick(event);
+			return;
+		}
+		endStroke(event);
 	}
 
 	function undo(): void {
@@ -374,11 +503,13 @@
 					? 'Drawing canvas. Fill tool: tap a closed area to fill it with the current colour.'
 					: tool === 'eraser'
 						? 'Drawing canvas. Eraser tool: drag to erase.'
-						: 'Drawing canvas. Draw with your finger, mouse or stylus.'}
+						: tool === 'picker'
+							? 'Drawing canvas. Colour picker tool: press to preview the colour under the cursor, release to use it.'
+							: 'Drawing canvas. Draw with your finger, mouse or stylus.'}
 				onpointerdown={startStroke}
 				onpointermove={moveStroke}
 				onpointerup={endStroke}
-				onpointercancel={endStroke}
+				onpointercancel={cancelPointer}
 			>
 				Your browser doesn't support the drawing canvas.
 			</canvas>
@@ -393,7 +524,7 @@
 						Draw something
 					</span>
 					<span class="text-xs {bg === 'dark' ? 'text-white/70' : 'text-[#6a6478]'}">
-						{tool === 'fill' ? 'Tap a closed area to fill it' : 'Finger, mouse or stylus'}
+						{emptyHint}
 					</span>
 				</div>
 			{/if}
@@ -402,14 +533,14 @@
 
 	<span class="sr-only" aria-live="polite">{toolLabel}</span>
 
-	<div class="flex shrink-0 flex-col gap-2" data-no-section-swipe>
+	<div class="draw-tray flex shrink-0 flex-col gap-2" data-no-section-swipe>
 		<!-- palette: horizontally scrollable so every swatch keeps a 40 px touch target -->
-		<div class="draw-palette -mx-1 flex items-center gap-2 px-1 py-0.5" role="group" aria-label="Brush colour">
+		<div class="draw-palette -mx-1 flex items-center gap-1.5 px-1 py-0.5" role="group" aria-label="Brush colour">
 			{#each COLORS as swatch (swatch.value)}
 				{const selected = $derived(tool !== 'eraser' && color === swatch.value)}
 				<button
 					type="button"
-					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform active:scale-95 disabled:opacity-50"
+					class="draw-swatch flex shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform active:scale-95 disabled:opacity-50"
 					style="background: {swatch.value}; color: {textOn(swatch.value)};"
 					aria-label="{swatch.name} brush"
 					aria-pressed={selected}
@@ -422,7 +553,7 @@
 
 			<!-- Custom colour: the native colour well opens straight from this swatch. -->
 			<label
-				class="relative flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform focus-within:outline-[3px] focus-within:outline-offset-2 focus-within:outline-[var(--focus)] active:scale-95"
+				class="draw-swatch relative flex shrink-0 cursor-pointer items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform focus-within:outline-[3px] focus-within:outline-offset-2 focus-within:outline-[var(--focus)] active:scale-95"
 				style="background: {customSelected
 					? color
 					: 'var(--card)'}; color: {customSelected ? textOn(color) : 'var(--ink-soft)'};"
@@ -445,11 +576,15 @@
 				/>
 			</label>
 
+			{#if recentColors.length > 0}
+				<span class="h-6 w-px shrink-0 bg-[var(--hairline)]" aria-hidden="true"></span>
+			{/if}
+
 			{#each recentColors as recent (recent)}
 				{const selected = $derived(tool !== 'eraser' && color === recent)}
 				<button
 					type="button"
-					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform active:scale-95 disabled:opacity-50"
+					class="draw-swatch flex shrink-0 items-center justify-center rounded-full border-2 border-[var(--pop-border)] transition-transform active:scale-95 disabled:opacity-50"
 					style="background: {recent}; color: {textOn(recent)};"
 					aria-label="Recent colour {recent.toUpperCase()}"
 					title="Recent colour {recent.toUpperCase()}"
@@ -469,16 +604,18 @@
 					{const activeTool = $derived(tool === item.id)}
 					<button
 						type="button"
-						class="inline-flex min-h-10 min-w-10 flex-1 items-center justify-center gap-1.5 rounded-[11px] border-2 px-1.5 font-display text-[13px] font-semibold leading-none transition-transform active:scale-95 disabled:opacity-50 {activeTool
+						class="inline-flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[11px] border-2 px-1 font-display text-[13px] font-semibold leading-none transition-transform active:scale-95 disabled:opacity-50 {activeTool
 							? 'border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]'
 							: 'border-transparent text-[var(--ink-soft)]'}"
 						aria-label={item.label}
+						title={item.hint}
 						aria-pressed={activeTool}
 						disabled={disabled}
 						onclick={() => (tool = item.id)}
 					>
-						<Icon name={item.icon} size={15} />
-						<span class="hidden min-[360px]:inline">{item.label}</span>
+						<Icon name={item.icon} size={16} />
+						<!-- Four tools: labels only where there is room (iPad/desktop); phones use icons. -->
+						<span class="draw-tool-label">{item.label}</span>
 					</button>
 				{/each}
 			</div>
@@ -505,3 +642,28 @@
 		</div>
 	</div>
 </div>
+
+<!--
+	Colour picker loupe: while the Pick tool is held down, a big colour circle floats above the
+	cursor showing the pixel under it (plus a small dot at the exact sample point). It follows the
+	pointer and disappears on release, when the colour is committed as the custom colour.
+-->
+{#if pickPreview}
+	<div
+		class="pointer-events-none fixed z-[85]"
+		style="left: {pickPreview.x}px; top: {pickPreview.y}px; transform: translate(-50%, -50%);"
+		aria-hidden="true"
+		data-draw-pick-bubble
+	>
+		<span
+			class="block h-[68px] w-[68px] rounded-full border-2 border-[var(--pop-border)] shadow-[3px_4px_0_0_var(--pop-shadow)]"
+			style="background: {pickPreview.color};"
+		></span>
+	</div>
+	<div
+		class="pointer-events-none fixed z-[85] h-4 w-4 rounded-full border-2 border-[var(--pop-border)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+		style="left: {pickPreview.pointerX}px; top: {pickPreview.pointerY}px; transform: translate(-50%, -50%); background: {pickPreview.color};"
+		aria-hidden="true"
+		data-draw-pick-dot
+	></div>
+{/if}
