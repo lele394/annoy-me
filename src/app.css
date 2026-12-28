@@ -567,13 +567,25 @@
 		box-shadow: 2px 2px 0 0 var(--pop-shadow);
 	}
 
-	/* Chat page: sticky top banner handles the safe-area/top spacing itself; bottom padding leaves
-	   room for the dock. */
+	/* Chat page: a fixed, full-height flex shell pinned to the visual viewport (so the window
+	   itself never scrolls and SvelteKit scroll restoration cannot move the conversation). The
+	   header and composer are flex rows; only `.chat-list` scrolls inside. Bottom padding leaves
+	   room for the dock (composer rests 12px above it, matching the composer's old sticky offset). */
 	.chat-page {
+		position: fixed;
+		top: var(--chat-vv-top, 0px);
+		left: 50%;
+		transform: translateX(-50%);
+		width: 100%;
+		max-width: 560px;
+		height: var(--chat-vv-height, 100dvh);
+		margin: 0;
 		padding-top: 0;
-		/* Matches the composer's sticky bottom offset: snug above the dock (12px gap) with no jump
-		   between the docked (short history) and scrolled-to-bottom positions. */
 		padding-bottom: calc(92px + env(safe-area-inset-bottom));
+		overflow-x: hidden;
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		background: var(--paper);
 	}
 	.chat-top-banner {
 		padding-top: calc(10px + env(safe-area-inset-top));
@@ -587,53 +599,31 @@
 		overflow-x: clip;
 	}
 	.chat-list {
+		display: flex;
+		flex-direction: column;
+		min-height: 0;
+		/* Extend through the page's 20px side padding so the scrollbar/clip edge is the viewport
+		   edge (own bubbles can slide 20px right while swiping to reply) while content stays inset. */
+		margin-inline: -20px;
+		padding-inline: 20px;
+		overflow-x: hidden;
+		overflow-y: auto;
+		overscroll-behavior: contain;
 		overflow-anchor: none;
+		scrollbar-width: none;
+	}
+	.chat-list::-webkit-scrollbar {
+		display: none;
 	}
 
-	/* Fixed scrim behind the bottom chrome (composer z-20, dock z-40) and above the bubbles, so
-	   messages scrolling under the input/dock fade into the paper instead of leaking around them. */
-	.chat-bottom-blocker {
-		position: fixed;
-		left: 0;
-		right: 0;
-		bottom: 0;
-		height: calc(122px + env(safe-area-inset-bottom));
-		z-index: 15;
-		background: linear-gradient(
-			to bottom,
-			transparent 0,
-			var(--paper) 26px,
-			var(--paper) 100%
-		);
-	}
-
-	/* Mobile keyboard open on Chat: hide the dock and pin the composer to the visible viewport
-	   bottom (--chat-kb-inset comes from visualViewport), so neither the dock nor scrolling can
-	   push the input under the keyboard. Restored automatically when the keyboard closes. */
+	/* Mobile keyboard open on Chat: hide the dock and drop the shell's bottom padding. The shell
+	   itself already tracks the visible viewport (--chat-vv-height/--chat-vv-top), so the composer
+	   sits flush on the keyboard's top edge and stays there while scrolling/panning. */
 	html.chat-keyboard-open .nav-dock {
 		display: none;
 	}
 	html.chat-keyboard-open .chat-page {
-		padding-bottom: calc(
-			var(--chat-composer-height, 112px) + var(--chat-kb-inset, 0px) + 16px
-		);
-	}
-	html.chat-keyboard-open .chat-composer {
-		/* The element also has Tailwind utilities (sticky / bottom-[...] / z-20 / mt-3); since
-		   Tailwind's utilities layer wins over components, these overrides must be important. */
-		position: fixed !important;
-		left: 50%;
-		bottom: var(--chat-kb-inset, 0px) !important;
-		width: 100%;
-		max-width: 560px;
-		transform: translateX(-50%);
-		margin-top: 0 !important;
-		padding-inline: 20px;
-		z-index: 35 !important;
-	}
-	html.chat-keyboard-open .chat-bottom-blocker {
-		bottom: var(--chat-kb-inset, 0px);
-		height: calc(var(--chat-composer-height, 112px) + 38px);
+		padding-bottom: 0;
 	}
 
 	/* Chat composer: auto-growing textarea (JS sets height; caps around 20+ lines then scrolls). */

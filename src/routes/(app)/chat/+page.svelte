@@ -22,9 +22,85 @@
 		toasts.show('Chat locked 🔒');
 	}
 
+	// ---- mobile keyboard / visible viewport ------------------------------------------------
+	// The Chat shell is fixed to the visual viewport. When the on-screen keyboard opens, iOS and
+	// Android (resizes-visual) shrink only the visual viewport, not the layout viewport, so track
+	// visualViewport height/offsetTop ourselves: the shell shrinks to the visible area above the
+	// keyboard and the dock hides. Detection uses the height loss only (never the pan offset, which
+	// changes while scrolling and used to make the dock flicker back in), with a little hysteresis
+	// and an editable-focus guard.
+	let viewportRaf = 0;
+
+	function editableFocused(): boolean {
+		const el = document.activeElement;
+		return (
+			el instanceof HTMLElement &&
+			(el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' || el.isContentEditable)
+		);
+	}
+
+	function syncChatViewport(): void {
+		if (typeof window === 'undefined') return;
+		const root = document.documentElement;
+		const vv = window.visualViewport;
+		const layoutH = window.innerHeight || document.documentElement.clientHeight;
+		const visibleH = vv ? vv.height : layoutH;
+		const offsetTop = vv ? vv.offsetTop : 0;
+		const heightLoss = Math.max(0, layoutH - visibleH);
+		const wasOpen = root.classList.contains('chat-keyboard-open');
+		const open = wasOpen ? heightLoss > 80 : heightLoss > 120 && editableFocused();
+		if (open) {
+			const height = `${Math.max(1, Math.round(visibleH))}px`;
+			const top = `${Math.max(0, Math.round(offsetTop))}px`;
+			if (root.style.getPropertyValue('--chat-vv-height') !== height) {
+				root.style.setProperty('--chat-vv-height', height);
+			}
+			if (root.style.getPropertyValue('--chat-vv-top') !== top) {
+				root.style.setProperty('--chat-vv-top', top);
+			}
+		}
+		if (open === wasOpen) return;
+		if (open) {
+			root.classList.add('chat-keyboard-open');
+		} else {
+			root.classList.remove('chat-keyboard-open');
+			root.style.removeProperty('--chat-vv-height');
+			root.style.removeProperty('--chat-vv-top');
+		}
+	}
+
+	function onViewportChange(): void {
+		if (viewportRaf) return;
+		viewportRaf = requestAnimationFrame(() => {
+			viewportRaf = 0;
+			syncChatViewport();
+		});
+	}
+
 	onMount(() => {
 		// Loads the vault key info + this device's Chat key (and checks for a rotated vault key).
 		void spicy.loadMeta(true);
+		window.addEventListener('resize', onViewportChange);
+		window.addEventListener('focusin', onViewportChange);
+		window.addEventListener('focusout', onViewportChange);
+		// Safari/Chrome fire visualViewport scroll on keyboard panning; keeping the shell pinned to
+		// offsetTop + height means the composer never drifts under the keyboard.
+		window.visualViewport?.addEventListener('resize', onViewportChange);
+		window.visualViewport?.addEventListener('scroll', onViewportChange);
+		syncChatViewport();
+		return () => {
+			if (viewportRaf) cancelAnimationFrame(viewportRaf);
+			viewportRaf = 0;
+			window.removeEventListener('resize', onViewportChange);
+			window.removeEventListener('focusin', onViewportChange);
+			window.removeEventListener('focusout', onViewportChange);
+			window.visualViewport?.removeEventListener('resize', onViewportChange);
+			window.visualViewport?.removeEventListener('scroll', onViewportChange);
+			const root = document.documentElement;
+			root.classList.remove('chat-keyboard-open');
+			root.style.removeProperty('--chat-vv-height');
+			root.style.removeProperty('--chat-vv-top');
+		};
 	});
 </script>
 
@@ -32,10 +108,10 @@
 	<title>Chat · Annoy Me</title>
 </svelte:head>
 
-<main class="screen chat-page flex min-h-dvh flex-col">
-	<!-- Sticky top banner (classic chat header): partner avatar/name + contextual status line + lock. -->
+<main class="screen chat-page flex flex-col">
+	<!-- Top banner (classic chat header): partner avatar/name + contextual status line + lock. -->
 	<header
-		class="chat-top-banner sticky top-0 z-30 -mx-5 mb-1 border-b-2 border-dashed border-[var(--hairline)] bg-[var(--paper)]/95 px-5 pb-2.5 backdrop-blur"
+		class="chat-top-banner z-30 -mx-5 mb-1 shrink-0 border-b-2 border-dashed border-[var(--hairline)] bg-[var(--paper)]/95 px-5 pb-2.5 backdrop-blur"
 	>
 		<div class="flex items-center gap-3">
 			{#if spicy.chatReady}

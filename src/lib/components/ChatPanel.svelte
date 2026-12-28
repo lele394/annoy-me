@@ -128,6 +128,7 @@
 	let swipeGesture: SwipeGesture | null = null;
 
 	let listEl = $state<HTMLDivElement | undefined>(undefined);
+	let contentEl = $state<HTMLDivElement | undefined>(undefined);
 	let composerEl = $state<HTMLDivElement | undefined>(undefined);
 
 	// ---- decrypted local media blob URLs (memory only, revoked when a message leaves the window)
@@ -193,8 +194,18 @@
 
 	// ---- scroll anchoring + sliding window ------------------------------------------------
 
+	/**
+	 * Scroll target of our own last pin-to-bottom; lets the scroll handler recognize its own
+	 * programmatic scroll even if content (e.g. a just-loaded image) grew before the scroll event.
+	 */
+	let pinnedScrollTarget: number | null = null;
+
+	/** The message list is its own scroll container inside the fixed-height chat shell. */
 	function scrollToBottom(): void {
-		window.scrollTo(0, document.documentElement.scrollHeight);
+		const el = listEl;
+		if (!el) return;
+		el.scrollTop = el.scrollHeight;
+		pinnedScrollTarget = el.scrollTop;
 	}
 
 	interface Anchor {
@@ -205,22 +216,24 @@
 
 	function captureAnchor(): Anchor | null {
 		if (!listEl) return null;
-		const height = document.documentElement.scrollHeight;
+		const height = listEl.scrollHeight;
+		const listTop = listEl.getBoundingClientRect().top;
 		for (const el of listEl.querySelectorAll<HTMLElement>('[data-chat-id]')) {
 			const rect = el.getBoundingClientRect();
-			if (rect.bottom > 0) return { id: el.dataset.chatId ?? '', top: rect.top, height };
+			if (rect.bottom > listTop) return { id: el.dataset.chatId ?? '', top: rect.top, height };
 		}
-		return { id: '', top: 0, height };
+		return { id: '', top: listTop, height };
 	}
 
 	async function restoreAnchor(anchor: Anchor | null): Promise<void> {
 		if (!anchor) return;
 		await tick();
+		if (!listEl) return;
 		const el = anchor.id
-			? listEl?.querySelector<HTMLElement>(`[data-chat-id="${anchor.id.replace(/["\\]/g, '\\$&')}"]`)
+			? listEl.querySelector<HTMLElement>(`[data-chat-id="${anchor.id.replace(/["\\]/g, '\\$&')}"]`)
 			: null;
-		if (el) window.scrollBy(0, el.getBoundingClientRect().top - anchor.top);
-		else window.scrollBy(0, document.documentElement.scrollHeight - anchor.height);
+		if (el) listEl.scrollTop += el.getBoundingClientRect().top - anchor.top;
+		else listEl.scrollTop += listEl.scrollHeight - anchor.height;
 	}
 
 	async function jumpToLatest(): Promise<void> {
@@ -318,16 +331,23 @@
 		if (rafId) return;
 		rafId = requestAnimationFrame(() => {
 			rafId = 0;
-			if (disposed) return;
-			const y = window.scrollY;
+			if (disposed || !listEl) return;
+			const y = listEl.scrollTop;
 			const dy = y - lastScrollY;
 			lastScrollY = y;
-			const doc = document.documentElement;
-			const listTop = listEl ? listEl.getBoundingClientRect().top + y : 0;
-			const atTop = y <= listTop + 100;
-			const atBottom = y + window.innerHeight >= doc.scrollHeight - 150;
-			pinnedToBottom = atBottom;
+			const atTop = y <= 100;
+			const atBottom = y + listEl.clientHeight >= listEl.scrollHeight - 150;
 			nearTop = atTop;
+			if (pinnedScrollTarget !== null && Math.abs(y - pinnedScrollTarget) <= 2) {
+				// This is still our own pin-to-bottom. Late content growth (async image blobs loading,
+				// a taller composer, the keyboard resizing the list) must not look like "user scrolled
+				// up" just because the scroll event ran after the content grew.
+				pinnedToBottom = true;
+				if (!atBottom && !sliding && loaded && !hasNewer) scrollToBottom();
+			} else {
+				pinnedScrollTarget = null;
+				pinnedToBottom = atBottom;
+			}
 			if (dy > 2) {
 				armedDown = true;
 				armedUp = false;
@@ -1323,10 +1343,22 @@
 		sendChatPresence(false);
 	}
 
-	/** The service worker tells open pages when a Chat push arrives; refresh right away. */
+	/** Notification opened while Chat is already mounted: jump to the newest messages. */
+	function onChatOpenRequest(): void {
+		if (disposed) return;
+		void jumpToLatest()
+			.then(() => {
+				if (!disposed && spicy.chatReady) return syncEnvelopes();
+			})
+			.catch(() => {});
+	}
+
+	/** The service worker tells open pages when a Chat push arrives / its notification is opened. */
 	function onServiceWorkerMessage(event: MessageEvent): void {
 		const data = event.data as { type?: string } | null;
-		if (data?.type === 'chat-received' && !disposed && spicy.chatReady) void syncEnvelopes();
+		if (disposed || !spicy.chatReady) return;
+		if (data?.type === 'open-chat') onChatOpenRequest();
+		else if (data?.type === 'chat-received') void syncEnvelopes();
 	}
 
 	function onVisibilityChange(): void {
@@ -1342,67 +1374,32 @@
 		}
 	}
 
-	let observer: ResizeObserver | null = null;
 	let ticker: number | undefined;
 	let presenceTimer: number | undefined;
 
-	// ---- mobile keyboard / visible viewport ------------------------------------------------
-	// When the on-screen keyboard opens, the layout viewport stays full-height on iOS (and on
-	// Android with the default resizes-visual widget), so a sticky composer or fixed dock can end
-	// up under or above the keyboard. We track the visual viewport: the dock is hidden while the
-	// keyboard is open, and the composer is position:fixed to the visible bottom (--chat-kb-inset)
-	// and stays glued there even while the conversation is scrolled / the visual viewport pans.
-	let keyboardOpen = $state(false);
-
-	function setComposerHeightVar(): void {
-		const root = document.documentElement;
-		const height = composerEl ? Math.ceil(composerEl.getBoundingClientRect().height) : 0;
-		if (height > 0) root.style.setProperty('--chat-composer-height', `${height}px`);
-	}
-
-	async function refreshKeyboardLayout(): Promise<void> {
-		if (disposed || typeof window === 'undefined') return;
-		const vv = window.visualViewport;
-		const layoutH = window.innerHeight || document.documentElement.clientHeight;
-		const visibleH = vv ? vv.height : layoutH;
-		const offsetTop = vv ? vv.offsetTop : 0;
-		// Distance from the layout viewport bottom to the visible bottom (keyboard height + pan).
-		const inset = Math.max(0, Math.round(layoutH - (offsetTop + visibleH)));
-		const open = inset > 120;
-		const root = document.documentElement;
-		if (open) {
-			// Update on every pan/resize so the composer cannot drift under the keyboard.
-			root.style.setProperty('--chat-kb-inset', `${inset}px`);
-		}
-		if (open === keyboardOpen) return;
-		const anchor = captureAnchor();
-		keyboardOpen = open;
-		if (open) {
-			root.classList.add('chat-keyboard-open');
-			setComposerHeightVar();
-		} else {
-			root.classList.remove('chat-keyboard-open');
-			root.style.removeProperty('--chat-kb-inset');
-		}
-		await tick();
-		setComposerHeightVar();
-		if (pinnedToBottom && !hasNewer) scrollToBottom();
-		else await restoreAnchor(anchor);
-	}
-
-	function onViewportEvent(): void {
-		void refreshKeyboardLayout();
-	}
+	// The message list scrolls inside the fixed-height Chat shell (see `.chat-page` in app.css), so
+	// page-level scrolling/restoration never moves the conversation. Keep the newest messages
+	// pinned while content or the list viewport resizes (media loading, composer growth, keyboard).
+	$effect(() => {
+		if (typeof ResizeObserver === 'undefined') return;
+		const list = listEl;
+		const content = contentEl;
+		const composer = composerEl;
+		const observer = new ResizeObserver(() => {
+			if (!disposed && pinnedToBottom && !sliding && loaded && !hasNewer) scrollToBottom();
+		});
+		if (list) observer.observe(list);
+		if (content) observer.observe(content);
+		if (composer) observer.observe(composer);
+		return () => observer.disconnect();
+	});
 
 	onMount(async () => {
-		lastScrollY = window.scrollY;
 		document.documentElement.classList.add('chat-scroll-lock');
 		document.addEventListener('visibilitychange', onVisibilityChange);
 		window.addEventListener('pagehide', onPageHide);
-		window.addEventListener('scroll', onScroll, { passive: true });
 		window.addEventListener('resize', onResize);
-		window.visualViewport?.addEventListener('resize', onViewportEvent);
-		window.visualViewport?.addEventListener('scroll', onViewportEvent);
+		window.addEventListener('am:chat-open', onChatOpenRequest);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
 		}
@@ -1414,21 +1411,18 @@
 			if (document.visibilityState === 'visible' && spicy.chatReady) sendChatPresence(true);
 		}, LIMITS.chatPresencePingMs);
 		await tick();
-		if (typeof ResizeObserver !== 'undefined') {
-			observer = new ResizeObserver(() => {
-				setComposerHeightVar();
-				if (!disposed && pinnedToBottom && !sliding && loaded && !hasNewer) scrollToBottom();
-			});
-			if (listEl) observer.observe(listEl);
-			if (composerEl) observer.observe(composerEl);
-		}
-		void refreshKeyboardLayout();
+		lastScrollY = listEl?.scrollTop ?? 0;
+		listEl?.addEventListener('scroll', onScroll, { passive: true });
 		try {
 			await jumpToLatest();
 		} catch (err) {
 			loadingInitial = false;
 			loadError = errorMessage(err, "Couldn't load chat history on this device.");
 		}
+		// One extra pin after the first paint (fonts/layout settling) before the observer settles.
+		requestAnimationFrame(() => {
+			if (!disposed && pinnedToBottom && !hasNewer && loaded) scrollToBottom();
+		});
 		void autoGrow();
 		const poller = createVisiblePoller(() => void syncEnvelopes(), E2E_POLL_MS);
 		poller.start();
@@ -1443,22 +1437,17 @@
 
 	function onResize(): void {
 		void autoGrow();
-		void refreshKeyboardLayout();
 	}
 
 	onDestroy(() => {
 		disposed = true;
 		sendChatPresence(false);
-		const root = document.documentElement;
-		root.classList.remove('chat-scroll-lock', 'chat-keyboard-open');
-		root.style.removeProperty('--chat-kb-inset');
-		root.style.removeProperty('--chat-composer-height');
+		document.documentElement.classList.remove('chat-scroll-lock');
 		document.removeEventListener('visibilitychange', onVisibilityChange);
 		window.removeEventListener('pagehide', onPageHide);
-		window.removeEventListener('scroll', onScroll);
 		window.removeEventListener('resize', onResize);
-		window.visualViewport?.removeEventListener('resize', onViewportEvent);
-		window.visualViewport?.removeEventListener('scroll', onViewportEvent);
+		window.removeEventListener('am:chat-open', onChatOpenRequest);
+		listEl?.removeEventListener('scroll', onScroll);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage);
 		}
@@ -1466,7 +1455,6 @@
 		if (presenceTimer) clearInterval(presenceTimer);
 		if (ticker) clearInterval(ticker);
 		stopPoller?.();
-		observer?.disconnect();
 		cancelActiveRecording();
 		clearRecordedVoice();
 		clearAttachment();
@@ -1474,7 +1462,7 @@
 	});
 </script>
 
-<div class="chat-panel flex flex-1 flex-col">
+<div class="chat-panel flex min-h-0 flex-1 flex-col">
 	<div bind:this={listEl} class="chat-list flex-1" data-chat-list>
 		{#if loadingInitial}
 			<div class="mt-4 space-y-3" aria-hidden="true">
@@ -1506,7 +1494,7 @@
 				</p>
 			</div>
 		{:else}
-			<div class="mt-1">
+			<div bind:this={contentEl} class="mt-auto pt-1">
 				{#each messages as message, index (message.id)}
 					{const mine = $derived(message.sender === myRole)}
 					{const day = $derived(dayOf(message.createdAt))}
@@ -1727,8 +1715,11 @@
 								</div>
 							</div>
 
-							<!-- End-tip reaction control: sits at the bubble's right end (not in the status row). -->
-							<div class="absolute -right-3 bottom-0.5 z-10 flex items-center gap-0.5">
+							<!-- Reaction control: at the bubble's outer bottom corner — right for own messages,
+							     left for the other person's messages (mirrors the bubble side). -->
+							<div
+								class="absolute bottom-0.5 z-10 flex items-center gap-0.5 {mine ? '-right-3' : '-left-3'}"
+							>
 								{#if hasReactions}
 									<button
 										type="button"
@@ -1807,15 +1798,9 @@
 		{/if}
 	</div>
 
-	<!-- Bottom view blocker: sits above the messages (z-15) but below the composer (z-20) and the
-	     dock (z-40), so bubbles scrolling down fade out and never show through under the chrome. -->
-	<div class="chat-bottom-blocker" aria-hidden="true"></div>
-
-	<!-- Composer: docked above the bottom nav (or sticky while scrolling); textarea auto-grows. -->
-	<div
-		bind:this={composerEl}
-		class="chat-composer sticky bottom-[calc(92px+env(safe-area-inset-bottom))] z-20 mt-3 shrink-0"
-	>
+	<!-- Composer: last flex row of the fixed-height Chat shell (above the dock via the shell's
+	     bottom padding); textarea auto-grows upward. -->
+	<div bind:this={composerEl} class="chat-composer relative z-20 mt-3 shrink-0">
 		<div class="rounded-[24px] border-2 border-[var(--pop-border)] bg-[var(--card)] p-2.5 shadow-[3px_3px_0_0_var(--pop-shadow)]">
 			{#if hasNewer && !sending && !recording && !voiceBlob}
 				<button

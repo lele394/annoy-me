@@ -18,13 +18,27 @@
 	// while Settings is open. The live map is a page reached from Home (and Settings → Sharing).
 	// DOCK_SECTIONS is shared with SectionSwipe (horizontal swipe between these sections).
 	let pathname = $derived(page.url.pathname);
+
+	/** Tapping Chat while already on Chat jumps to the newest messages instead of re-navigating. */
+	function onNavClick(event: MouseEvent, href: string, active: boolean): void {
+		if (!active || href !== '/chat') return;
+		if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+		event.preventDefault();
+		event.stopPropagation();
+		window.dispatchEvent(new CustomEvent('am:chat-open'));
+	}
 </script>
 
 <nav class="nav-dock" style="--nav-active: var(--coral);" aria-label="Main">
 	<div class="nav-dock-inner">
 		{#each DOCK_SECTIONS as item (item.href)}
 			{const active = $derived(item.match(pathname))}
-			<a href={item.href} class="nav-link" aria-current={active ? 'page' : undefined}>
+			<a
+				href={item.href}
+				class="nav-link"
+				aria-current={active ? 'page' : undefined}
+				onclick={(event) => onNavClick(event, item.href, active)}
+			>
 				<span class="relative">
 					<Icon name={item.icon} size={22} />
 					{#if item.href === '/' && unread > 0}
