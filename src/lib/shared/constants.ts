@@ -112,6 +112,8 @@ export const LIMITS = {
 	chatPresenceTtlMs: 20_000,
 	chatWindowSize: 60,
 	chatWindowStep: 30,
+	/** Max photos/videos picked at once for one Chat album batch. */
+	chatMaxAttachmentsPerBatch: 10,
 	chatPageDefault: 50,
 	chatPageMax: 100,
 	presenceWindowMs: 90_000,

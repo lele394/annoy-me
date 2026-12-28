@@ -85,6 +85,8 @@ export interface ChatLocalMessage {
 	readReceiptSent?: boolean;
 	/** Snapshot of the message this one replies to (absent on non-replies / older records). */
 	replyTo?: ChatReplyRef | null;
+	/** Shared by the image/video messages of one multi-attachment send (absent for single messages). */
+	albumId?: string;
 }
 
 /** Media descriptor encrypted inside a message payload (uses server relay blob ids). */
@@ -109,6 +111,8 @@ export type ChatWirePayload =
 			media: ChatWireMedia | null;
 			/** Optional quoted-message snapshot (absent/null for messages that aren't replies). */
 			replyTo?: ChatReplyRef;
+			/** Optional batch id grouping image/video messages sent together on one device. */
+			albumId?: string;
 	  }
 	| {
 			v: 1;
@@ -237,6 +241,13 @@ export function parseChatPayload(raw: unknown): ChatWirePayload | null {
 			if (!reply || reply.id === raw.id) return null;
 			replyTo = reply;
 		}
+		let albumId: string | undefined;
+		if (raw.albumId !== undefined && raw.albumId !== null) {
+			if (typeof raw.albumId !== 'string' || !CHAT_ENVELOPE_ID_RE.test(raw.albumId)) return null;
+			// Album batches only group photos/videos; never text-only or voice messages.
+			if (!media || (media.kind !== 'image' && media.kind !== 'video')) return null;
+			albumId = raw.albumId;
+		}
 		return {
 			v: 1,
 			type: 'message',
@@ -244,7 +255,8 @@ export function parseChatPayload(raw: unknown): ChatWirePayload | null {
 			createdAt,
 			text: raw.text,
 			media,
-			...(replyTo ? { replyTo } : {})
+			...(replyTo ? { replyTo } : {}),
+			...(albumId ? { albumId } : {})
 		};
 	}
 	return null;

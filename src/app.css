@@ -574,12 +574,15 @@
 	.chat-page {
 		position: fixed;
 		top: var(--chat-vv-top, 0px);
-		left: 50%;
-		transform: translateX(-50%);
+		left: 0;
+		right: 0;
 		width: 100%;
 		max-width: 560px;
 		height: var(--chat-vv-height, 100dvh);
-		margin: 0;
+		/* Centre without transform: a transformed ancestor would trap fixed children (e.g. the
+		   full-screen media viewer) inside the 560px column and under the z-40 dock. */
+		margin-inline: auto;
+		margin-block: 0;
 		padding-top: 0;
 		padding-bottom: calc(92px + env(safe-area-inset-bottom));
 		overflow-x: hidden;
@@ -624,6 +627,11 @@
 	}
 	html.chat-keyboard-open .chat-page {
 		padding-bottom: 0;
+	}
+	/* Chat's fixed shell is a stacking context; lift it above the dock while the full-screen media
+	   viewer is open (the viewer itself is z-90 inside it). */
+	html.media-viewer-open .chat-page {
+		z-index: 80;
 	}
 
 	/* Chat composer: auto-growing textarea (JS sets height; caps around 20+ lines then scrolls). */

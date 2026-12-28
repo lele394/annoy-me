@@ -51,6 +51,7 @@
 	} from '#lib/shared/spicy-crypto.ts';
 	import type { ChatBlobInfo, ChatEnvelopeListResponse, Role } from '#lib/shared/types.ts';
 	import Icon from './Icon.svelte';
+	import MediaViewer from './MediaViewer.svelte';
 	import Pip from './Pip.svelte';
 
 	// E2E Chat panel: messages are encrypted/decrypted on this device with the dedicated Chat key
@@ -69,6 +70,34 @@
 	}
 
 	let { onstatus }: Props = $props();
+
+	interface PendingAttachment {
+		key: string;
+		kind: 'image' | 'video';
+		file: File;
+		previewUrl: string;
+	}
+
+	interface ViewerItem {
+		id: string;
+		kind: 'image' | 'video';
+		mime: string;
+		fullUrl: string;
+		thumbUrl?: string | null;
+		width: number;
+		height: number;
+		createdAt: number;
+		alt?: string;
+	}
+
+	/** One rendered conversation entry: a normal message or an album of photos/videos sent together. */
+	interface ChatEntry {
+		key: string;
+		messages: ChatLocalMessage[];
+		primary: ChatLocalMessage;
+		sender: Role;
+		album: boolean;
+	}
 
 	const WINDOW_SIZE = LIMITS.chatWindowSize;
 	const SLICE = LIMITS.chatWindowStep;
@@ -158,12 +187,102 @@
 
 	function pruneMedia(keep: Set<string>): void {
 		for (const id of [...mediaObjectUrls.keys()]) {
-			if (!keep.has(id)) revokeMessageMedia(id);
+			if (!keep.has(id) && !viewerMediaIds.has(id)) revokeMessageMedia(id);
 		}
 		// Drop URLs still loading that are no longer in the window (their async loader re-checks too).
 		for (const id of [...Object.keys(mediaUrls)]) {
-			if (!keep.has(id)) revokeMessageMedia(id);
+			if (!keep.has(id) && !viewerMediaIds.has(id)) revokeMessageMedia(id);
 		}
+	}
+
+	/** Collapse consecutive image/video messages sharing an albumId into one displayed album entry. */
+	let entries = $derived.by(() => {
+		const out: ChatEntry[] = [];
+		for (let i = 0; i < messages.length; i += 1) {
+			const message = messages[i];
+			const canAlbum =
+				Boolean(message.albumId) &&
+				message.media !== null &&
+				(message.media.kind === 'image' || message.media.kind === 'video');
+			if (canAlbum) {
+				const group = [message];
+				let j = i + 1;
+				while (j < messages.length) {
+					const next = messages[j];
+					const nextMedia = next.media;
+					if (
+						next.albumId === message.albumId &&
+						next.sender === message.sender &&
+						nextMedia !== null &&
+						(nextMedia.kind === 'image' || nextMedia.kind === 'video')
+					) {
+						group.push(next);
+						j += 1;
+					} else {
+						break;
+					}
+				}
+				out.push({
+					key: `album:${message.albumId}:${message.id}`,
+					messages: group,
+					primary: message,
+					sender: message.sender,
+					album: true
+				});
+				i = j - 1;
+			} else {
+				out.push({
+					key: message.id,
+					messages: [message],
+					primary: message,
+					sender: message.sender,
+					album: false
+				});
+			}
+		}
+		return out;
+	});
+
+	function entryCaption(entry: ChatEntry): string {
+		if (!entry.album) return entry.primary.text;
+		return entry.messages.find((m) => m.text)?.text ?? '';
+	}
+
+	function albumColsClass(count: number): string {
+		if (count === 2 || count === 4) return 'grid-cols-2';
+		if (count >= 3) return 'grid-cols-3';
+		return 'grid-cols-1';
+	}
+
+	function openViewer(entry: ChatEntry, startMessageId: string): void {
+		const items: ViewerItem[] = [];
+		let start = 0;
+		for (const m of entry.messages) {
+			const urls = mediaUrls[m.id];
+			const media = m.media;
+			if (!urls?.full || !media || (media.kind !== 'image' && media.kind !== 'video')) continue;
+			if (m.id === startMessageId) start = items.length;
+			items.push({
+				id: m.id,
+				kind: media.kind,
+				mime: media.mime,
+				fullUrl: urls.full,
+				thumbUrl: urls.thumb,
+				width: media.width,
+				height: media.height,
+				createdAt: m.createdAt,
+				alt: m.text || (media.kind === 'video' ? 'Video' : 'Photo')
+			});
+		}
+		if (items.length === 0) return;
+		viewerMediaIds = new Set(items.map((i) => i.id));
+		viewer = { items, index: start };
+	}
+
+	function closeViewer(): void {
+		viewer = null;
+		viewerMediaIds = new Set();
+		pruneMedia(new Set(messages.map((m) => m.id)));
 	}
 
 	function ensureMediaLoaded(list: ChatLocalMessage[]): void {
@@ -537,7 +656,8 @@
 								text: payload.text,
 								media: localMedia,
 								reactions: { owner: null, partner: null },
-								...(payload.replyTo ? { replyTo: payload.replyTo } : {})
+								...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
+								...(payload.albumId ? { albumId: payload.albumId } : {})
 							};
 							await chatPutMessage(local);
 							added += 1;
@@ -593,10 +713,13 @@
 	// ---- composer: draft, attachments, voice recording ------------------------------------
 
 	let draft = $state('');
-	let attachment = $state<{ kind: 'image' | 'video'; file: File; previewUrl: string } | null>(null);
+	let attachments = $state<PendingAttachment[]>([]);
 	let attachMenuOpen = $state(false);
+	let viewer = $state<{ items: ViewerItem[]; index: number } | null>(null);
+	let viewerMediaIds = new Set<string>();
 	let sending = $state(false);
 	let sendStage = $state<'idle' | 'preparing' | 'encrypting' | 'uploading'>('idle');
+	let batchProgress = $state<{ index: number; total: number } | null>(null);
 	let composerError = $state<string | null>(null);
 
 	let textareaEl = $state<HTMLTextAreaElement | undefined>(undefined);
@@ -623,15 +746,18 @@
 	let recordStartedAt = 0;
 	let recordToken = 0;
 
-	let sendStageLabel = $derived(
-		sendStage === 'preparing'
-			? 'Preparing…'
-			: sendStage === 'encrypting'
-				? 'Encrypting…'
-				: sendStage === 'uploading'
-					? 'Sending…'
-					: ''
-	);
+	let sendStageLabel = $derived.by(() => {
+		const base =
+			sendStage === 'preparing'
+				? 'Preparing'
+				: sendStage === 'encrypting'
+					? 'Encrypting'
+					: sendStage === 'uploading'
+						? 'Sending'
+						: '';
+		if (!base) return '';
+		return batchProgress ? `${base} ${batchProgress.index}/${batchProgress.total}…` : `${base}…`;
+	});
 	let voiceBusy = $derived(recording || voiceStarting);
 	let canSend = $derived(
 		!voiceBusy &&
@@ -640,7 +766,7 @@
 					voiceBlob.size <= LIMITS.maxVoiceBytes &&
 					voiceDurationMs > 0 &&
 					voiceDurationMs <= LIMITS.maxVoiceDurationMs
-				: Boolean(attachment) || draft.trim().length > 0)
+				: attachments.length > 0 || draft.trim().length > 0)
 	);
 
 	async function autoGrow(): Promise<void> {
@@ -674,36 +800,68 @@
 
 	function onAttachmentPicked(event: Event): void {
 		const input = event.currentTarget as HTMLInputElement;
-		const file = input.files?.[0] ?? null;
+		const files = Array.from(input.files ?? []);
 		input.value = '';
-		if (!file) return;
+		if (files.length === 0) return;
 		composerError = null;
 		attachMenuOpen = false;
-		const video = isVideoFile(file);
-		if (!video && !file.type.toLowerCase().startsWith('image/')) {
-			composerError = 'Pick a photo or a video.';
-			return;
+		const maxMb = Math.round(LIMITS.spicyMaxVideoBytes / (1024 * 1024));
+		const maxCount = LIMITS.chatMaxAttachmentsPerBatch;
+		const alreadyHave = attachments.length;
+		if (alreadyHave === 0 && voiceBlob) {
+			// An attachment replaces any recorded voice that was waiting to be sent.
+			discardVoice();
 		}
-		if (video && file.size > LIMITS.spicyMaxVideoBytes) {
-			composerError = `That video is too large — chat videos can be up to ${Math.round(LIMITS.spicyMaxVideoBytes / (1024 * 1024))} MB.`;
-			return;
+		const next: PendingAttachment[] = [];
+		let error: string | null = null;
+		for (const file of files) {
+			if (alreadyHave + next.length >= maxCount) {
+				error = `You can send up to ${maxCount} photos or videos at once.`;
+				break;
+			}
+			const video = isVideoFile(file);
+			if (!video && !file.type.toLowerCase().startsWith('image/')) {
+				error = 'Pick photos or videos only.';
+				continue;
+			}
+			if (video && file.size > LIMITS.spicyMaxVideoBytes) {
+				error = `That video is too large — chat videos can be up to ${maxMb} MB.`;
+				continue;
+			}
+			next.push({
+				key: crypto.randomUUID(),
+				kind: video ? 'video' : 'image',
+				file,
+				previewUrl: URL.createObjectURL(file)
+			});
 		}
-		// An attachment replaces any recorded voice that was waiting to be sent.
-		discardVoice();
-		clearAttachment();
-		attachment = { kind: video ? 'video' : 'image', file, previewUrl: URL.createObjectURL(file) };
+		if (next.length > 0) attachments = [...attachments, ...next];
+		composerError = error;
 		void autoGrow();
 	}
 
-	function clearAttachment(): void {
-		if (attachment) {
+	function removeAttachment(key: string): void {
+		const target = attachments.find((item) => item.key === key);
+		if (target) {
 			try {
-				URL.revokeObjectURL(attachment.previewUrl);
+				URL.revokeObjectURL(target.previewUrl);
 			} catch {
 				// ignore
 			}
 		}
-		attachment = null;
+		attachments = attachments.filter((item) => item.key !== key);
+		void autoGrow();
+	}
+
+	function clearAttachment(): void {
+		for (const item of attachments) {
+			try {
+				URL.revokeObjectURL(item.previewUrl);
+			} catch {
+				// ignore
+			}
+		}
+		attachments = [];
 	}
 
 	function pickVoiceMime(): string | undefined {
@@ -885,14 +1043,231 @@
 		}
 	}
 
+	async function prepareAttachmentMedia(att: PendingAttachment): Promise<{
+		localMedia: ChatLocalMedia;
+		fullPlain: Blob;
+		thumbPlain: Blob | null;
+	}> {
+		if (att.kind === 'video') {
+			const prepared = await prepareSpicyVideo(att.file);
+			return {
+				fullPlain: new Blob([prepared.full], { type: prepared.mime }),
+				thumbPlain: prepared.thumb,
+				localMedia: {
+					kind: 'video',
+					mime: prepared.mime,
+					width: prepared.width,
+					height: prepared.height,
+					durationMs: prepared.durationSec ? Math.round(prepared.durationSec * 1000) : null,
+					posterMime: 'image/jpeg'
+				}
+			};
+		}
+		const prepared = await prepareSpicyImage(att.file);
+		return {
+			fullPlain: prepared.full,
+			thumbPlain: null,
+			localMedia: {
+				kind: 'image',
+				mime: 'image/jpeg',
+				width: prepared.width,
+				height: prepared.height,
+				durationMs: null,
+				posterMime: null
+			}
+		};
+	}
+
+	async function encryptAndUploadMedia(
+		key: CryptoKey,
+		localMedia: ChatLocalMedia,
+		fullPlain: Blob,
+		thumbPlain: Blob | null
+	): Promise<{ wire: ChatWireMedia; blobIds: string[] }> {
+		sendStage = 'encrypting';
+		if (localMedia.kind === 'video' && thumbPlain) {
+			const [fullCipher, posterCipher] = await Promise.all([
+				encryptLargeBlob(key, fullPlain),
+				encryptBlob(key, thumbPlain)
+			]);
+			sendStage = 'uploading';
+			const [fullUp, posterUp] = await Promise.all([
+				uploadChatBlob(fullCipher),
+				uploadChatBlob(posterCipher)
+			]);
+			return {
+				wire: wireMedia(localMedia, fullUp.id, posterUp.id),
+				blobIds: [fullUp.id, posterUp.id]
+			};
+		}
+		const cipher = await encryptBlob(key, fullPlain);
+		sendStage = 'uploading';
+		const uploaded = await uploadChatBlob(cipher);
+		return { wire: wireMedia(localMedia, uploaded.id, null), blobIds: [uploaded.id] };
+	}
+
+	async function encryptedPreviewLine(
+		key: CryptoKey,
+		text: string,
+		mediaKind: ChatLocalMedia['kind'] | null
+	): Promise<string | undefined> {
+		const notifyKey = spicy.chatNotifyKey;
+		if (!notifyKey) return undefined;
+		try {
+			return bytesToBase64(await encryptString(notifyKey, buildChatNotifyLine(text, mediaKind)));
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Send several photos/videos picked together: one encrypted message/envelope per file (so a
+	 * failure only affects that file), sharing an `albumId` so every device renders them as one
+	 * grouped album bubble. The caption/reply belong to the first item; each file can succeed or
+	 * fail independently and failed files return to the composer tray for retry.
+	 */
+	async function sendAttachmentBatch(key: CryptoKey, items: PendingAttachment[], text: string): Promise<void> {
+		sending = true;
+		composerError = null;
+		sendStage = 'preparing';
+		const savedDraft = draft;
+		// Plain copies: $state proxies cannot be structured-cloned into IndexedDB.
+		const savedReply: ChatReplyRef | null = replyTarget ? { ...replyTarget } : null;
+		const albumId = crypto.randomUUID();
+		const baseCreatedAt = Date.now();
+		// Keep preview URLs alive until each item settles (failed items go back into the tray).
+		attachments = [];
+		draft = '';
+		replyTarget = null;
+		await autoGrow();
+		const failed: PendingAttachment[] = [];
+		let sentCount = 0;
+		let firstError: unknown = null;
+		try {
+			for (let i = 0; i < items.length; i += 1) {
+				batchProgress = { index: i + 1, total: items.length };
+				const att = items[i];
+				const id = crypto.randomUUID();
+				const createdAt = baseCreatedAt + i;
+				const keys = chatLocalBlobKeys(id);
+				const caption = i === 0 ? text : '';
+				const reply = i === 0 && savedReply ? savedReply : null;
+				let inserted = false;
+				let relayAccepted = false;
+				try {
+					sendStage = 'preparing';
+					const prepared = await prepareAttachmentMedia(att);
+					await chatPutBlob(keys.full, prepared.fullPlain);
+					if (prepared.thumbPlain) await chatPutBlob(keys.thumb, prepared.thumbPlain);
+					const optimistic: ChatLocalMessage = {
+						id,
+						createdAt,
+						sender: myRole,
+						text: caption,
+						media: prepared.localMedia,
+						reactions: { owner: null, partner: null },
+						status: 'sending',
+						albumId,
+						...(reply ? { replyTo: reply } : {})
+					};
+					await chatPutMessage(optimistic);
+					inserted = true;
+					await jumpToLatest();
+					const uploaded = await encryptAndUploadMedia(
+						key,
+						prepared.localMedia,
+						prepared.fullPlain,
+						prepared.thumbPlain
+					);
+					const payload: ChatWirePayload = {
+						v: 1,
+						type: 'message',
+						id,
+						createdAt,
+						text: caption,
+						media: uploaded.wire,
+						albumId,
+						...(reply ? { replyTo: reply } : {})
+					};
+					sendStage = 'encrypting';
+					const cipher = await encryptString(key, JSON.stringify(payload));
+					const preview = await encryptedPreviewLine(key, caption, prepared.localMedia.kind);
+					sendStage = 'uploading';
+					await api.post('/api/v1/chat/envelopes', {
+						id,
+						ciphertext: bytesToBase64(cipher),
+						blobIds: uploaded.blobIds,
+						...(preview ? { preview } : {})
+					});
+					relayAccepted = true;
+					const stored: ChatLocalMessage = { ...optimistic, status: 'sent' };
+					await chatPutMessage(stored);
+					if (!disposed) messages = messages.map((m) => (m.id === id ? { ...m, status: 'sent' } : m));
+					sentCount += 1;
+					try {
+						URL.revokeObjectURL(att.previewUrl);
+					} catch {
+						// ignore
+					}
+				} catch (err) {
+					if (inserted && !relayAccepted) {
+						revokeMessageMedia(id);
+						await chatDeleteMessage(id).catch(() => {});
+						await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
+					}
+					failed.push(att);
+					if (firstError === null) firstError = err;
+				}
+			}
+			if (sentCount > 0) await jumpToLatest().catch(() => {});
+			if (failed.length > 0) {
+				if (!disposed) {
+					attachments = [...attachments, ...failed.map((att) => ({ ...att, key: crypto.randomUUID() }))];
+				} else {
+					for (const att of failed) {
+						try {
+							URL.revokeObjectURL(att.previewUrl);
+						} catch {
+							// ignore
+						}
+					}
+				}
+				const captionLost = failed.some((att) => att.key === items[0].key);
+				if (sentCount === 0 || captionLost) {
+					if (!draft.trim()) draft = savedDraft;
+					if (!replyTarget) replyTarget = savedReply;
+				}
+				const reason =
+					firstError instanceof Error && !(firstError as { status?: number }).status
+						? firstError.message
+						: errorMessage(firstError, "Couldn't send those attachments.");
+				composerError =
+					failed.length === items.length
+						? reason
+						: `${failed.length} of ${items.length} couldn't be sent — ${reason}`;
+			}
+			await autoGrow();
+		} finally {
+			sending = false;
+			sendStage = 'idle';
+			batchProgress = null;
+		}
+	}
+
 	async function sendMessage(): Promise<void> {
 		if (sending || voiceBusy) return;
 		const key = spicy.chatKey;
 		if (!key) return;
 		const text = draft.trim();
 		const voice = voiceBlob;
-		const att = attachment;
-		if (!voice && !att && !text) return;
+		const atts = attachments.map((item) => ({
+			key: item.key,
+			kind: item.kind,
+			file: item.file,
+			previewUrl: item.previewUrl
+		}));
+		const att = atts.length === 1 ? atts[0] : null;
+		if (!voice && atts.length === 0 && !text) return;
 		// Focus is restored synchronously inside the click/Enter gesture (mobile keyboards stay open).
 		if (!voice) keepComposerFocus();
 		if (text.length > MAX_TEXT) {
@@ -901,6 +1276,10 @@
 		}
 		if (navigator.onLine === false) {
 			composerError = "You're offline — reconnect to send.";
+			return;
+		}
+		if (!voice && atts.length > 1) {
+			await sendAttachmentBatch(key, atts, text);
 			return;
 		}
 		sending = true;
@@ -917,8 +1296,6 @@
 		let relayAccepted = false;
 		try {
 			let localMedia: ChatLocalMedia | null = null;
-			let wire: ChatWireMedia | null = null;
-			const blobIds: string[] = [];
 			let fullPlain: Blob | null = null;
 			let thumbPlain: Blob | null = null;
 
@@ -938,33 +1315,12 @@
 				await chatPutBlob(keys.full, fullPlain);
 			} else if (att) {
 				sendStage = 'preparing';
-				if (att.kind === 'video') {
-					const prepared = await prepareSpicyVideo(att.file);
-					fullPlain = new Blob([prepared.full], { type: prepared.mime });
-					thumbPlain = prepared.thumb;
-					localMedia = {
-						kind: 'video',
-						mime: prepared.mime,
-						width: prepared.width,
-						height: prepared.height,
-						durationMs: prepared.durationSec ? Math.round(prepared.durationSec * 1000) : null,
-						posterMime: 'image/jpeg'
-					};
-					await chatPutBlob(keys.full, fullPlain);
-					await chatPutBlob(keys.thumb, thumbPlain);
-				} else {
-					const prepared = await prepareSpicyImage(att.file);
-					fullPlain = prepared.full;
-					localMedia = {
-						kind: 'image',
-						mime: 'image/jpeg',
-						width: prepared.width,
-						height: prepared.height,
-						durationMs: null,
-						posterMime: null
-					};
-					await chatPutBlob(keys.full, fullPlain);
-				}
+				const prepared = await prepareAttachmentMedia(att);
+				fullPlain = prepared.fullPlain;
+				thumbPlain = prepared.thumbPlain;
+				localMedia = prepared.localMedia;
+				await chatPutBlob(keys.full, fullPlain);
+				if (thumbPlain) await chatPutBlob(keys.thumb, thumbPlain);
 			}
 
 			// 2) Optimistic local message (status 'sending' → dash), shown immediately at the bottom.
@@ -990,27 +1346,12 @@
 			await jumpToLatest();
 
 			// 3) Encrypt everything on this device and upload only ciphertext.
+			let wire: ChatWireMedia | null = null;
+			let blobIds: string[] = [];
 			if (localMedia && fullPlain) {
-				sendStage = 'encrypting';
-				if (localMedia.kind === 'video' && thumbPlain) {
-					const [fullCipher, posterCipher] = await Promise.all([
-						encryptLargeBlob(key, fullPlain),
-						encryptBlob(key, thumbPlain)
-					]);
-					sendStage = 'uploading';
-					const [fullUp, posterUp] = await Promise.all([
-						uploadChatBlob(fullCipher),
-						uploadChatBlob(posterCipher)
-					]);
-					blobIds.push(fullUp.id, posterUp.id);
-					wire = wireMedia(localMedia, fullUp.id, posterUp.id);
-				} else {
-					const cipher = await encryptBlob(key, fullPlain);
-					sendStage = 'uploading';
-					const uploaded = await uploadChatBlob(cipher);
-					blobIds.push(uploaded.id);
-					wire = wireMedia(localMedia, uploaded.id, null);
-				}
+				const uploaded = await encryptAndUploadMedia(key, localMedia, fullPlain, thumbPlain);
+				wire = uploaded.wire;
+				blobIds = uploaded.blobIds;
 			}
 			const payload: ChatWirePayload = {
 				v: 1,
@@ -1023,18 +1364,7 @@
 			};
 			sendStage = 'encrypting';
 			const cipher = await encryptString(key, JSON.stringify(payload));
-			// Encrypted notification preview line (the server can't read it; the recipient's service
-			// worker decrypts + appends it to the existing Chat notification).
-			let preview: string | undefined;
-			const notifyKey = spicy.chatNotifyKey;
-			if (notifyKey) {
-				try {
-					const line = buildChatNotifyLine(text, localMedia?.kind ?? null);
-					preview = bytesToBase64(await encryptString(notifyKey, line));
-				} catch {
-					preview = undefined;
-				}
-			}
+			const preview = await encryptedPreviewLine(key, text, localMedia?.kind ?? null);
 			sendStage = 'uploading';
 			await api.post('/api/v1/chat/envelopes', {
 				id,
@@ -1062,10 +1392,12 @@
 				if (!draft.trim()) draft = savedDraft;
 				if (!replyTarget) replyTarget = savedReply;
 				if (savedAttachment) {
-					attachment = {
-						...savedAttachment,
-						previewUrl: URL.createObjectURL(savedAttachment.file)
-					};
+					attachments = [
+						{
+							...savedAttachment,
+							previewUrl: URL.createObjectURL(savedAttachment.file)
+						}
+					];
 				}
 				if (savedVoice) {
 					voiceBlob = savedVoice.blob;
@@ -1321,9 +1653,16 @@
 		return message.status ?? 'sent';
 	}
 
-	function statusLabel(message: ChatLocalMessage): string {
-		const status = statusOf(message);
+	function statusLabel(status: ChatMessageStatus): string {
 		return status === 'sending' ? 'Sending' : status === 'sent' ? 'Received' : 'Read';
+	}
+
+	/** Album status: sending if any file is still uploading; read only once every file was read. */
+	function entryStatus(entry: ChatEntry): ChatMessageStatus {
+		if (!entry.album) return statusOf(entry.primary);
+		const statuses = entry.messages.map((m) => statusOf(m));
+		if (statuses.includes('sending')) return 'sending';
+		return statuses.every((s) => s === 'read') ? 'read' : 'sent';
 	}
 
 	/** Tell the server whether this user currently has Chat open + visible (skips/cancels pushes). */
@@ -1510,25 +1849,25 @@
 			</div>
 		{:else}
 			<div bind:this={contentEl} class="mt-auto pt-1">
-				{#each messages as message, index (message.id)}
-					{const mine = $derived(message.sender === myRole)}
-					{const day = $derived(dayOf(message.createdAt))}
-					{const showDay = $derived(index === 0 || dayOf(messages[index - 1].createdAt) !== day)}
-					{const groupedPrev = $derived(
-						index > 0 &&
-							messages[index - 1].sender === message.sender &&
-							dayOf(messages[index - 1].createdAt) === day
-					)}
-					{const groupedNext = $derived(
-						index < messages.length - 1 &&
-							messages[index + 1].sender === message.sender &&
-							dayOf(messages[index + 1].createdAt) === day
-					)}
-					{const media = $derived(message.media)}
-					{const urls = $derived(mediaUrls[message.id])}
-					{const hasReactions = $derived(Boolean(message.reactions.owner || message.reactions.partner))}
-					{const status = $derived(statusOf(message))}
-					{const reactionOpen = $derived(reactingId === message.id)}
+								{#each entries as entry, index (entry.key)}
+					{const primary = $derived(entry.primary)}
+					{const lastMessage = $derived(entry.messages[entry.messages.length - 1])}
+					{const mine = $derived(entry.sender === myRole)}
+					{const day = $derived(dayOf(primary.createdAt))}
+					{const prev = $derived(index > 0 ? entries[index - 1] : null)}
+					{const next = $derived(index < entries.length - 1 ? entries[index + 1] : null)}
+					{const prevDay = $derived(prev ? dayOf(prev.messages[prev.messages.length - 1].createdAt) : '')}
+					{const nextDay = $derived(next ? dayOf(next.messages[0].createdAt) : '')}
+					{const showDay = $derived(!prev || prevDay !== day)}
+					{const groupedPrev = $derived(Boolean(prev && prev.sender === entry.sender && prevDay === day))}
+					{const groupedNext = $derived(Boolean(next && next.sender === entry.sender && nextDay === day))}
+					{const media = $derived(primary.media)}
+					{const urls = $derived(mediaUrls[primary.id])}
+					{const caption = $derived(entryCaption(entry))}
+					{const hasReactions = $derived(Boolean(primary.reactions.owner || primary.reactions.partner))}
+					{const status = $derived(entryStatus(entry))}
+					{const reactionOpen = $derived(reactingId === primary.id)}
+					{const showAlbum = $derived(entry.album && entry.messages.length > 1)}
 					{#if showDay}
 						<div class="flex justify-center pb-2 pt-4 first:pt-0">
 							<span
@@ -1540,16 +1879,17 @@
 					{/if}
 					<div
 						class="flex flex-col {mine ? 'items-end' : 'items-start'} {groupedPrev ? 'mt-1.5' : 'mt-3'}"
-						data-chat-id={message.id}
-						data-chat-sender={message.sender}
+						data-chat-id={primary.id}
+						data-chat-sender={entry.sender}
 						data-chat-status={mine ? status : undefined}
+						data-chat-album={showAlbum ? entry.messages.length : undefined}
 					>
 						<!-- Sender label once per incoming group (no name/time repeated on follow-ups). -->
 						{#if !mine && !groupedPrev}
 							<p class="mb-1 flex items-center gap-1.5 px-1.5 text-[11px] font-semibold leading-none text-[var(--ink-soft)]">
 								<span
 									class="h-2 w-2 shrink-0 rounded-full border border-[var(--pop-border)]"
-									style="background: {colorFor(message.sender)};"
+									style="background: {colorFor(entry.sender)};"
 									aria-hidden="true"
 								></span>
 								{otherName}
@@ -1563,7 +1903,7 @@
 								<!-- Incoming: arrow lives at the row's left edge behind the bubble. -->
 								<div
 									class="pointer-events-none absolute left-0 top-1/2 z-0 flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--pop-border)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-[opacity,background-color,color] duration-100"
-									style="opacity: {swipeProgress(message.id)}; transform: translateY(-50%) scale({0.65 + 0.35 * swipeProgress(message.id)}); background: {swipeReady(message.id) ? colorFor(message.sender) : 'var(--card)'}; color: {swipeReady(message.id) ? 'var(--on-accent)' : 'var(--ink)'};"
+									style="opacity: {swipeProgress(primary.id)}; transform: translateY(-50%) scale({0.65 + 0.35 * swipeProgress(primary.id)}); background: {swipeReady(primary.id) ? colorFor(entry.sender) : 'var(--card)'}; color: {swipeReady(primary.id) ? 'var(--on-accent)' : 'var(--ink)'};"
 									aria-hidden="true"
 								>
 									<Icon name="reply" size={18} />
@@ -1571,7 +1911,7 @@
 							{/if}
 							<div
 								class="relative z-10 max-w-[80%]"
-								style="transform: translateX({swipeOffset(message.id)}px); transition: {swipeView?.id === message.id
+								style="transform: translateX({swipeOffset(primary.id)}px); transition: {swipeView?.id === primary.id
 									? 'none'
 									: 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)'};"
 							>
@@ -1580,7 +1920,7 @@
 									     (counter-translated) while the bubble slides right. -->
 									<div
 										class="pointer-events-none absolute top-1/2 z-0 flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--pop-border)] shadow-[2px_2px_0_0_var(--pop-shadow)] transition-[opacity,background-color,color] duration-100"
-										style="right: calc(100% + 8px); opacity: {swipeProgress(message.id)}; transform: translateX({-swipeOffset(message.id)}px) translateY(-50%) scale({0.65 + 0.35 * swipeProgress(message.id)}); background: {swipeReady(message.id) ? colorFor(message.sender) : 'var(--card)'}; color: {swipeReady(message.id) ? 'var(--on-accent)' : 'var(--ink)'};"
+										style="right: calc(100% + 8px); opacity: {swipeProgress(primary.id)}; transform: translateX({-swipeOffset(primary.id)}px) translateY(-50%) scale({0.65 + 0.35 * swipeProgress(primary.id)}); background: {swipeReady(primary.id) ? colorFor(entry.sender) : 'var(--card)'}; color: {swipeReady(primary.id) ? 'var(--on-accent)' : 'var(--ink)'};"
 										aria-hidden="true"
 									>
 										<Icon name="reply" size={18} />
@@ -1592,21 +1932,21 @@
 									class="rounded-[20px] p-[2.5px] shadow-[2px_2px_0_0_var(--pop-shadow)] {mine
 										? 'rounded-br-[8px]'
 										: 'rounded-bl-[8px]'}"
-									style="background: {colorFor(message.sender)}; touch-action: pan-y pinch-zoom;"
+									style="background: {colorFor(entry.sender)}; touch-action: pan-y pinch-zoom;"
 									role="group"
-									aria-label={`Message from ${mine ? 'you' : otherName} at ${clockOf(message.createdAt)}`}
-									onpointerdown={(event) => onBubblePointerDown(event, message)}
-									onpointermove={(event) => onBubblePointerMove(event, message)}
-									onpointerup={(event) => onBubblePointerUp(event, message)}
+									aria-label={`Message from ${mine ? 'you' : otherName} at ${clockOf(primary.createdAt)}`}
+									onpointerdown={(event) => onBubblePointerDown(event, primary)}
+									onpointermove={(event) => onBubblePointerMove(event, primary)}
+									onpointerup={(event) => onBubblePointerUp(event, primary)}
 									onpointercancel={onBubblePointerCancel}
-									ondblclick={(event) => onBubbleDoubleClick(event, message)}
+									ondblclick={(event) => onBubbleDoubleClick(event, primary)}
 								>
 								<div
 									class="rounded-[16.5px] bg-[var(--card)] px-3 pb-2 pt-2 {mine
 										? 'rounded-br-[6px]'
 										: 'rounded-bl-[6px]'}"
 								>
-									{#if message.replyTo}
+									{#if primary.replyTo}
 										<!-- Quoted snapshot of the message this one replies to (WhatsApp-style). -->
 										<div
 											class="mb-1.5 flex items-stretch gap-2 rounded-[10px] border border-[var(--hairline)] bg-[var(--paper)] px-2 py-1.5"
@@ -1614,52 +1954,116 @@
 										>
 											<span
 												class="w-[3px] shrink-0 rounded-full"
-												style="background: {colorFor(message.replyTo.sender)};"
+												style="background: {colorFor(primary.replyTo.sender)};"
 												aria-hidden="true"
 											></span>
 											<div class="min-w-0 flex-1">
 												<p
 													class="font-display text-[11px] font-semibold leading-none"
-													style="color: {colorFor(message.replyTo.sender)};"
+													style="color: {colorFor(primary.replyTo.sender)};"
 												>
-													{replySender(message.replyTo)}
+													{replySender(primary.replyTo)}
 												</p>
 												<p class="mt-1 flex items-center gap-1 text-[12px] leading-snug text-[var(--ink-soft)]">
-													{#if message.replyTo.mediaKind === 'image'}
+													{#if primary.replyTo.mediaKind === 'image'}
 														<Icon name="image" size={12} class="shrink-0" />
-													{:else if message.replyTo.mediaKind === 'video'}
+													{:else if primary.replyTo.mediaKind === 'video'}
 														<Icon name="video" size={12} class="shrink-0" />
-													{:else if message.replyTo.mediaKind === 'voice'}
+													{:else if primary.replyTo.mediaKind === 'voice'}
 														<Icon name="mic" size={12} class="shrink-0" />
 													{/if}
-													<span class="line-clamp-2 break-words">{replySnippet(message.replyTo)}</span>
+													<span class="line-clamp-2 break-words">{replySnippet(primary.replyTo)}</span>
 												</p>
 											</div>
 										</div>
 									{/if}
-									{#if media?.kind === 'image'}
+									{#if showAlbum}
+										<div class="grid w-[320px] max-w-full gap-1 {albumColsClass(entry.messages.length)}" data-chat-album-grid>
+											{#each entry.messages as item, itemIndex (item.id)}
+												{const itemMedia = $derived(item.media)}
+												{const itemUrls = $derived(mediaUrls[item.id])}
+												{#if itemUrls?.full && itemMedia}
+													<button
+														type="button"
+														class="relative block aspect-square w-full overflow-hidden rounded-[10px] border border-[var(--hairline)] bg-[var(--sunken)] transition-transform active:scale-[0.98]"
+														aria-label={`Open ${itemMedia.kind === 'video' ? 'video' : 'photo'} ${itemIndex + 1} of ${entry.messages.length} full screen`}
+														onclick={() => openViewer(entry, item.id)}
+													>
+														{#if itemMedia.kind === 'video'}
+															<img
+																src={itemUrls.thumb ?? itemUrls.full}
+																alt=""
+																class="h-full w-full object-cover"
+																loading="lazy"
+																draggable="false"
+															/>
+															<span
+																class="pointer-events-none absolute inset-0 flex items-center justify-center"
+																aria-hidden="true"
+															>
+																<span
+																	class="flex h-9 w-9 items-center justify-center rounded-full border-2 border-white/70 bg-black/55 pl-0.5 text-white shadow-[1px_1px_0_0_rgba(0,0,0,0.25)]"
+																>
+																	<Icon name="play" size={17} />
+																</span>
+															</span>
+														{:else}
+															<img
+																src={itemUrls.full}
+																alt={item.text || `Photo ${itemIndex + 1}`}
+																class="h-full w-full object-cover"
+																loading="lazy"
+																draggable="false"
+															/>
+														{/if}
+													</button>
+												{:else}
+													<div class="skeleton aspect-square w-full !rounded-[10px]"></div>
+												{/if}
+											{/each}
+										</div>
+									{:else if media?.kind === 'image'}
 										{#if urls?.full}
-											<img
-												src={urls.full}
-												alt={message.text || 'Shared attachment'}
-												class="block max-h-[300px] w-auto max-w-full rounded-[12px] border border-[var(--hairline)] object-contain"
-												loading="lazy"
-											/>
+											<button
+												type="button"
+												class="relative block w-fit max-w-full overflow-hidden rounded-[12px] border border-[var(--hairline)] transition-transform active:scale-[0.99]"
+												aria-label="Open photo full screen"
+												onclick={() => openViewer(entry, primary.id)}
+											>
+												<img
+													src={urls.full}
+													alt={primary.text || 'Shared attachment'}
+													class="block max-h-[300px] w-auto max-w-full object-contain"
+													loading="lazy"
+													draggable="false"
+												/>
+											</button>
 										{:else}
 											<div class="skeleton h-40 w-52 !rounded-[12px]"></div>
 										{/if}
 									{:else if media?.kind === 'video'}
 										{#if urls?.full}
-											<!-- svelte-ignore a11y_media_has_caption -->
-											<video
-												src={urls.full}
-												poster={urls.thumb ?? undefined}
-												controls
-												playsinline
-												preload="metadata"
-												class="block max-h-[320px] w-full max-w-[280px] rounded-[12px] bg-black object-contain"
-												aria-label={message.text || 'Shared video'}
-											></video>
+											<div class="relative w-fit max-w-full">
+												<!-- svelte-ignore a11y_media_has_caption -->
+												<video
+													src={urls.full}
+													poster={urls.thumb ?? undefined}
+													controls
+													playsinline
+													preload="metadata"
+													class="block max-h-[320px] w-full max-w-[280px] rounded-[12px] bg-black object-contain"
+													aria-label={primary.text || 'Shared video'}
+												></video>
+												<button
+													type="button"
+													class="absolute right-2 top-2 z-10 flex h-9 w-9 items-center justify-center rounded-full border-2 border-white/70 bg-black/55 text-white shadow-[1px_1px_0_0_rgba(0,0,0,0.25)] transition-transform active:scale-90"
+													aria-label="Open video full screen"
+													title="Open full screen"
+													onclick={() => openViewer(entry, primary.id)}
+												>
+													<Icon name="expand" size={16} />
+												</button>
+											</div>
 										{:else}
 											<div class="skeleton h-44 w-56 !rounded-[12px]"></div>
 										{/if}
@@ -1690,13 +2094,13 @@
 											<div class="skeleton h-10 w-56 !rounded-full"></div>
 										{/if}
 									{/if}
-									{#if message.text}
+									{#if caption}
 										<p
 											class="whitespace-pre-wrap break-words text-[15px] leading-relaxed text-[var(--ink)] {media
 												? 'mt-2'
 												: ''}"
 										>
-											{message.text}
+											{caption}
 										</p>
 									{/if}
 
@@ -1704,13 +2108,13 @@
 									     Grouped follow-ups repeat neither the sender name nor the timestamp. -->
 									{#if !groupedNext}
 										<div class="mt-1 flex items-center justify-end gap-1 text-[10px] leading-none text-[var(--ink-soft)]">
-											<span>{clockOf(message.createdAt)}</span>
+											<span>{clockOf(lastMessage.createdAt)}</span>
 											{#if mine}
 												<span
 													class="inline-flex items-center"
 													role="img"
-													aria-label={statusLabel(message)}
-													title={statusLabel(message)}
+													aria-label={statusLabel(status)}
+													title={statusLabel(status)}
 													data-chat-status-icon={status}
 												>
 													{#if status === 'sending'}
@@ -1720,7 +2124,7 @@
 													{:else}
 														<span
 															class="inline-block h-2 w-2 rounded-full"
-															style="background: {colorFor(message.sender)};"
+															style="background: {colorFor(entry.sender)};"
 														></span>
 													{/if}
 												</span>
@@ -1742,10 +2146,10 @@
 										aria-label={`Reactions on message from ${mine ? 'you' : otherName} — tap to react`}
 										aria-expanded={reactionOpen}
 										disabled={Boolean(sendingReactionId)}
-										onclick={() => toggleReactionPicker(message.id)}
+										onclick={() => toggleReactionPicker(primary.id)}
 									>
-										{#each REACTION_ORDER[message.sender] as role (role)}
-											{const reactionEmoji = $derived(message.reactions[role])}
+										{#each REACTION_ORDER[primary.sender] as role (role)}
+											{const reactionEmoji = $derived(primary.reactions[role])}
 											{#if reactionEmoji}
 												<span
 													class="flex h-5 w-5 items-center justify-center rounded-full border text-[12px]"
@@ -1762,10 +2166,10 @@
 									<button
 										type="button"
 										class="flex h-6 w-6 items-center justify-center rounded-full border border-dashed border-[var(--hairline)] bg-[var(--card)]/95 text-[var(--ink-soft)] opacity-70 shadow-[1px_1px_0_0_var(--pop-shadow)] transition-transform hover:text-[var(--ink)] hover:opacity-100 active:scale-90 disabled:opacity-50"
-										aria-label={`React to message from ${mine ? 'you' : otherName} at ${clockOf(message.createdAt)}`}
+										aria-label={`React to message from ${mine ? 'you' : otherName} at ${clockOf(primary.createdAt)}`}
 										aria-expanded={reactionOpen}
 										disabled={Boolean(sendingReactionId)}
-										onclick={() => toggleReactionPicker(message.id)}
+										onclick={() => toggleReactionPicker(primary.id)}
 									>
 										<Icon name="smile" size={13} />
 									</button>
@@ -1781,7 +2185,7 @@
 								aria-label="Choose a reaction"
 							>
 								{#each CHAT_REACTIONS as emoji (emoji)}
-									{const active = $derived(message.reactions[myRole] === emoji)}
+									{const active = $derived(primary.reactions[myRole] === emoji)}
 									<button
 										type="button"
 										class="flex h-8 w-8 items-center justify-center rounded-full text-[18px] leading-none transition-transform active:scale-90 disabled:opacity-50 {active
@@ -1789,8 +2193,8 @@
 											: 'hover:bg-[var(--sunken)]'}"
 										aria-label={active ? `Remove your ${emoji} reaction` : `React with ${emoji}`}
 										aria-pressed={active}
-										disabled={sendingReactionId === message.id}
-										onclick={() => void toggleReaction(message, emoji)}
+										disabled={sendingReactionId === primary.id}
+										onclick={() => void toggleReaction(primary, emoji)}
 									>
 										{emoji}
 									</button>
@@ -1801,7 +2205,7 @@
 									class="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-soft)] transition-transform hover:bg-[var(--sunken)] hover:text-[var(--ink)] active:scale-90"
 									aria-label="Reply to this message"
 									title="Reply"
-									onclick={() => beginReply(message)}
+									onclick={() => beginReply(primary)}
 								>
 									<Icon name="reply" size={16} />
 								</button>
@@ -1943,42 +2347,71 @@
 					</div>
 				</div>
 			{:else}
-				{#if attachment}
-					<div class="mb-2 flex items-center gap-2.5 rounded-[16px] border-2 border-[var(--hairline)] bg-[var(--paper)] p-2">
-						{#if attachment.kind === 'video'}
-							<!-- svelte-ignore a11y_media_has_caption -->
-							<video
-								src={`${attachment.previewUrl}#t=0.1`}
-								muted
-								playsinline
-								preload="metadata"
-								class="h-14 w-14 shrink-0 rounded-[10px] border border-[var(--hairline)] bg-black object-cover"
-								aria-label="Selected video preview"
-							></video>
-						{:else}
-							<img
-								src={attachment.previewUrl}
-								alt="Selected preview"
-								class="h-14 w-14 shrink-0 rounded-[10px] border border-[var(--hairline)] object-cover"
-							/>
-						{/if}
-						<div class="min-w-0 flex-1">
-							<p class="truncate font-display text-[14px] font-semibold leading-tight">
-								{attachment.file.name || (attachment.kind === 'video' ? 'Video' : 'Photo')}
+				{#if attachments.length > 0}
+					<div
+						class="mb-2 rounded-[16px] border-2 border-[var(--hairline)] bg-[var(--paper)] p-2"
+						data-chat-attachments
+					>
+						<div class="flex items-center justify-between gap-2 px-0.5 pb-1.5">
+							<p class="min-w-0 truncate text-[11px] leading-none text-[var(--ink-soft)]">
+								{#if attachments.length === 1}
+									{attachments[0].file.name || (attachments[0].kind === 'video' ? 'Video' : 'Photo')} · {attachments[0].kind === 'video'
+										? 'Video'
+										: 'Photo'} · encrypted before sending
+								{:else}
+									{attachments.length} photos &amp; videos · encrypted before sending
+								{/if}
 							</p>
-							<p class="mt-0.5 text-[11px] leading-snug text-[var(--ink-soft)]">
-								{attachment.kind === 'video' ? 'Video' : 'Photo'} · encrypted before sending
-							</p>
+							{#if attachments.length > 1}
+								<button
+									type="button"
+									class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold text-[var(--ink-soft)] hover:bg-[var(--sunken)] hover:text-[var(--ink)] disabled:opacity-50"
+									disabled={sending}
+									onclick={clearAttachment}
+								>
+									Clear all
+								</button>
+							{/if}
 						</div>
-						<button
-							type="button"
-							class="icon-btn !h-9 !w-9 shrink-0"
-							aria-label="Remove attachment"
-							disabled={sending}
-							onclick={clearAttachment}
-						>
-							<Icon name="x" size={16} />
-						</button>
+						<div class="flex gap-1.5 overflow-x-auto pb-0.5">
+							{#each attachments as item (item.key)}
+								<div class="relative h-16 w-16 shrink-0">
+									{#if item.kind === 'video'}
+										<!-- svelte-ignore a11y_media_has_caption -->
+										<video
+											src={`${item.previewUrl}#t=0.1`}
+											muted
+											playsinline
+											preload="metadata"
+											class="h-16 w-16 rounded-[10px] border border-[var(--hairline)] bg-black object-cover"
+											aria-label="Selected video preview"
+										></video>
+										<span
+											class="pointer-events-none absolute bottom-1 left-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-white"
+											aria-hidden="true"
+										>
+											<Icon name="video" size={11} />
+										</span>
+									{:else}
+										<img
+											src={item.previewUrl}
+											alt="Selected preview"
+											class="h-16 w-16 rounded-[10px] border border-[var(--hairline)] object-cover"
+										/>
+									{/if}
+									<button
+										type="button"
+										class="absolute -right-1.5 -top-1.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)] text-[var(--ink)] shadow-[1px_1px_0_0_var(--pop-shadow)] disabled:opacity-50"
+										aria-label={`Remove ${item.file.name || (item.kind === 'video' ? 'video' : 'photo')}`}
+										title="Remove"
+										disabled={sending}
+										onclick={() => removeAttachment(item.key)}
+									>
+										<Icon name="x" size={12} />
+									</button>
+								</div>
+							{/each}
+						</div>
 					</div>
 				{/if}
 
@@ -2015,14 +2448,13 @@
 					</div>
 				{/if}
 
-				<!-- Input + compact icon-only send button on one row, so Send stays visible next to
-				     the field when a mobile keyboard covers the toolbar below. -->
-				<div class="flex items-end gap-1.5">
+				<!-- Textarea on its own row; Send lives in the bottom toolbar alongside + and mic. -->
+				<div class="flex items-end">
 					<textarea
 						bind:this={textareaEl}
 						id="chat-input"
 						rows="1"
-						class="chat-input block min-w-0 flex-1 resize-none border-0 bg-transparent px-1.5 py-2 text-[16px] leading-relaxed text-[var(--ink)] placeholder:text-[var(--ink-soft)] focus:outline-none disabled:opacity-60"
+						class="chat-input block w-full min-w-0 resize-none border-0 bg-transparent px-1.5 py-2 text-[16px] leading-relaxed text-[var(--ink)] placeholder:text-[var(--ink-soft)] focus:outline-none disabled:opacity-60"
 						placeholder="Message…"
 						maxlength={MAX_TEXT}
 						value={draft}
@@ -2030,27 +2462,9 @@
 						onkeydown={onInputKeydown}
 						aria-label="Message"
 					></textarea>
-					<button
-						type="button"
-						class="btn btn-primary !h-11 !min-h-[44px] !w-11 shrink-0 !rounded-[14px] !p-0"
-						disabled={!canSend || sending}
-						aria-label="Send message"
-						title="Send"
-						onmousedown={(event) => event.preventDefault()}
-						onclick={() => void sendMessage()}
-					>
-						{#if sending}
-							<span
-								class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
-								aria-hidden="true"
-							></span>
-						{:else}
-							<Icon name="send" size={18} />
-						{/if}
-					</button>
 				</div>
 				<div class="mt-1 flex items-center justify-between gap-2">
-					<div class="flex items-center gap-0.5">
+					<div class="flex min-w-0 items-center gap-0.5">
 						<button
 							type="button"
 							class="icon-btn !h-10 !w-10"
@@ -2071,11 +2485,29 @@
 							<Icon name="mic" size={19} />
 						</button>
 						{#if sending}
-							<span class="ml-1 text-[11px] leading-none text-[var(--ink-soft)]" role="status">
+							<span class="ml-1 truncate text-[11px] leading-none text-[var(--ink-soft)]" role="status">
 								{sendStageLabel || 'Sending…'}
 							</span>
 						{/if}
 					</div>
+					<button
+						type="button"
+						class="btn btn-primary !h-10 !min-h-[40px] !w-10 shrink-0 !rounded-[14px] !p-0"
+						disabled={!canSend || sending}
+						aria-label="Send message"
+						title="Send"
+						onmousedown={(event) => event.preventDefault()}
+						onclick={() => void sendMessage()}
+					>
+						{#if sending}
+							<span
+								class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+								aria-hidden="true"
+							></span>
+						{:else}
+							<Icon name="send" size={18} />
+						{/if}
+					</button>
 				</div>
 			{/if}
 
@@ -2101,6 +2533,7 @@
 		bind:this={libraryInput}
 		type="file"
 		accept="image/*,video/*"
+		multiple
 		class="sr-only"
 		tabindex="-1"
 		aria-hidden="true"
@@ -2126,4 +2559,8 @@
 		aria-hidden="true"
 		onchange={onAttachmentPicked}
 	/>
+
+	{#if viewer}
+		<MediaViewer items={viewer.items} index={viewer.index} onclose={closeViewer} />
+	{/if}
 </div>

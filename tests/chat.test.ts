@@ -436,6 +436,48 @@ describe('chat wire payload validation + schemas', () => {
 		expect(chatReplyFallback(null)).toBe('Message');
 	});
 
+	it('accepts and validates album ids for grouped photo/video batches', () => {
+		const image = {
+			kind: 'image',
+			mime: 'image/jpeg',
+			width: 10,
+			height: 20,
+			durationMs: null,
+			fullBlobId,
+			thumbBlobId: null
+		};
+		const base = { v: 1, type: 'message', id: 'msg_12345678', createdAt: 1234, text: 'batch', media: image };
+		expect(parseChatPayload({ ...base, albumId: 'album_12345678' })).toEqual({
+			...base,
+			albumId: 'album_12345678'
+		});
+		// Absent or null albumId keeps the payload identical to older single-message payloads.
+		expect(parseChatPayload(base)).toEqual(base);
+		expect(parseChatPayload({ ...base, albumId: null })).toEqual(base);
+		// Videos can be grouped too, but only photos/videos can belong to an album.
+		expect(
+			parseChatPayload({
+				...base,
+				text: '',
+				media: { ...image, kind: 'video', mime: 'video/mp4', thumbBlobId: posterBlobId },
+				albumId: 'album_12345678'
+			})
+		).toMatchObject({ albumId: 'album_12345678' });
+		expect(parseChatPayload({ ...base, albumId: 'bad id!' })).toBeNull();
+		expect(parseChatPayload({ ...base, albumId: 42 })).toBeNull();
+		expect(
+			parseChatPayload({ v: 1, type: 'message', id: 'msg_12345678', createdAt: 1234, text: 'hi', media: null, albumId: 'album_12345678' })
+		).toBeNull();
+		expect(
+			parseChatPayload({
+				...base,
+				text: '',
+				media: { kind: 'voice', mime: 'audio/webm', width: 0, height: 0, durationMs: 5000, fullBlobId, thumbBlobId: null },
+				albumId: 'album_12345678'
+			})
+		).toBeNull();
+	});
+
 	it('validates envelope creation + ack schemas', () => {
 		const ciphertext = fakeCipher(80).toString('base64');
 		expect(ChatEnvelopeCreateSchema.safeParse({ id: 'msg_12345678', ciphertext }).success).toBe(true);
