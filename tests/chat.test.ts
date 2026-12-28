@@ -227,6 +227,27 @@ describe('chat relay envelopes', () => {
 		expect(fs.existsSync(chat.chatBlobFilePath(freshOrphan.id))).toBe(true);
 	});
 
+	it('only counts devices with an active session when sweeping delivered envelopes', async () => {
+		const ownerActive = authFor('owner');
+		const ownerSignedOut = authFor('owner');
+		const id = envId(60);
+		await chat.createChatEnvelope(owner1, { id, ciphertext: fakeCipher(80, 21) });
+		// Sender device (owner1) already has a receipt; ack from the other active devices.
+		await chat.ackChatEnvelopes(partner, [id]);
+		await chat.ackChatEnvelopes(owner2, [id]);
+		await chat.ackChatEnvelopes(ownerActive, [id]);
+		expect(chat.listChatEnvelopes(ownerSignedOut).envelopes.some((e) => e.id === id)).toBe(true);
+
+		// Signing out revokes the session; the still-present device row must not keep the
+		// ciphertext alive until the 7-day TTL.
+		db()
+			.prepare('UPDATE sessions SET revoked_at = ? WHERE device_id = ?')
+			.run(Date.now(), ownerSignedOut.device.id);
+		await chat.sweepDeliveredEnvelopes();
+		expect(db().prepare('SELECT 1 FROM chat_envelopes WHERE id = ?').get(id)).toBeUndefined();
+		expect(chat.listChatEnvelopes(ownerSignedOut).envelopes.some((e) => e.id === id)).toBe(false);
+	});
+
 	it('ack validation + limit paging', async () => {
 		await expectApiError(() => chat.ackChatEnvelopes(owner1, []), 400, 'validation_error');
 		await expectApiError(() => chat.ackChatEnvelopes(owner1, ['bad id!']), 400, 'validation_error');

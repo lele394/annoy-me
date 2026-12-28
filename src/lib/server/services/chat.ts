@@ -144,9 +144,11 @@ async function deleteEnvelopes(ids: string[]): Promise<void> {
 }
 
 /**
- * Delete every envelope that all currently existing devices (of both people) have acknowledged.
- * A new device added later is not counted for old envelopes; if a device is removed, its receipt
- * is cascaded away and the next sweep can finish delivery to the remaining devices.
+ * Delete every envelope that all currently active devices (of both people) have acknowledged.
+ * Only devices with a non-revoked session count: a signed-out device (session revoked, device
+ * row kept) must not keep ciphertext alive until the 7-day TTL. A new device added later is not
+ * counted for old envelopes; if a device is removed, its receipt cascades away and the next
+ * sweep can finish delivery to the remaining devices.
  */
 export async function sweepDeliveredEnvelopes(): Promise<number> {
 	const rows = db()
@@ -154,9 +156,12 @@ export async function sweepDeliveredEnvelopes(): Promise<number> {
 			`SELECT e.id FROM chat_envelopes e
 			 WHERE NOT EXISTS (
 			   SELECT 1 FROM devices d
-			   WHERE NOT EXISTS (
-			     SELECT 1 FROM chat_receipts r WHERE r.envelope_id = e.id AND r.device_id = d.id
-			   )
+			   WHERE EXISTS (
+			       SELECT 1 FROM sessions s WHERE s.device_id = d.id AND s.revoked_at IS NULL
+			     )
+			     AND NOT EXISTS (
+			       SELECT 1 FROM chat_receipts r WHERE r.envelope_id = e.id AND r.device_id = d.id
+			     )
 			 )`
 		)
 		.all() as Array<{ id: string }>;

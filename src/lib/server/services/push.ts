@@ -5,9 +5,10 @@ import { db, tx } from '../db';
 import { newId } from '../ids';
 import { ApiError } from '../http';
 import { logger } from '../logger';
-import { USER_IDS } from '#lib/shared/constants.ts';
+import { LIMITS, USER_IDS } from '#lib/shared/constants.ts';
 import { CHAT_NOTIFY_TAG } from '#lib/shared/chat.ts';
 import { isVideoMime } from '#lib/shared/media.ts';
+import { isAllowedPushEndpoint } from '#lib/shared/push-endpoints.ts';
 import type { MessageKind, Platform } from '#lib/shared/types.ts';
 import type { AuthContext } from './auth';
 import { isChatPresenceActive } from './chat-presence';
@@ -145,10 +146,29 @@ export function upsertSubscription(
 		userAgent: string | null;
 	}
 ): { id: string } {
+	if (!isAllowedPushEndpoint(input.endpoint)) {
+		throw new ApiError(
+			400,
+			'validation_error',
+			'That push endpoint is not from a supported Web Push provider.'
+		);
+	}
 	const now = Date.now();
 	const existing = db()
 		.prepare('SELECT id FROM push_subscriptions WHERE endpoint = ?')
 		.get(input.endpoint) as { id: string } | undefined;
+	if (!existing) {
+		const count = db()
+			.prepare('SELECT COUNT(*) AS n FROM push_subscriptions WHERE user_id = ?')
+			.get(auth.user.id) as { n: number };
+		if (count.n >= LIMITS.maxPushSubscriptionsPerUser) {
+			throw new ApiError(
+				400,
+				'validation_error',
+				'Too many push subscriptions for this account. Remove a device first.'
+			);
+		}
+	}
 	const id = existing?.id ?? newId('ps', 12);
 	db()
 		.prepare(
@@ -352,6 +372,11 @@ function classifyError(err: unknown): PushErrorCode {
 }
 
 async function sendWebPush(sub: SubscriptionRow, hint: PushHint): Promise<void> {
+	// Defence in depth: even if a legacy/tampered row contains a foreign URL, never make an
+	// outbound request to anything but a known Web Push provider (SSRF guard).
+	if (!isAllowedPushEndpoint(sub.endpoint)) {
+		throw new PushSendError('bad_request', 'Push endpoint host is not allowed.');
+	}
 	ensureVapid();
 	try {
 		await sendNotification(

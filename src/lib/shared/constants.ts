@@ -104,6 +104,8 @@ export const LIMITS = {
 	chatOrphanBlobHours: 24,
 	/** Chat push notifications: encrypted preview ciphertext cap, lines kept in one notification. */
 	chatNotifyPreviewMaxBytes: 1024,
+	/** Max push subscriptions kept per user (prevents unbounded endpoint injection / push fan-out). */
+	maxPushSubscriptionsPerUser: 20,
 	chatNotifyLinesMax: 12,
 	/** Ephemeral "Chat is open" presence: ping interval on the client, expiry on the server. */
 	chatPresencePingMs: 8000,

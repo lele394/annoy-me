@@ -5,6 +5,7 @@ import { config } from '../config';
 import { db, tx } from '../db';
 import { newId } from '../ids';
 import { ApiError } from '../http';
+import { logger } from '../logger';
 import { LIMITS } from '#lib/shared/constants.ts';
 import {
 	SPICY_KDF,
@@ -164,6 +165,9 @@ export function setSpicyKey(
 					 WHERE id = 1`
 				)
 				.run(SPICY_KDF, input.iterations, input.salt, input.wrappedCek, auth.user.id, now);
+			// Audit trail (no secrets): both signed-in members can update the wrap by design (zero-
+			// knowledge server); log which role did it so unexpected changes are visible in logs.
+			logger.warn('spicy_key_changed', { by: auth.user.role });
 		} else {
 			database
 				.prepare(

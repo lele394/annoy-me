@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { LIMITS } from './constants.ts';
 import { SPICY_KDF, SPICY_MIN_CIPHER_BYTES, isValidBase64Within } from './spicy-crypto.ts';
+import { isAllowedPushEndpoint } from './push-endpoints.ts';
 
 const trimmed = (min: number, max: number) =>
 	z
@@ -201,13 +202,10 @@ export const PushSubscribeSchema = z.object({
 		.string()
 		.min(10)
 		.max(2048)
-		.refine((value) => {
-			try {
-				return new URL(value).protocol === 'https:';
-			} catch {
-				return false;
-			}
-		}, 'endpoint must be an https URL'),
+		.refine(
+			(value) => isAllowedPushEndpoint(value),
+			'endpoint must be an https URL from a supported Web Push provider'
+		),
 	keys: z.object({
 		p256dh: z.string().min(10).max(300),
 		auth: z.string().min(4).max(100)

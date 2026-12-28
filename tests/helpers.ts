@@ -29,14 +29,20 @@ export function seedPair(ownerName = 'Alex', partnerName = 'Sam'): void {
 	insertSharing.run(PARTNER, now);
 }
 
-/** Insert a device (and return its id) without going through the invite flow. */
+/** Insert a device with one active session (and return its id) without going through the invite flow. */
 export function makeDevice(userId: string, name = 'Test device', platform: 'ios' | 'android' | 'other' = 'android'): string {
 	const id = `dev_${crypto.randomBytes(8).toString('base64url')}`;
+	const now = Date.now();
 	db()
 		.prepare(
 			'INSERT INTO devices (id, user_id, name, platform, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)'
 		)
-		.run(id, userId, name, platform, Date.now(), Date.now());
+		.run(id, userId, name, platform, now, now);
+	db()
+		.prepare(
+			'INSERT INTO sessions (id, user_id, device_id, created_at, last_used_at, expires_at) VALUES (?, ?, ?, ?, ?, 0)'
+		)
+		.run(`sess_${crypto.randomBytes(12).toString('base64url')}`, userId, id, now, now);
 	return id;
 }
 

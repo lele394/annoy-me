@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type { RequestEvent } from '@sveltejs/kit';
 import { ApiError } from './http';
 import type { AuthContext } from './services/auth';
@@ -15,13 +16,23 @@ export function requireOwner(event: RequestEvent): AuthContext {
 }
 
 export function clientIp(event: RequestEvent): string {
-	const cf = event.request.headers.get('cf-connecting-ip');
-	if (cf) return cf;
+	let remote = 'unknown';
 	try {
-		return event.getClientAddress();
+		remote = event.getClientAddress();
 	} catch {
-		return 'unknown';
+		remote = 'unknown';
 	}
+	// Trust Cloudflare's client-IP header only when the request arrived through a local tunnel
+	// (cloudflared connects from loopback). Direct LAN/remote clients cannot spoof the header to
+	// get fresh rate-limit buckets; behind a remote reverse proxy use the proxy's own IP.
+	const loopback =
+		remote === '127.0.0.1' ||
+		remote === '::1' ||
+		remote === '::ffff:127.0.0.1' ||
+		remote === '::ffff:7f00:1';
+	const cf = event.request.headers.get('cf-connecting-ip')?.trim();
+	if (loopback && cf && isIP(cf) !== 0) return cf;
+	return remote;
 }
 
 export function parseSeq(value: string | undefined): number {
