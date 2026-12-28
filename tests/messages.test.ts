@@ -772,7 +772,7 @@ describe('voice messages', () => {
 		]);
 	}
 
-	it('attaches an audio recording as a voice message: in the History timeline, but not as a picture or in likes', async () => {
+	it('attaches an audio recording as a voice message in the History timeline, likeable by either person like pictures', async () => {
 		const partner = authFor('partner');
 		const owner = authFor('owner');
 		const recording = await media.createVoiceMediaFromUpload(fakeWebm(32), 4200, partner.user.id);
@@ -827,8 +827,9 @@ describe('voice messages', () => {
 			'conflict'
 		);
 
-		// Voice messages are part of the shared thread, History timeline and push, but stay out of
-		// likes and the like-filtered lists (they have no location, so the map ignores them too).
+		// Voice messages are part of the shared thread, History timeline and push, and can be liked
+		// by either person just like pictures/videos/drawings (they have no location, so the map
+		// ignores them).
 		const ownerPage = messages.listMessages(owner, { limit: 100 });
 		expect(ownerPage.messages.some((m) => m.seq === created.message.seq && m.kind === 'voice')).toBe(true);
 		const history = messages.listPhotoHistory({ limit: 100 });
@@ -840,9 +841,41 @@ describe('voice messages', () => {
 			likes: { owner: false, partner: false },
 			media: { id: recording.id, mime: 'audio/webm', durationMs: 4200 }
 		});
-		expect(messages.listPhotoHistory({ limit: 100, likedBy: 'me' }).photos.some((p) => p.seq === created.message.seq)).toBe(false);
-		expect(messages.listPhotoHistory({ limit: 100, likedBy: 'both' }).photos.some((p) => p.seq === created.message.seq)).toBe(false);
-		expectApiError(() => messages.setMessageFavorite(owner, created.message.seq, true), 400, 'validation_error');
+		// Nobody liked it yet → not in any like-filtered list.
+		for (const likedBy of ['me', 'other', 'both'] as const) {
+			expect(messages.listPhotoHistory({ limit: 100, likedBy }).photos.some((p) => p.seq === created.message.seq)).toBe(false);
+		}
+		// Owner hearts the partner's voice message: only the owner's like is set; partner still sees favorite=false.
+		const ownerLike = messages.setMessageFavorite(owner, created.message.seq, true);
+		expect(ownerLike.favorite).toBe(true);
+		expect(ownerLike.likes).toEqual({ owner: true, partner: false });
+		const asPartner = messages.getMessageFor(partner, created.message.seq)!;
+		expect(asPartner.favorite).toBe(false);
+		expect(asPartner.likes).toEqual({ owner: true, partner: false });
+		const ownerMe = messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'me' });
+		expect(ownerMe.photos.find((p) => p.seq === created.message.seq)).toMatchObject({
+			favorite: true,
+			likes: { owner: true, partner: false }
+		});
+		expect(messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'other' }).photos.some((p) => p.seq === created.message.seq)).toBe(false);
+		expect(messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'both' }).photos.some((p) => p.seq === created.message.seq)).toBe(false);
+		// Partner hearts it too → liked by both, and the both-filter includes the voice message.
+		const partnerLike = messages.setMessageFavorite(partner, created.message.seq, true);
+		expect(partnerLike.favorite).toBe(true);
+		expect(partnerLike.likes).toEqual({ owner: true, partner: true });
+		const both = messages.listPhotoHistory({ limit: 100, viewerRole: 'partner', likedBy: 'both' });
+		expect(both.photos.find((p) => p.seq === created.message.seq)).toMatchObject({
+			favorite: true,
+			likes: { owner: true, partner: true }
+		});
+		// Owner unhearts it: partner's like stays, owner's is gone, each viewer sees their own favorite flag.
+		const ownerUnlike = messages.setMessageFavorite(owner, created.message.seq, false);
+		expect(ownerUnlike.favorite).toBe(false);
+		expect(ownerUnlike.likes).toEqual({ owner: false, partner: true });
+		expect(messages.getMessageFor(partner, created.message.seq)?.favorite).toBe(true);
+		expect(messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'me' }).photos.some((p) => p.seq === created.message.seq)).toBe(false);
+		expect(messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'other' }).photos.some((p) => p.seq === created.message.seq)).toBe(true);
+		expect(messages.listPhotoHistory({ limit: 100, viewerRole: 'owner', likedBy: 'both' }).photos.some((p) => p.seq === created.message.seq)).toBe(false);
 
 		// Location is rejected on voice messages.
 		expectApiError(

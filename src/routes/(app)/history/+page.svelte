@@ -1142,17 +1142,17 @@
 					<span class="text-xs text-[var(--ink-soft)]" role="status">Loading…</span>
 				{:else if activeLikeFilter === 'both'}
 					<span class="text-xs text-[var(--ink-soft)]">
-						Showing pictures, videos, doodles &amp; trip media liked by both of you
+						Showing everything liked by both of you
 						<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
 					</span>
 				{:else if activeLikeFilter === 'me'}
 					<span class="text-xs text-[var(--ink-soft)]">
-						Showing pictures, videos, doodles &amp; trip media liked by you
+						Showing everything liked by you
 						<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
 					</span>
 				{:else if activeLikeFilter === 'other'}
 					<span class="text-xs text-[var(--ink-soft)]">
-						Showing pictures, videos, doodles &amp; trip media liked by {otherName}
+						Showing everything liked by {otherName}
 						<button type="button" class="link-quiet ml-1" onclick={clearLikeFilters}>Show all</button>
 					</span>
 				{/if}
@@ -1164,7 +1164,7 @@
 					<Pip size={116} pose="happy" soft />
 					<h2 class="mt-2 text-[22px] leading-tight">
 						{#if activeLikeFilter === 'both'}
-							No pictures or videos liked by both yet
+							Nothing liked by both yet
 						{:else if activeLikeFilter === 'me'}
 							You haven't liked anything yet
 						{:else}
@@ -1280,7 +1280,7 @@
 											<Icon name="pencil" size={13} />
 										</span>
 									{/if}
-									<!-- Upload owner dot: who sent this picture/doodle or added this trip photo/video -->
+									<!-- Upload owner dot: who sent this media/voice message or added this trip photo/video -->
 									<span
 										class="pointer-events-none absolute bottom-1.5 right-1.5 h-3.5 w-3.5 rounded-full border-2 border-[var(--pop-border)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
 										style="background: {colorFor(tile.owner)};"

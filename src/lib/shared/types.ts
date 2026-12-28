@@ -109,7 +109,7 @@ export interface PhotoLocation {
 	source: PhotoLocationSource;
 }
 
-/** Per-person likes (hearts on the timeline, flames in Spicy) on a picture, drawing, trip photo/video or Spicy photo. */
+/** Per-person likes (hearts on the timeline, flames in Spicy) on a picture, video, drawing, voice message, trip photo/video or Spicy item. */
 export interface Likes {
 	owner: boolean;
 	partner: boolean;
@@ -127,9 +127,9 @@ export interface Message {
 	readAt: string | null;
 	/** Only set on photo messages sent with location enabled (null for videos, drawings, notes and voice). */
 	location: PhotoLocation | null;
-	/** True when the signed-in caller likes this picture/video/drawing (their own like). */
+	/** True when the signed-in caller likes this picture/video/drawing/voice message (their own like). */
 	favorite: boolean;
-	/** Who likes this picture/video/drawing — both people's likes (pictures and drawings only). */
+	/** Who likes this media message — both people's likes (pictures, drawings and voice messages only). */
 	likes: Likes;
 }
 

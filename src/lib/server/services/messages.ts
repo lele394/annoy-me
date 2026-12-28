@@ -421,16 +421,17 @@ export async function deleteMessage(auth: AuthContext, seq: number): Promise<voi
 }
 
 /**
- * Like / unlike a picture or drawing message for the signed-in caller. Each person has their own
- * like timestamp (`owner_favorited_at` / `partner_favorited_at`): either signed-in member can like
- * or unlike any picture/drawing for themselves (the other person's like is never changed; quiet
- * notes/notifications cannot be liked). Re-liking keeps the first like time for that person.
+ * Like / unlike a picture, drawing or voice message for the signed-in caller. Each person has
+ * their own like timestamp (`owner_favorited_at` / `partner_favorited_at`): either signed-in
+ * member can like or unlike any picture/video/doodle/voice message for themselves (the other
+ * person's like is never changed; quiet notes/notifications cannot be liked). Re-liking keeps the
+ * first like time for that person.
  */
 export function setMessageFavorite(auth: AuthContext, seq: number, favorite: boolean): Message {
 	const row = getMessageRow(seq);
 	if (!row) throw new ApiError(404, 'not_found', 'Message not found.');
-	if (row.kind !== 'picture' && row.kind !== 'drawing') {
-		throw new ApiError(400, 'validation_error', 'Only pictures and doodles can be liked.');
+	if (row.kind !== 'picture' && row.kind !== 'drawing' && row.kind !== 'voice') {
+		throw new ApiError(400, 'validation_error', 'Only pictures, videos, doodles and voice messages can be liked.');
 	}
 	const column = messageLikeColumn(auth.user.role);
 	const current = column === 'owner_favorited_at' ? row.owner_favorited_at : row.partner_favorited_at;
@@ -455,8 +456,8 @@ export interface PhotoHistoryQuery {
  * info, both people's likes (`likes`), the caller's own like (`favorite`) and the saved location
  * of pictures. Feeds the History timeline: pictures, videos, doodles and voice messages appear as
  * tiles and the list can be filtered to items liked by you, by the other person, or by both
- * (`likedBy`; voice messages cannot be liked, so they only appear unfiltered). Only photos can
- * carry a location, so the map naturally only picks up located photos.
+ * (`likedBy`). Only photos can carry a location, so the map naturally only picks up located
+ * photos.
  */
 export function listPhotoHistory(query: PhotoHistoryQuery): { photos: Message[]; hasMore: boolean } {
 	const { before, limit } = query;

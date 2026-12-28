@@ -5,8 +5,9 @@ import { setMessageFavorite } from '#lib/server/services/messages.ts';
 import { FavoritePatchSchema } from '#lib/shared/schemas.ts';
 
 /**
- * Heart / unheart a picture or drawing message (`{ favorite: boolean }`). Any signed-in member;
- * favorites are shared pair state. Quiet notes and notifications cannot be favorited (400).
+ * Heart / unheart a picture, video, drawing or voice message (`{ favorite: boolean }`) for the
+ * signed-in caller. Any signed-in member; each person's like is their own. Quiet notes and
+ * notifications cannot be liked (400).
  */
 export const PATCH = api(async (event) => {
 	const auth = requireAuth(event);

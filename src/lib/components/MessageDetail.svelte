@@ -20,7 +20,7 @@
 		myColor?: string;
 		otherColor?: string;
 		ondelete?: (message: Message) => void;
-		/** Like / unlike a picture or drawing as the signed-in person (the other person's like is separate). */
+		/** Like / unlike this picture, video, drawing or voice message as the signed-in person (the other person's like is separate). */
 		onfavorite?: (message: Message, favorite: boolean) => void | Promise<void>;
 	}
 
@@ -41,7 +41,8 @@
 	let video = $derived(message.kind === 'picture' && isVideoMime(message.media?.mime));
 	let label = $derived(video ? 'Video' : kindLabel(message.kind));
 	let canFavorite = $derived(
-		(message.kind === 'picture' || message.kind === 'drawing') && Boolean(message.media)
+		(message.kind === 'picture' || message.kind === 'drawing' || message.kind === 'voice') &&
+			Boolean(message.media)
 	);
 
 	async function toggleFavorite() {

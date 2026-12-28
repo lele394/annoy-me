@@ -1,7 +1,8 @@
 // Per-person likes ("hearts") helpers — shared by server filters, client filters and tests.
 //
-// Each picture/drawing and trip photo/video carries `likes: { owner, partner }` (whether that
-// person likes it). `favorite` in API payloads is the signed-in caller's own like. In the
+// Each picture, video, drawing, voice message, trip photo/video and Spicy item carries
+// `likes: { owner, partner }` (whether that person likes it). `favorite` in API payloads is the
+// signed-in caller's own like. In the
 // History timeline the two filter buttons ("Liked by you", "Liked by <name>") can be combined:
 // none = everything, one = liked by that person, both = liked by both people.
 
