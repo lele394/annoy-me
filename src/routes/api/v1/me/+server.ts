@@ -7,6 +7,7 @@ import {
 	updateHistoryMapLimit,
 	updateIncludeTripMedia,
 	updateSpicyLockMinutes,
+	updateSpicyNotifications,
 	updateTimelineStep,
 	updateTimelineWindow,
 	updateTripPhotoOrder
@@ -29,6 +30,9 @@ export const PATCH = api(async (event) => {
 	if (input.timelineWindow !== undefined) updateTimelineWindow(auth.user.id, input.timelineWindow);
 	if (input.timelineStep !== undefined) updateTimelineStep(auth.user.id, input.timelineStep);
 	if (input.spicyLockMinutes !== undefined) updateSpicyLockMinutes(auth.user.id, input.spicyLockMinutes);
+	if (input.spicyNotifications !== undefined) {
+		updateSpicyNotifications(auth.user.id, input.spicyNotifications);
+	}
 	if (input.accentColor !== undefined) updateAccentColor(auth.user.id, input.accentColor);
 	let me = getMe(auth);
 	if (input.displayName !== undefined) {

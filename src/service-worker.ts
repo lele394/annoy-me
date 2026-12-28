@@ -12,7 +12,7 @@ const PRECACHE = [...immutable.map((entry) => entry.path), ...assets.map((entry)
 
 interface PushHint {
 	v?: number;
-	type?: 'message' | 'test' | 'location_request';
+	type?: 'message' | 'test' | 'location_request' | 'spicy';
 	seq?: number;
 	kind?: string;
 	title?: string;
@@ -131,26 +131,46 @@ self.addEventListener('push', (event) => {
 	}
 	const isTest = hint.type === 'test';
 	const isLocationRequest = hint.type === 'location_request';
-	const title = isTest ? 'Annoy Me' : hint.title || (isLocationRequest ? 'Location request' : 'Annoy Me');
+	const isSpicy = hint.type === 'spicy';
+	const title = isTest
+		? 'Annoy Me'
+		: hint.title || (isLocationRequest ? 'Location request' : isSpicy ? 'Spicy' : 'Annoy Me');
 	const body = isTest
 		? 'Test notification — it works! 🔔'
-		: hint.body || (isLocationRequest ? 'has requested a location update' : 'Sent you something');
+		: hint.body ||
+			(isLocationRequest
+				? 'has requested a location update'
+				: isSpicy
+					? 'Something spicy happened 🔥'
+					: 'Sent you something');
 	const seq = typeof hint.seq === 'number' ? hint.seq : undefined;
-	const targetUrl = hint.url || (seq ? `/?m=${seq}` : '/');
+	const targetUrl = hint.url || (seq ? `/?m=${seq}` : isLocationRequest ? '/' : isSpicy ? '/spicy' : '/');
 
 	event.waitUntil(
 		(async () => {
 			await self.registration.showNotification(title, {
 				body,
-				tag: hint.tag || (isLocationRequest ? 'location-request' : seq ? `msg-${seq}` : 'annoy'),
+				tag:
+					hint.tag ||
+					(isLocationRequest ? 'location-request' : isSpicy ? 'spicy' : seq ? `msg-${seq}` : 'annoy'),
 				icon: '/icons/icon-192.png',
 				badge: '/icons/badge-72.png',
-				data: { url: targetUrl, seq, kind: isLocationRequest ? 'location_request' : 'message' },
+				data: {
+					url: targetUrl,
+					seq,
+					kind: isLocationRequest ? 'location_request' : isSpicy ? 'spicy' : 'message'
+				},
 				timestamp: Date.now()
 			} as NotificationOptions);
 			const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
 			for (const client of clients) {
-				client.postMessage(isLocationRequest ? { type: 'location-request' } : { type: 'push-received', seq });
+				client.postMessage(
+					isLocationRequest
+						? { type: 'location-request' }
+						: isSpicy
+							? { type: 'spicy-received' }
+							: { type: 'push-received', seq }
+				);
 			}
 		})()
 	);
@@ -161,7 +181,7 @@ self.addEventListener('notificationclick', (event) => {
 	const data = (event.notification.data ?? {}) as {
 		url?: string;
 		seq?: number;
-		kind?: 'message' | 'location_request';
+		kind?: 'message' | 'location_request' | 'spicy';
 	};
 	const target = new URL(data.url || '/', self.location.origin).href;
 	event.waitUntil(
@@ -177,7 +197,9 @@ self.addEventListener('notificationclick', (event) => {
 				existing.postMessage(
 					data.kind === 'location_request'
 						? { type: 'location-request' }
-						: { type: 'open-message', seq: data.seq ?? null }
+						: data.kind === 'spicy'
+							? { type: 'open-spicy' }
+							: { type: 'open-message', seq: data.seq ?? null }
 				);
 				return;
 			}

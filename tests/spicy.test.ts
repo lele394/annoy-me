@@ -5,7 +5,7 @@ import { config } from '../src/lib/server/config.ts';
 import { db } from '../src/lib/server/db/index.ts';
 import { ApiError } from '../src/lib/server/http.ts';
 import { SpicyRatingPatchSchema } from '../src/lib/shared/schemas.ts';
-import { authFor, seedPair } from './helpers.ts';
+import { authFor, makeDevice, seedPair } from './helpers.ts';
 import type { AuthContext } from '../src/lib/server/services/auth.ts';
 
 let spicy: typeof import('../src/lib/server/services/spicy.ts');
@@ -452,8 +452,8 @@ describe('spicy shared notes (ciphertext only)', () => {
 	});
 });
 
-describe('spicy reset + no notifications', () => {
-	it('creates no messages and no push jobs for Spicy content', async () => {
+describe('spicy reset + message isolation', () => {
+	it('creates no messages and (with push disabled) no push jobs for Spicy content', async () => {
 		const count = (table: string) =>
 			(db().prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
 		const messagesBefore = count('messages');
@@ -490,5 +490,109 @@ describe('spicy reset + no notifications', () => {
 		// A fresh setup after a reset gets a brand-new vault key id (local device caches go stale).
 		const fresh = spicy.setSpicyKey(owner, keyInput());
 		expect(fresh.keyId).not.toBe(oldKeyId);
+	});
+});
+
+describe('spicy notifications', () => {
+	let subSeq = 0;
+	function addSubscription(userId: string): string {
+		subSeq += 1;
+		const id = `ps_test_${subSeq}_${Date.now()}`;
+		const deviceId = makeDevice(userId);
+		const now = Date.now();
+		db()
+			.prepare(
+				`INSERT INTO push_subscriptions (id, device_id, user_id, endpoint, p256dh, auth, created_at, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+			)
+			.run(id, deviceId, userId, `https://push.example/${userId}/${subSeq}`, 'p256dh-test', 'auth-test', now, now);
+		return id;
+	}
+
+	it('enqueues a content-free "Something spicy happened 🔥" push for new pictures and notes, unless the recipient opted out', async () => {
+		const previousPush = config.pushEnabled;
+		config.pushEnabled = true;
+		const createdSubs: string[] = [];
+		try {
+			db().prepare('UPDATE users SET spicy_notifications = 1').run();
+			const partnerSub1 = addSubscription('usr_partner');
+			const partnerSub2 = addSubscription('usr_partner');
+			const ownerSub = addSubscription('usr_owner');
+			createdSubs.push(partnerSub1, partnerSub2, ownerSub);
+
+			const spicyJobs = () =>
+				db()
+					.prepare(
+						`SELECT j.id, j.message_seq, j.status, j.subscription_id, j.hint_json, s.user_id
+						 FROM push_jobs j JOIN push_subscriptions s ON s.id = j.subscription_id
+						 WHERE j.hint_json IS NOT NULL ORDER BY j.id`
+					)
+					.all() as Array<{
+					id: number;
+					message_seq: number | null;
+					status: string;
+					subscription_id: string;
+					hint_json: string;
+					user_id: string;
+				}>;
+
+			// Owner adds a picture → jobs for both of the partner's subscriptions only.
+			spicy.setSpicyKey(owner, keyInput());
+			const item = await spicy.createSpicyItem(owner, parts(200, 80, 40, 6));
+			let jobs = spicyJobs();
+			expect(jobs).toHaveLength(2);
+			expect(jobs.map((job) => job.subscription_id).sort()).toEqual([partnerSub1, partnerSub2].sort());
+			for (const job of jobs) {
+				expect(job.user_id).toBe('usr_partner');
+				expect(job.status).toBe('pending');
+				expect(job.message_seq).toBeNull();
+				expect(JSON.parse(job.hint_json)).toEqual({
+					v: 1,
+					type: 'spicy',
+					title: 'Alex',
+					body: 'Something spicy happened 🔥',
+					tag: 'spicy',
+					url: '/spicy'
+				});
+				// Content-free: no item id or ciphertext in the payload.
+				expect(job.hint_json).not.toContain(item.id);
+			}
+
+			// Partner adds a note → one job for the owner's subscription, title = partner's name.
+			spicy.createSpicyNote(partner, b64(100, 6));
+			jobs = spicyJobs();
+			expect(jobs).toHaveLength(3);
+			const ownerJob = jobs.find((job) => job.user_id === 'usr_owner');
+			expect(ownerJob?.subscription_id).toBe(ownerSub);
+			expect(JSON.parse(ownerJob!.hint_json)).toMatchObject({
+				type: 'spicy',
+				title: 'Sam',
+				body: 'Something spicy happened 🔥',
+				url: '/spicy'
+			});
+
+			// Editing a note, liking or rating an item does not notify again.
+			const jobsBeforeEdits = jobs.length;
+			spicy.updateSpicyNote(owner, spicy.listSpicyNotes()[0].id, b64(101, 7));
+			spicy.setSpicyItemFavorite(partner, item.id, true);
+			spicy.setSpicyItemRating(partner, item.id, 4);
+			expect(spicyJobs()).toHaveLength(jobsBeforeEdits);
+
+			// Partner turns Spicy notifications off → owner adding a picture or note makes no partner jobs.
+			db().prepare("UPDATE users SET spicy_notifications = 0 WHERE id = 'usr_partner'").run();
+			await spicy.createSpicyItem(owner, parts(205, 81, 41, 8));
+			spicy.createSpicyNote(owner, b64(102, 9));
+			expect(spicyJobs()).toHaveLength(jobsBeforeEdits);
+
+			// Owner still has notifications on → partner adding a note still notifies the owner.
+			spicy.createSpicyNote(partner, b64(103, 10));
+			const after = spicyJobs();
+			expect(after).toHaveLength(jobsBeforeEdits + 1);
+			expect(after[after.length - 1]).toMatchObject({ user_id: 'usr_owner', subscription_id: ownerSub });
+		} finally {
+			config.pushEnabled = previousPush;
+			db().prepare('UPDATE users SET spicy_notifications = 1').run();
+			for (const id of createdSubs) db().prepare('DELETE FROM push_subscriptions WHERE id = ?').run(id);
+		}
 	});
 });

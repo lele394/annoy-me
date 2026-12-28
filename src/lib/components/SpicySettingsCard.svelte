@@ -11,6 +11,7 @@
 	import SecretInput from './SecretInput.svelte';
 	import Sheet from './Sheet.svelte';
 	import SpicyKeypad from './SpicyKeypad.svelte';
+	import Switch from './Switch.svelte';
 
 	interface Props {
 		myRole: Role;
@@ -46,6 +47,10 @@
 	let savingLock = $state(false);
 
 	let me = $derived(session.me);
+
+	// ---- Spicy push notifications ("Something spicy happened 🔥") on/off
+	let savingNotify = $state(false);
+	let notifyEnabled = $derived(me?.config.spicyNotifications !== false);
 	let cryptoAvailable = $derived(isSpicyCryptoAvailable());
 	let keyInfo = $derived(spicy.keyInfo);
 	let hasKey = $derived(spicy.hasKey);
@@ -269,6 +274,23 @@
 			savingLock = false;
 		}
 	}
+
+	async function saveSpicyNotifications(next: boolean): Promise<void> {
+		if (savingNotify || !me) return;
+		savingNotify = true;
+		try {
+			const res = await api.patch<{ user: typeof me.user; config: typeof me.config }>(
+				'/api/v1/me',
+				{ spicyNotifications: next }
+			);
+			session.setMe({ ...me, user: res.user, config: res.config });
+			toasts.show(next ? 'Spicy notifications on' : 'Spicy notifications off', 'success');
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't save that setting."), 'error');
+		} finally {
+			savingNotify = false;
+		}
+	}
 </script>
 
 <section class="card mt-4 overflow-hidden" id="spicy-settings" aria-labelledby="spicy-settings-heading">
@@ -461,6 +483,23 @@
 				</button>
 			</div>
 		{/if}
+
+		<!-- Spicy-specific notifications (new Spicy photo or note) -->
+		<div class="mt-4 flex items-start justify-between gap-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] px-3.5 py-3">
+			<div class="min-w-0">
+				<p class="font-display text-[15px] leading-tight">Spicy notifications</p>
+				<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
+					Notify me when {otherName} adds a Spicy photo or note — "Something spicy happened 🔥".
+				</p>
+			</div>
+			<Switch
+				checked={notifyEnabled}
+				onchange={(next) => void saveSpicyNotifications(next)}
+				label="Spicy notifications"
+				tone="coral"
+				disabled={savingNotify || !me}
+			/>
+		</div>
 	</div>
 </section>
 

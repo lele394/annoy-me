@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+	SPICY_PUSH_BODY,
 	buildLocationRequestHint,
 	buildMessageHint,
+	buildSpicyHint,
 	testHint
 } from '../src/lib/server/services/push.ts';
 
@@ -79,6 +81,21 @@ describe('buildMessageHint', () => {
 
 	it('builds the test hint', () => {
 		expect(testHint()).toEqual({ v: 1, type: 'test' });
+	});
+});
+
+describe('buildSpicyHint', () => {
+	it('is a content-free "Something spicy happened 🔥" doorbell that opens Spicy', () => {
+		expect(SPICY_PUSH_BODY).toBe('Something spicy happened 🔥');
+		expect(buildSpicyHint('Sam')).toEqual({
+			v: 1,
+			type: 'spicy',
+			title: 'Sam',
+			body: 'Something spicy happened 🔥',
+			tag: 'spicy',
+			url: '/spicy'
+		});
+		expect(buildSpicyHint('').title).toBe('Spicy');
 	});
 });
 

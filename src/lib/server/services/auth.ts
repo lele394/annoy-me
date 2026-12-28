@@ -26,11 +26,12 @@ interface UserRow {
 	timeline_window: number;
 	timeline_step: number;
 	spicy_lock_minutes: number;
+	spicy_notifications: number;
 	accent_color: string | null;
 }
 
 const USER_COLUMNS =
-	'id, role, display_name, claimed_at, history_map_limit, trip_photo_order, include_trip_media, timeline_window, timeline_step, spicy_lock_minutes, accent_color';
+	'id, role, display_name, claimed_at, history_map_limit, trip_photo_order, include_trip_media, timeline_window, timeline_step, spicy_lock_minutes, spicy_notifications, accent_color';
 
 export function sessionCookieName(): string {
 	return config.isProd ? '__Host-session' : 'session';
@@ -602,6 +603,13 @@ export function updateSpicyLockMinutes(userId: string, minutes: number): number 
 	return next;
 }
 
+/** Per-user setting: notify me when the other person adds a Spicy photo or note (default ON). */
+export function updateSpicyNotifications(userId: string, enabled: boolean): boolean {
+	const value = enabled === true;
+	db().prepare('UPDATE users SET spicy_notifications = ? WHERE id = ?').run(value ? 1 : 0, userId);
+	return value;
+}
+
 /** Per-person accent colour ("#rrggbb"). Invalid values are refused with 400 validation_error. */
 export function updateAccentColor(userId: string, color: string): string {
 	const normalized = normalizeAccentColor(color);
@@ -686,6 +694,8 @@ export function getMe(auth: AuthContext): Me {
 			timelineWindow,
 			timelineStep,
 			spicyLockMinutes,
+			// Default ON: only an explicit opt-out (0) silences Spicy notifications for this user.
+			spicyNotifications: self ? self.spicy_notifications !== 0 : true,
 			maxTextLength: LIMITS.maxTextLength,
 			maxCaptionLength: LIMITS.maxCaptionLength,
 			maxUploadBytes: LIMITS.maxUploadBytes,

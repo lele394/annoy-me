@@ -20,7 +20,7 @@ export type PushErrorCode =
 
 export interface PushHint {
 	v: 1;
-	type: 'message' | 'test' | 'location_request';
+	type: 'message' | 'test' | 'location_request' | 'spicy';
 	seq?: number;
 	kind?: MessageKind;
 	title?: string;
@@ -28,6 +28,9 @@ export interface PushHint {
 	tag?: string;
 	url?: string;
 }
+
+/** Content-free doorbell for new Spicy content (the server never sees the ciphertext plaintext). */
+export const SPICY_PUSH_BODY = 'Something spicy happened 🔥';
 
 let vapidConfigured = false;
 
@@ -71,6 +74,18 @@ export function buildMessageHint(
 		body,
 		tag: `msg-${message.seq}`,
 		url: `/?m=${message.seq}`
+	};
+}
+
+/** "Something spicy happened 🔥" — hints that the other person added a Spicy photo or note. */
+export function buildSpicyHint(senderName: string): PushHint {
+	return {
+		v: 1,
+		type: 'spicy',
+		title: senderName || 'Spicy',
+		body: SPICY_PUSH_BODY,
+		tag: 'spicy',
+		url: '/spicy'
 	};
 }
 
@@ -189,6 +204,39 @@ export function enqueuePushJobs(
 	for (const sub of subs) insert.run(message.seq, sub.id, now, now);
 }
 
+/**
+ * Enqueue a content-free Spicy notification for the other person's enabled subscriptions when
+ * they add a Spicy picture or note. Skipped when push is disabled or the recipient turned off
+ * Spicy notifications in Settings. The stored hint JSON never contains any Spicy content.
+ */
+export function enqueueSpicyPush(
+	database: DatabaseSync,
+	message: { senderId: string; senderName: string },
+	now: number
+): number {
+	if (!config.pushEnabled) return 0;
+	const recipientId = message.senderId === USER_IDS.owner ? USER_IDS.partner : USER_IDS.owner;
+	const prefs = database
+		.prepare('SELECT spicy_notifications FROM users WHERE id = ?')
+		.get(recipientId) as { spicy_notifications: number } | undefined;
+	if (!prefs || prefs.spicy_notifications === 0) return 0;
+	const subs = database
+		.prepare(
+			`SELECT id FROM push_subscriptions
+			 WHERE user_id = ? AND disabled_at IS NULL`
+		)
+		.all(recipientId) as Array<{ id: string }>;
+	if (subs.length === 0) return 0;
+	const hintJson = JSON.stringify(buildSpicyHint(message.senderName));
+	const insert = database.prepare(
+		`INSERT INTO push_jobs
+		   (message_seq, subscription_id, provider, status, attempts, next_attempt_at, created_at, hint_json)
+		 VALUES (NULL, ?, 'webpush', 'pending', 0, ?, ?, ?)`
+	);
+	for (const sub of subs) insert.run(sub.id, now, now, hintJson);
+	return subs.length;
+}
+
 // ---------------------------------------------------------------------------
 // Sending
 // ---------------------------------------------------------------------------
@@ -234,17 +282,46 @@ const MAX_FAILURES_BEFORE_DISABLE = 10;
 
 interface DueJobRow {
 	job_id: number;
-	message_seq: number;
+	message_seq: number | null;
 	subscription_id: string;
 	attempts: number;
-	kind: MessageKind;
+	hint_json: string | null;
+	kind: MessageKind | null;
 	body: string | null;
-	preview: number;
-	sender_name: string;
+	preview: number | null;
+	sender_name: string | null;
 	endpoint: string;
 	p256dh: string;
 	auth: string;
 	failure_count: number;
+}
+
+function hintForJob(job: DueJobRow): PushHint {
+	if (job.hint_json) {
+		try {
+			const parsed = JSON.parse(job.hint_json) as PushHint;
+			if (parsed && typeof parsed === 'object') return parsed;
+		} catch {
+			// fall through to a generic hint
+		}
+		return {
+			v: 1,
+			type: 'spicy',
+			title: job.sender_name || 'Spicy',
+			body: SPICY_PUSH_BODY,
+			tag: 'spicy',
+			url: '/spicy'
+		};
+	}
+	return buildMessageHint(
+		{
+			seq: job.message_seq ?? 0,
+			kind: job.kind ?? 'notify',
+			body: job.body,
+			preview: job.preview === 1
+		},
+		job.sender_name ?? 'Annoy Me'
+	);
 }
 
 /** Drain due push jobs. Safe to call repeatedly; returns number of jobs processed. */
@@ -252,12 +329,12 @@ export async function processPushJobs(now = Date.now()): Promise<number> {
 	if (!config.pushEnabled) return 0;
 	const due = db()
 		.prepare(
-			`SELECT j.id AS job_id, j.message_seq, j.subscription_id, j.attempts,
+			`SELECT j.id AS job_id, j.message_seq, j.subscription_id, j.attempts, j.hint_json,
 			        m.kind, m.body, m.preview, u.display_name AS sender_name,
 			        s.endpoint, s.p256dh, s.auth, s.failure_count
 			 FROM push_jobs j
-			 JOIN messages m ON m.seq = j.message_seq
-			 JOIN users u ON u.id = m.sender_id
+			 LEFT JOIN messages m ON m.seq = j.message_seq
+			 LEFT JOIN users u ON u.id = m.sender_id
 			 JOIN push_subscriptions s ON s.id = j.subscription_id
 			 WHERE j.status = 'pending' AND j.next_attempt_at <= ?
 			 ORDER BY j.id ASC LIMIT 20`
@@ -275,10 +352,7 @@ export async function processPushJobs(now = Date.now()): Promise<number> {
 			failure_count: job.failure_count,
 			disabled_at: null
 		};
-		const hint = buildMessageHint(
-			{ seq: job.message_seq, kind: job.kind, body: job.body, preview: job.preview === 1 },
-			job.sender_name
-		);
+		const hint = hintForJob(job);
 		try {
 			await sendWebPush(sub, hint);
 			const done = Date.now();

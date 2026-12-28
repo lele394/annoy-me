@@ -43,6 +43,8 @@ export interface MeConfig {
 	 * tapping Lock always locks right away.
 	 */
 	spicyLockMinutes: number;
+	/** Per-user setting: notify me when the other person adds a Spicy photo or note (default ON). */
+	spicyNotifications: boolean;
 	maxTextLength: number;
 	maxCaptionLength: number;
 	maxUploadBytes: number;

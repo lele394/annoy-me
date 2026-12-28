@@ -10,7 +10,7 @@ export const GET = api(async (event) => {
 	return json({ notes: listSpicyNotes() });
 });
 
-/** Create a shared Spicy note from its encrypted body. No notifications are sent for Spicy. */
+/** Create a shared Spicy note from its encrypted body (sends a content-free "Something spicy happened 🔥" push). */
 export const POST = api(async (event) => {
 	const auth = requireAuth(event);
 	checkRateLimit(`spicy:notes:${auth.user.id}`, 300, 60 * 60 * 1000);

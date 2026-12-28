@@ -623,6 +623,19 @@ describe('profile', () => {
 		}).config.spicyLockMinutes).toBe(3);
 		auth.updateSpicyLockMinutes('usr_partner', 3);
 
+		// Spicy notifications: per user, ON by default; either person can turn theirs off.
+		expect(me.config.spicyNotifications).toBe(true);
+		expect(auth.updateSpicyNotifications('usr_partner', false)).toBe(false);
+		expect(auth.getMe({ ...ctx, user: updated }).config.spicyNotifications).toBe(false);
+		expect(auth.getMe({
+			user: { id: 'usr_owner', role: 'owner', displayName: 'Alex' },
+			device: ctx.device,
+			sessionId: ctx.sessionId,
+			token: ctx.token
+		}).config.spicyNotifications).toBe(true);
+		expect(auth.updateSpicyNotifications('usr_partner', true)).toBe(true);
+		expect(auth.getMe({ ...ctx, user: updated }).config.spicyNotifications).toBe(true);
+
 		// Accent colours: defaults are sky (owner) / coral (partner); each person picks their own.
 		const ownerCtx = {
 			user: { id: 'usr_owner', role: 'owner' as const, displayName: 'Alex', accentColor: '#6b9bff' },
@@ -654,6 +667,8 @@ describe('profile', () => {
 		expect(ProfilePatchSchema.safeParse({ spicyLockMinutes: 61 }).success).toBe(false);
 		expect(ProfilePatchSchema.safeParse({ spicyLockMinutes: -1 }).success).toBe(false);
 		expect(ProfilePatchSchema.safeParse({ spicyLockMinutes: 2.5 }).success).toBe(false);
+		expect(ProfilePatchSchema.safeParse({ spicyNotifications: false }).success).toBe(true);
+		expect(ProfilePatchSchema.safeParse({ spicyNotifications: 'no' }).success).toBe(false);
 		expect(ProfilePatchSchema.safeParse({}).success).toBe(false);
 
 		// While the partner hasn't joined, the owner sees claimed: false.

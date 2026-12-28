@@ -23,9 +23,11 @@ import type {
 	SpicyNote
 } from '#lib/shared/types.ts';
 import type { AuthContext } from './auth';
+import { enqueueSpicyPush } from './push';
 
 // The server treats everything here as opaque ciphertext. It never sniffs, decodes, normalises or
-// logs Spicy content, and it never creates push jobs for it.
+// logs Spicy content. New pictures and notes enqueue a content-free doorbell push ("Something
+// spicy happened 🔥") for the other person, unless they turned Spicy notifications off.
 
 const ITEM_ID_RE = /^spi_[A-Za-z0-9_-]{8,64}$/;
 const NOTE_ID_RE = /^spn_[A-Za-z0-9_-]{8,64}$/;
@@ -258,12 +260,15 @@ export async function createSpicyItem(
 		await writeAtomic(itemFilePath(id, 'full'), parts.full);
 		await writeAtomic(itemFilePath(id, 'thumb'), parts.thumb);
 		await writeAtomic(itemFilePath(id, 'meta'), parts.meta);
-		db()
-			.prepare(
-				`INSERT INTO spicy_items (id, added_by, created_at, updated_at, full_bytes, thumb_bytes, meta_bytes)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`
-			)
-			.run(id, auth.user.id, now, now, parts.full.length, parts.thumb.length, parts.meta.length);
+		tx((database) => {
+			database
+				.prepare(
+					`INSERT INTO spicy_items (id, added_by, created_at, updated_at, full_bytes, thumb_bytes, meta_bytes)
+					 VALUES (?, ?, ?, ?, ?, ?, ?)`
+				)
+				.run(id, auth.user.id, now, now, parts.full.length, parts.thumb.length, parts.meta.length);
+			enqueueSpicyPush(database, { senderId: auth.user.id, senderName: auth.user.displayName }, now);
+		});
 	} catch (err) {
 		await removeItemFiles(id);
 		throw err;
@@ -462,11 +467,14 @@ export function createSpicyNote(auth: AuthContext, body: string): SpicyNote {
 	validateNoteBody(body);
 	const id = newId('spn', 16);
 	const now = Date.now();
-	db()
-		.prepare(
-			'INSERT INTO spicy_notes (id, added_by, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
-		)
-		.run(id, auth.user.id, body, now, now);
+	tx((database) => {
+		database
+			.prepare(
+				'INSERT INTO spicy_notes (id, added_by, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
+			)
+			.run(id, auth.user.id, body, now, now);
+		enqueueSpicyPush(database, { senderId: auth.user.id, senderName: auth.user.displayName }, now);
+	});
 	const row = db().prepare(`${SELECT_NOTE} WHERE n.id = ?`).get(id) as SpicyNoteRow | undefined;
 	if (!row) throw new ApiError(500, 'internal_error', 'Could not save the Spicy note.');
 	return noteRowToApi(row);
