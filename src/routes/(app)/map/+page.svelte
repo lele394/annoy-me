@@ -34,6 +34,7 @@
 	let loadError = $state<string | null>(null);
 	let offlineMode = $state(false);
 	let offline = $derived(online.offline || session.readOnly || offlineMode);
+	let showOffline = $derived(online.uiOffline || session.uiOffline);
 	let mapRef = $state<{ recenter: () => void } | null>(null);
 
 	let requesting = $state(false);
@@ -213,7 +214,7 @@
 		{/if}
 	</p>
 
-	{#if offline && (self || other)}
+	{#if showOffline && (self || other)}
 		<div
 			class="mt-3 flex items-start gap-2.5 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--butter-soft)] px-3.5 py-3 text-sm leading-relaxed"
 			role="status"
@@ -259,7 +260,7 @@
 				<Icon name="refresh" size={16} /> Try again
 			</button>
 		</div>
-	{:else if offline}
+	{:else if showOffline}
 		<div class="card-pop mt-4 flex flex-col items-center px-5 py-8 text-center" role="status">
 			<Pip size={72} pose="sleepy" soft />
 			<p class="mt-2 font-display text-[18px] leading-tight">The live map needs a connection</p>

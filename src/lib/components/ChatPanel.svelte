@@ -606,11 +606,11 @@
 		if (partnerTyping) return 'typing…';
 		if (queuedCount > 0) {
 			const label = `${queuedCount} ${queuedCount === 1 ? 'message' : 'messages'} queued`;
-			return online.offline
+			return online.uiOffline
 				? `${label} — sends when you're back online`
 				: `${label} — sending…`;
 		}
-		if (online.offline) return 'Offline — showing saved messages on this device';
+		if (online.uiOffline) return 'Offline — showing saved messages on this device';
 		if (syncError) return syncError;
 		if (loaded && messages.length > 0 && !hasOlder) return 'Start of the conversation';
 		if (hasOlder && nearTop) return 'Scroll up for older messages';

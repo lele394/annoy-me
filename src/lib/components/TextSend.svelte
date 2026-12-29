@@ -36,7 +36,7 @@
 	let sentLabel = $state<string | null>(null);
 	let sentQueued = $state(false);
 
-	let offline = $derived(online.offline || session.offline || session.readOnly);
+	let offline = $derived(online.uiOffline || session.uiOffline);
 	let busy = $derived(stage !== 'idle');
 	let trimmedText = $derived(text.trim());
 	let valid = $derived(trimmedText.length >= 1 && trimmedText.length <= maxLength);

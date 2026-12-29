@@ -46,7 +46,7 @@
 	let recordToken = 0;
 	let alive = true;
 
-	let offline = $derived(online.offline || session.offline || session.readOnly);
+	let offline = $derived(online.uiOffline || session.uiOffline);
 	let busy = $derived(stage !== 'idle');
 	let voiceBusy = $derived(recording || voiceStarting);
 	let valid = $derived(

@@ -134,7 +134,7 @@
 		<dl class="mt-3 space-y-3 text-[15px] leading-relaxed">
 			<div>
 				<dt class="font-semibold">The app opens without internet</dt>
-				<dd class="text-[var(--ink-soft)]">The app shell and your saved Home data load from this device. Home shows the last messages, countdown, saved status and last media; Chat history, stickers and the newest History memories stay readable. Trips, live map tiles and fresh status need a connection.</dd>
+				<dd class="text-[var(--ink-soft)]">The app opens straight from saved data (your session and Home snapshot) and checks the connection in the background, so startup never waits for the network and offline labels only appear after a short grace period. Home shows the last messages, countdown, saved status and last media; Chat history, stickers and the newest History memories stay readable. History renders its cached window immediately, then merges new items in as the server answers. Trips, live map tiles and fresh status need a connection.</dd>
 			</div>
 			<div>
 				<dt class="font-semibold">Last images saved on this device</dt>

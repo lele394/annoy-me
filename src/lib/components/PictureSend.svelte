@@ -80,7 +80,7 @@
 	let sentLabel = $state<string | null>(null);
 	let sentQueued = $state(false);
 
-	let offline = $derived(online.offline || session.offline || session.readOnly);
+	let offline = $derived(online.uiOffline || session.uiOffline);
 
 	let fileInput = $state<HTMLInputElement | undefined>(undefined);
 	let cameraInput = $state<HTMLInputElement | undefined>(undefined);

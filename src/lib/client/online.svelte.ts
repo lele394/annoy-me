@@ -12,12 +12,22 @@
 /** How often an offline-but-browser-online tab probes the server to notice it coming back. */
 const PROBE_INTERVAL_MS = 10_000;
 const PROBE_TIMEOUT_MS = 5_000;
+/** Wait this long before flipping any offline UI, so startup/transient blips don't flash it. */
+export const OFFLINE_UI_GRACE_MS = 1_000;
 
 class OnlineState {
 	browserOnline = $state(typeof navigator !== 'undefined' ? navigator.onLine !== false : true);
 	serverReachable = $state(true);
+	/**
+	 * UI-safe offline flag: true only after `offline` has persisted for OFFLINE_UI_GRACE_MS.
+	 * Functional guards/queues still use the immediate `offline` getter.
+	 */
+	uiOffline = $state(false);
 	private initialized = false;
 	private probing = false;
+	private offlineTimer: ReturnType<typeof setTimeout> | null = null;
+	/** Set by the first API response: startup must not look offline once the server has answered. */
+	private connectionConfirmed = false;
 
 	/** True when the browser reports offline or the server could not be reached. */
 	get offline(): boolean {
@@ -31,12 +41,20 @@ class OnlineState {
 			const wasOffline = this.offline;
 			this.browserOnline = true;
 			this.serverReachable = true;
+			this.syncOfflineUi();
 			if (wasOffline) this.emit('am:reconnected');
 		});
 		window.addEventListener('offline', () => {
 			this.browserOnline = false;
+			this.syncOfflineUi();
 			this.emit('am:offline');
 		});
+		this.syncOfflineUi();
+		// Startup grace: if the first server answer has not arrived after ~1 s, show offline UI
+		// (cached data is already on screen); the first response clears it again immediately.
+		window.setTimeout(() => {
+			if (!this.connectionConfirmed) this.uiOffline = true;
+		}, OFFLINE_UI_GRACE_MS);
 		// Wi-Fi without internet / server restarted: navigator.onLine stays true, so probe the
 		// lightweight health endpoint while unreachable. A success flips the store back and fires
 		// `am:reconnected`, which re-boots the session and resumes every page + the outbox.
@@ -71,14 +89,35 @@ class OnlineState {
 	reportNetworkError(): void {
 		if (!this.serverReachable) return;
 		this.serverReachable = false;
+		this.syncOfflineUi();
 		this.emit('am:offline');
 	}
 
 	/** Any API response arrived (even an HTTP error) → the server is reachable again. */
 	reportNetworkSuccess(): void {
-		if (this.serverReachable) return;
+		this.connectionConfirmed = true;
+		const wasUnreachable = !this.serverReachable;
 		this.serverReachable = true;
-		if (this.browserOnline) this.emit('am:reconnected');
+		// Clears both the transport-failure timer and the startup grace flag (if it fired).
+		this.syncOfflineUi();
+		if (this.browserOnline && wasUnreachable) this.emit('am:reconnected');
+	}
+
+	/** Debounce offline UI: flip on after ~1 s of continuous offline, off immediately on reconnect. */
+	private syncOfflineUi(): void {
+		if (!this.offline) {
+			if (this.offlineTimer !== null) {
+				clearTimeout(this.offlineTimer);
+				this.offlineTimer = null;
+			}
+			this.uiOffline = false;
+			return;
+		}
+		if (this.uiOffline || this.offlineTimer !== null) return;
+		this.offlineTimer = setTimeout(() => {
+			this.offlineTimer = null;
+			if (this.offline) this.uiOffline = true;
+		}, OFFLINE_UI_GRACE_MS);
 	}
 
 	private emit(type: 'am:offline' | 'am:reconnected'): void {

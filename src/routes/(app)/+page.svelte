@@ -98,6 +98,8 @@
 
 	/** True whenever the app should behave as offline (browser offline, server down, or cached view). */
 	let offlineNow = $derived(online.offline || session.offline || offlineMode);
+	/** Delayed offline flag used for visible offline labels (avoids a startup flash). */
+	let showOffline = $derived(online.uiOffline || session.uiOffline);
 
 	// ---- ui
 	let showInstall = $state(false);
@@ -318,7 +320,7 @@
 	 * Apply the last saved offline snapshot: message window, countdown, latest media and status.
 	 * Older devices stored countdown/latestMedia in the KV store; those are migrated on first read.
 	 */
-	async function loadCachedHome(readLatest = true): Promise<void> {
+	async function loadCachedHome(readLatest = true): Promise<boolean> {
 		const [cachedStatus, storedCountdown, legacyCountdown, storedLatest, legacyLatest, cached] =
 			await Promise.all([
 				cache.get(cacheResources.homeStatus),
@@ -328,6 +330,14 @@
 				kvGet<Message | null>('latestMedia'),
 				cachedMessages()
 			]);
+		const hadCache = Boolean(
+			cachedStatus ||
+				storedCountdown ||
+				legacyCountdown !== undefined ||
+				(readLatest && (storedLatest || legacyLatest !== undefined)) ||
+				cached.length > 0 ||
+				latestMedia
+		);
 		if (cachedStatus) {
 			status = cachedStatus.value.other;
 			selfLocation = cachedStatus.value.selfLocation;
@@ -353,7 +363,7 @@
 		latestMediaLoading = false;
 		lastSeq = messages[0]?.seq ?? 0;
 		setUnread(messages.filter((item) => item.sender !== myRole && !item.readAt).length);
-		initialLoading = false;
+		return hadCache;
 	}
 
 	/** Queue a read high-water mark so opening messages offline still syncs on reconnect. */
@@ -379,16 +389,28 @@
 		}
 	}
 
-	async function initialLoad() {
-		if (online.offline || session.readOnly) {
-			offlineMode = true;
-			await loadCachedHome();
-			return;
-		}
+	let deepLinkHandled = false;
+
+	/** Open a `?m=<seq>` deep link once (after cached or fresh data is available). */
+	async function handleDeepLink(): Promise<void> {
+		if (deepLinkHandled) return;
+		const deepLink = page.url.searchParams.get('m');
+		if (!deepLink) return;
+		const seq = Number(deepLink);
+		if (!Number.isInteger(seq) || seq <= 0) return;
+		deepLinkHandled = true;
+		// Clean ?m= from the page entry BEFORE the detail sheet pushes its own history entry,
+		// so closing the sheet simply pops back to a clean Home URL.
+		await replaceState('/', {});
+		await openBySeq(seq);
+	}
+
+	/** Online refresh of all Home widgets; keeps cached data visible until each piece arrives. */
+	async function refreshHomeFromServer(): Promise<void> {
+		if (online.offline || session.readOnly) return;
 		try {
 			// Read marks made offline go out first so the thread below already shows them as read.
 			await flushPendingRead();
-			offlineMode = false;
 			// Both people load /status for the status & map widget; the thread is capped at 20.
 			const statusTask = refreshStatus();
 			const mediaTask = refreshLatestMedia();
@@ -397,26 +419,41 @@
 			lastSeq = res.latestSeq;
 			setUnread(res.unreadCount);
 			void cacheMessages(res.messages);
+			offlineMode = false;
 			await Promise.all([statusTask, mediaTask]);
-			const deepLink = page.url.searchParams.get('m');
-			if (deepLink) {
-				const seq = Number(deepLink);
-				if (Number.isInteger(seq) && seq > 0) {
-					// Clean ?m= from the page entry BEFORE the detail sheet pushes its own history entry,
-					// so closing the sheet simply pops back to a clean Home URL.
-					await replaceState('/', {});
-					await openBySeq(seq);
-				}
-			}
+			await handleDeepLink();
 		} catch (err) {
 			offlineMode = true;
-			await loadCachedHome();
+			// No cache was available before this attempt → fall back to whatever local rows exist.
+			if (messages.length === 0 && latestMedia === null) await loadCachedHome();
 			if (messages.length === 0 && !online.offline) {
 				toasts.show(errorMessage(err, "Couldn't load your messages."), 'error');
 			}
 		} finally {
 			initialLoading = false;
 		}
+	}
+
+	/**
+	 * Cache-first startup: render the saved Home snapshot immediately (no network wait), then
+	 * refresh from the server in the background and let widgets update as responses arrive.
+	 */
+	async function initialLoad() {
+		const hadCache = await loadCachedHome();
+		if (hadCache) {
+			initialLoading = false;
+		} else {
+			initialLoading = true;
+			latestMediaLoading = true;
+		}
+		if (online.offline || session.readOnly) {
+			offlineMode = true;
+			initialLoading = false;
+			await handleDeepLink();
+			return;
+		}
+		offlineMode = false;
+		await refreshHomeFromServer();
 	}
 
 	async function sync() {
@@ -751,7 +788,7 @@
 					{otherName}
 					{nowMs}
 					loading={latestMediaLoading}
-					offline={offlineNow}
+					offline={showOffline}
 					onopen={openMessage}
 				/>
 			{:else if widget.id === 'status-map'}
@@ -763,7 +800,7 @@
 					{myColor}
 					{nowMs}
 					loading={initialLoading}
-					offline={offlineNow}
+					offline={showOffline}
 				/>
 			{:else if widget.id === 'countdown'}
 				<CountdownWidget
@@ -771,7 +808,7 @@
 					nowMs={serverNowMs}
 					{myRole}
 					{otherName}
-					offline={offlineNow}
+					offline={showOffline}
 					onchanged={onCountdownChanged}
 				/>
 			{:else if widget.id === 'messages'}
@@ -781,7 +818,7 @@
 					{otherName}
 					{unreadCount}
 					{initialLoading}
-					offlineMode={offlineNow}
+					offlineMode={showOffline}
 					{colorFor}
 					onopen={openMessage}
 					onmarkallread={markAllRead}
@@ -791,7 +828,7 @@
 	</section>
 
 	<!-- Notifications: on/off card, or an explanation of why push isn't available here -->
-	<PushNotice offline={offlineNow} />
+	<PushNotice offline={showOffline} />
 
 	<!-- install notice (both roles) -->
 	{#if showInstall && !offlineNow}

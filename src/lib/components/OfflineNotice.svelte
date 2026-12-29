@@ -21,7 +21,7 @@
 		class: className = ''
 	}: Props = $props();
 
-	let offline = $derived(online.offline || session.offline || session.readOnly);
+	let offline = $derived(online.uiOffline || session.uiOffline);
 </script>
 
 {#if offline}

@@ -49,7 +49,7 @@
 	let sentQueued = $state(false);
 	let canvasRef = $state<CanvasApi | null>(null);
 
-	let offline = $derived(online.offline || session.offline || session.readOnly);
+	let offline = $derived(online.uiOffline || session.uiOffline);
 	let busy = $derived(stage !== 'idle');
 	let trimmedCaption = $derived(caption.trim());
 	let valid = $derived(drawHasInk && trimmedCaption.length <= maxCaptionLength);

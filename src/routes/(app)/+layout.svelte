@@ -22,8 +22,10 @@
 	import Pip from '#lib/components/Pip.svelte';
 
 	let { children }: { children: Snippet } = $props();
-	// Reactive connectivity: browser offline OR the server unreachable (tracked by client/api.ts).
+	// Functional connectivity: browser offline OR the server unreachable (guards, retries).
 	let offline = $derived(online.offline);
+	// Delayed UI connectivity: avoids flashing offline banners during startup/transient blips.
+	let showOffline = $derived(online.uiOffline || session.uiOffline);
 	let booting = $state(false);
 
 	// ---- Spicy auto-lock: a grace period instead of locking the instant the app is hidden (the
@@ -286,7 +288,7 @@
 		</div>
 	</main>
 {:else}
-	{#if session.offline || offline}
+	{#if showOffline}
 		<div
 			class="screen sticky top-0 z-30 pt-2"
 			style="padding-top: calc(8px + env(safe-area-inset-top));"

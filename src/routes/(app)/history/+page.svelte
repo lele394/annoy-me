@@ -72,8 +72,10 @@
 	let loading = $state(true);
 	let loadingOlder = $state(false);
 	let loadError = $state<string | null>(null);
-	let offlineMode = $state(false);
-	let offline = $derived(online.offline || session.readOnly || offlineMode);
+	/** Functional offline (guards, older pages): immediate. */
+	let offline = $derived(online.offline || session.readOnly);
+	/** Visible offline notice/copy: delayed ~1 s so startup does not flash offline UI. */
+	let showOffline = $derived(online.uiOffline || session.uiOffline);
 	let view = $state<HistoryView>(initialView());
 	let selectedSeq = $state<number | null>(null);
 	let detail = $state<Message | null>(null);
@@ -513,29 +515,38 @@
 		await Promise.all(jobs);
 	}
 
-	/** Fill the timeline from the offline snapshot (newest configured window), else the message cache. */
-	async function loadOfflineHistory(): Promise<void> {
-		offlineMode = true;
+	/**
+	 * Render cached memories immediately: the saved History snapshot (newest window) or the wider
+	 * local message cache as fallback. Returns true when something was available to show.
+	 */
+	async function hydrateFromCache(): Promise<boolean> {
 		const snapshot = await cache.get(cacheResources.historyPhotos);
 		if (snapshot && snapshot.value.photos.length > 0) {
 			photos = snapshot.value.photos.slice(0, timelineWindow);
-			hasMore = false;
-			return;
+			hasMore = snapshot.value.hasMore;
+			return true;
 		}
-		photos = (await cachedMessages()).filter(
-			(message) => message.kind === 'picture' || message.kind === 'drawing' || message.kind === 'voice'
-		);
-		hasMore = false;
+		const fallback = (await cachedMessages())
+			.filter(
+				(message) =>
+					message.kind === 'picture' || message.kind === 'drawing' || message.kind === 'voice'
+			)
+			.slice(0, timelineWindow);
+		if (fallback.length > 0) {
+			photos = fallback;
+			hasMore = false;
+			return true;
+		}
+		return false;
 	}
 
-	async function load(initial = true) {
-		if (online.offline || session.readOnly) {
-			await loadOfflineHistory();
+	/** Fetch the newest server window + trips + profile, merging new items over cached ones. */
+	async function refreshFromServer(initial: boolean): Promise<void> {
+		if (offline) {
 			loading = false;
 			return;
 		}
 		try {
-			// First window: at most `timelineWindow` items (default 50) from each stream.
 			const limit = timelineWindow;
 			const [msgRes, tripRes, freshMe] = await Promise.all([
 				api.get<PhotoHistoryResponse>(`/api/v1/history/photos?limit=${limit}`),
@@ -546,34 +557,56 @@
 			]);
 			// Pick up the other person's name / accent colour (and keep our own config in sync).
 			session.setMe(freshMe);
-			photos = msgRes.photos;
-			hasMore = msgRes.hasMore;
+			// Merge fresh newest items over the cached window so older cached tiles stay until the
+			// person scrolls/fetches older; metadata (likes, read state) comes fresh from the server.
+			const merged = mergeNewestMessages(photos, msgRes.photos);
+			photos = merged.list;
+			hasMore = merged.keptOlder > 0 ? hasMore : msgRes.hasMore;
+			// Trip items are network-only (not cached): replace on initial load, refresh on sync.
 			if (tripRes) {
-				tripItems = tripRes.items;
-				tripHasMore = tripRes.hasMore;
-				tripCursor =
-					tripHasMore && tripItems.length > 0
-						? (tripRes.nextCursor ?? tripCursorFor(tripItems[tripItems.length - 1]))
-						: null;
+				if (initial) {
+					tripItems = tripRes.items;
+					tripHasMore = tripRes.hasMore;
+					tripCursor =
+						tripHasMore && tripItems.length > 0
+							? (tripRes.nextCursor ?? tripCursorFor(tripItems[tripItems.length - 1]))
+							: null;
+				} else {
+					const mergedTrips = mergeNewestTrips(tripItems, tripRes.items);
+					tripItems = mergedTrips.list;
+					tripHasMore = mergedTrips.keptOlder > 0 ? tripHasMore : tripRes.hasMore;
+					tripCursor =
+						tripHasMore && tripItems.length > 0
+							? (tripRes.nextCursor ?? tripCursorFor(tripItems[tripItems.length - 1]))
+							: null;
+				}
 			}
-			windowStart = 0;
+			if (initial) windowStart = 0;
 			nowMs = Date.now();
-			offlineMode = false;
 			loadError = null;
 			// Save the newest window + the last N sent images locally for offline viewing.
-			void cacheHistoryPhotos(msgRes.photos, msgRes.hasMore, timelineWindow);
+			void cacheHistoryPhotos(photos.slice(0, limit), hasMore, limit);
 			if (view === 'map') void ensureMapPhotos();
 		} catch (err) {
-			if (initial && photos.length === 0) {
-				if (online.offline) {
-					await loadOfflineHistory();
-				} else {
-					loadError = errorMessage(err, "Couldn't load the picture history.");
-				}
+			if (initial && photos.length === 0 && !online.offline) {
+				loadError = errorMessage(err, "Couldn't load the picture history.");
 			}
 		} finally {
 			loading = false;
 		}
+	}
+
+	/**
+	 * Cache-first History: show the saved window immediately (no network wait), then refresh the
+	 * newest window in the background and let new/updated items appear when the response arrives.
+	 */
+	async function load(initial = true) {
+		if (initial) {
+			const hadCache = await hydrateFromCache();
+			loading = !hadCache;
+			if (hadCache) loadError = null;
+		}
+		await refreshFromServer(initial);
 	}
 
 	/** When the Map tab is opened: top up the message list to the newest 100 (like before). */
@@ -597,7 +630,7 @@
 
 	/** Refresh the newest pages while visible: picks up new pictures, trip items and likes. */
 	async function sync() {
-		if (online.offline || session.readOnly || offlineMode) return;
+		if (online.offline || session.readOnly) return;
 		const anchorKey = windowStart > 0 ? (allTiles[win.start]?.key ?? null) : null;
 		const limit = timelineWindow;
 		const filter = activeLikeFilter;
@@ -930,7 +963,6 @@
 
 	onMount(() => {
 		const onResumed = () => {
-			offlineMode = false;
 			void sync();
 			if (view === 'trips') void loadTrips(false);
 			if (view === 'map') void ensureMapPhotos();
@@ -978,7 +1010,7 @@
 			{/if}
 		</span>
 	</header>
-	{#if offline && view !== 'trips'}
+	{#if showOffline && view !== 'trips'}
 		<p
 			class="mt-3 rounded-[16px] border-2 border-[var(--hairline)] bg-[var(--butter-soft)] px-3.5 py-2.5 text-xs leading-relaxed"
 			role="status"
