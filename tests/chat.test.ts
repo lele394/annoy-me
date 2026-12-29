@@ -12,6 +12,7 @@ import {
 	applyChatMutation,
 	buildChatNotifyLine,
 	buildChatReplyRef,
+	buildSentChatReplyRef,
 	chatReplyFallback,
 	mergeChatNotificationBody,
 	normalizeChatAudioMime,
@@ -443,6 +444,111 @@ describe('chat wire payload validation + schemas', () => {
 		expect(chatReplyFallback('voice')).toBe('Voice message');
 		expect(chatReplyFallback('sticker')).toBe('Sticker');
 		expect(chatReplyFallback(null)).toBe('Message');
+		expect(chatReplyFallback(null, 'silent')).toBe('Quiet note');
+		expect(chatReplyFallback(null, 'notify')).toBe('Note');
+		expect(chatReplyFallback(null, 'drawing')).toBe('Drawing');
+		expect(chatReplyFallback(null, 'voice')).toBe('Voice message');
+		expect(chatReplyFallback('video', 'picture')).toBe('Video');
+		expect(chatReplyFallback('image', 'picture')).toBe('Photo');
+	});
+
+	it('builds and parses linked "Answer in chat" reply refs for sent items', () => {
+		const base = { v: 1, type: 'message', id: 'msg_12345678', createdAt: 1234, text: 'love it', media: null };
+		const clientId = '2a1f6c0e-6f24-4f0d-9f5e-33d5e8a1b2c3';
+		const media = {
+			id: 'med_1234567890',
+			width: 10,
+			height: 20,
+			mime: 'image/jpeg',
+			sizeBytes: 100,
+			thumbUrl: '/thumb',
+			fullUrl: '/full',
+			originalUrl: '/orig',
+			durationMs: null,
+			storageBytes: 120
+		};
+		const note = buildSentChatReplyRef({
+			clientId,
+			seq: 42,
+			sender: 'partner',
+			kind: 'notify',
+			body: '  Dinner\n is ready  ',
+			media: null
+		});
+		expect(note).toEqual({
+			id: clientId,
+			sender: 'partner',
+			preview: 'Dinner is ready',
+			mediaKind: null,
+			sent: { seq: 42, kind: 'notify' }
+		});
+		// The new parser keeps the sent back-link, and the ref still satisfies the old quote rule
+		// (preview or mediaKind) so older Chat clients accept the message.
+		expect(parseChatPayload({ ...base, replyTo: note })).toEqual({ ...base, replyTo: note });
+
+		const drawing = buildSentChatReplyRef({
+			clientId,
+			seq: 43,
+			sender: 'owner',
+			kind: 'drawing',
+			body: null,
+			media: { ...media, mime: 'image/webp' }
+		});
+		expect(drawing).toMatchObject({
+			preview: 'Drawing',
+			mediaKind: null,
+			sent: { seq: 43, kind: 'drawing' }
+		});
+		const photo = buildSentChatReplyRef({
+			clientId,
+			seq: 44,
+			sender: 'owner',
+			kind: 'picture',
+			body: 'beach day',
+			media
+		});
+		expect(photo).toMatchObject({
+			preview: 'beach day',
+			mediaKind: 'image',
+			sent: { seq: 44, kind: 'picture' }
+		});
+		const video = buildSentChatReplyRef({
+			clientId,
+			seq: 45,
+			sender: 'partner',
+			kind: 'picture',
+			body: null,
+			media: { ...media, mime: 'video/mp4' }
+		});
+		expect(video).toMatchObject({ preview: '', mediaKind: 'video', sent: { seq: 45, kind: 'picture' } });
+		const voice = buildSentChatReplyRef({
+			clientId,
+			seq: 46,
+			sender: 'partner',
+			kind: 'voice',
+			body: null,
+			media: { ...media, mime: 'audio/webm', durationMs: 5000 }
+		});
+		expect(voice).toMatchObject({ preview: '', mediaKind: 'voice', sent: { seq: 46, kind: 'voice' } });
+		const quiet = buildSentChatReplyRef({
+			clientId,
+			seq: 47,
+			sender: 'owner',
+			kind: 'silent',
+			body: 'just thinking of you',
+			media: null
+		});
+		expect(quiet).toMatchObject({ preview: 'just thinking of you', mediaKind: null, sent: { seq: 47, kind: 'silent' } });
+
+		// Malformed sent back-links are rejected rather than stored.
+		expect(parseChatPayload({ ...base, replyTo: { ...note, sent: '42' } })).toBeNull();
+		expect(parseChatPayload({ ...base, replyTo: { ...note, sent: { seq: 0, kind: 'notify' } } })).toBeNull();
+		expect(parseChatPayload({ ...base, replyTo: { ...note, sent: { seq: 1.5, kind: 'notify' } } })).toBeNull();
+		expect(parseChatPayload({ ...base, replyTo: { ...note, sent: { seq: 1, kind: 'spicy' } } })).toBeNull();
+		// Older reply refs without `sent` are unchanged.
+		expect(
+			parseChatPayload({ ...base, replyTo: { id: 'msg_abcdefgh', sender: 'partner', preview: 'hi', mediaKind: null } })
+		).toMatchObject({ replyTo: { id: 'msg_abcdefgh', preview: 'hi', mediaKind: null } });
 	});
 
 	it('accepts and validates album ids for grouped photo/video batches', () => {

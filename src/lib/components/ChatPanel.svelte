@@ -2158,7 +2158,21 @@
 	// ---- swipe-to-reply + reply composer ---------------------------------------------------
 
 	function replySnippet(reply: ChatReplyRef): string {
-		return reply.preview || chatReplyFallback(reply.mediaKind);
+		return reply.preview || chatReplyFallback(reply.mediaKind, reply.sent?.kind ?? null);
+	}
+
+	function replyIcon(reply: ChatReplyRef): string | null {
+		if (reply.sent) {
+			if (reply.sent.kind === 'silent') return 'send';
+			if (reply.sent.kind === 'notify') return 'bell';
+			if (reply.sent.kind === 'picture') return reply.mediaKind === 'video' ? 'video' : 'image';
+			if (reply.sent.kind === 'drawing') return 'pencil';
+			if (reply.sent.kind === 'voice') return 'mic';
+		}
+		if (reply.mediaKind === 'image' || reply.mediaKind === 'sticker') return 'image';
+		if (reply.mediaKind === 'video') return 'video';
+		if (reply.mediaKind === 'voice') return 'mic';
+		return null;
 	}
 
 	function replySender(reply: ChatReplyRef): string {
@@ -2738,10 +2752,18 @@
 										</p>
 									{:else}
 									{#if replyTo}
-										<!-- Quoted snapshot of the message this one replies to (WhatsApp-style). -->
-										<div
-											class="mb-1.5 flex items-stretch gap-2 rounded-[10px] border border-[var(--hairline)] bg-[var(--paper)] px-2 py-1.5"
+										<!-- Quoted snapshot of the message this one replies to (WhatsApp-style).
+										     Answers created from a Home/History card link back to the original item. -->
+										<svelte:element
+											this={replyTo.sent ? 'a' : 'div'}
+											href={replyTo.sent ? `/?m=${replyTo.sent.seq}` : undefined}
+											class="mb-1.5 flex items-stretch gap-2 rounded-[10px] border border-[var(--hairline)] bg-[var(--paper)] px-2 py-1.5 {replyTo.sent
+												? 'transition-colors hover:bg-[var(--sunken)]'
+												: ''}"
 											data-chat-reply
+											data-chat-reply-seq={replyTo.sent?.seq}
+											aria-label={replyTo.sent ? 'Open the original message' : undefined}
+											title={replyTo.sent ? 'Open original' : undefined}
 										>
 											<span
 												class="w-[3px] shrink-0 rounded-full"
@@ -2756,19 +2778,18 @@
 													{replySender(replyTo)}
 												</p>
 												<p class="mt-1 flex items-center gap-1 text-[12px] leading-snug text-[var(--ink-soft)]">
-													{#if replyTo.mediaKind === 'image'}
-														<Icon name="image" size={12} class="shrink-0" />
-													{:else if replyTo.mediaKind === 'video'}
-														<Icon name="video" size={12} class="shrink-0" />
-													{:else if replyTo.mediaKind === 'voice'}
-														<Icon name="mic" size={12} class="shrink-0" />
-													{:else if replyTo.mediaKind === 'sticker'}
-														<Icon name="image" size={12} class="shrink-0" />
+													{#if replyIcon(replyTo)}
+														<Icon name={replyIcon(replyTo) ?? 'note'} size={12} class="shrink-0" />
 													{/if}
 													<span class="line-clamp-2 break-words">{replySnippet(replyTo)}</span>
 												</p>
 											</div>
-										</div>
+											{#if replyTo.sent}
+												<span class="flex shrink-0 items-center text-[var(--ink-soft)]" aria-hidden="true">
+													<Icon name="chevron-right" size={14} />
+												</span>
+											{/if}
+										</svelte:element>
 									{/if}
 									{#if showAlbum}
 										<div class="grid w-[320px] max-w-full grid-cols-2 gap-1" data-chat-album-grid>
@@ -3114,14 +3135,8 @@
 							{replySender(replyTarget)}
 						</p>
 						<p class="mt-0.5 flex items-center gap-1 text-[12px] leading-snug text-[var(--ink-soft)]">
-							{#if replyTarget.mediaKind === 'image'}
-								<Icon name="image" size={12} class="shrink-0" />
-							{:else if replyTarget.mediaKind === 'video'}
-								<Icon name="video" size={12} class="shrink-0" />
-							{:else if replyTarget.mediaKind === 'voice'}
-								<Icon name="mic" size={12} class="shrink-0" />
-							{:else if replyTarget.mediaKind === 'sticker'}
-								<Icon name="image" size={12} class="shrink-0" />
+							{#if replyIcon(replyTarget)}
+								<Icon name={replyIcon(replyTarget) ?? 'note'} size={12} class="shrink-0" />
 							{/if}
 							<span class="truncate">{replySnippet(replyTarget)}</span>
 						</p>

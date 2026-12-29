@@ -3,6 +3,7 @@
 	import { dayLabel, formatClock, formatCoords, formatDurationMs, kindLabel } from '#lib/client/format.ts';
 	import { DEFAULT_ACCENTS } from '#lib/shared/accents.ts';
 	import { audioExtension, imageExtension, isAudioMime, isVideoMime, videoExtension } from '#lib/shared/media.ts';
+	import AnswerInChat from './AnswerInChat.svelte';
 	import Icon from './Icon.svelte';
 	import KindTile from './KindTile.svelte';
 	import LikeSummary from './LikeSummary.svelte';
@@ -246,6 +247,8 @@
 			</a>
 		</div>
 	{/if}
+
+	<AnswerInChat {message} {viewerRole} />
 
 	{#if canDelete && ondelete}
 		<div class="flex items-center justify-end border-t-2 border-dashed border-[var(--hairline)] pt-4">

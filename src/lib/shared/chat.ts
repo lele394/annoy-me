@@ -1,8 +1,8 @@
 // Shared Chat helpers: the plaintext payload shapes that are encrypted on devices and the local
 // (IndexedDB) message shape. The server never sees any of this — only opaque ciphertext.
 
-import { LIMITS } from './constants.ts';
-import type { Role } from './types.ts';
+import { LIMITS, MESSAGE_KINDS } from './constants.ts';
+import type { Message, MessageKind, Role } from './types.ts';
 
 export const CHAT_REACTIONS = ['❤️', '😂', '😮', '😢', '🔥', '👍'] as const;
 
@@ -18,16 +18,33 @@ export const CHAT_REPLY_PREVIEW_MAX = 240;
 /** Placeholder shown in place of a soft-deleted message (rendered italic in the bubble). */
 export const CHAT_DELETED_TEXT = 'Message deleted';
 
+/** Reference to a sent Home/History item (note, photo/video, drawing or voice message). */
+export interface ChatSentRef {
+	/** Server message sequence (`messages.seq`) — links back to `/?m=<seq>`. */
+	seq: number;
+	kind: MessageKind;
+}
+
 /**
  * Snapshot of the message being replied to (stored locally + encrypted inside the reply). The
  * quoted snippet is flattened to one line so bubbles can render it even after the original scrolls
- * out of the local window, without a lookup.
+ * out of the local window, without a lookup. Replies created from a Home/History card
+ * ("Answer in chat") also carry `sent` so the quote can show the right item label/icon and open
+ * the original via `/?m=<seq>`.
  */
 export interface ChatReplyRef {
 	id: string;
 	sender: Role;
 	preview: string;
 	mediaKind: ChatMediaKind | null;
+	sent?: ChatSentRef;
+}
+
+function clipReplyPreview(text: string): string {
+	const flat = text.replace(/\s+/g, ' ').trim();
+	return flat.length > CHAT_REPLY_PREVIEW_MAX
+		? `${flat.slice(0, CHAT_REPLY_PREVIEW_MAX - 1).trimEnd()}…`
+		: flat;
 }
 
 /** Build the embedded reply snapshot from a message-like source (client side). */
@@ -37,16 +54,49 @@ export function buildChatReplyRef(source: {
 	text: string;
 	mediaKind: ChatMediaKind | null;
 }): ChatReplyRef {
-	const flat = source.text.replace(/\s+/g, ' ').trim();
-	const preview =
-		flat.length > CHAT_REPLY_PREVIEW_MAX
-			? `${flat.slice(0, CHAT_REPLY_PREVIEW_MAX - 1).trimEnd()}…`
-			: flat;
-	return { id: source.id, sender: source.sender, preview, mediaKind: source.mediaKind };
+	return {
+		id: source.id,
+		sender: source.sender,
+		preview: clipReplyPreview(source.text),
+		mediaKind: source.mediaKind
+	};
+}
+
+/**
+ * Build a reply snapshot that links an "Answer in chat" message to a sent Home/History item.
+ * `mediaKind` stays compatible with older Chat clients (they show Photo/Video/Voice fallback);
+ * drawings use a text preview ("Drawing" or their caption) because older clients only know the
+ * chat media kinds.
+ */
+export function buildSentChatReplyRef(
+	message: Pick<Message, 'clientId' | 'seq' | 'sender' | 'kind' | 'body' | 'media'>
+): ChatReplyRef {
+	const kind = message.kind;
+	const isVideo =
+		kind === 'picture' && (message.media?.mime ?? '').toLowerCase().startsWith('video/');
+	const mediaKind: ChatMediaKind | null =
+		kind === 'picture' ? (isVideo ? 'video' : 'image') : kind === 'voice' ? 'voice' : null;
+	const fallback = chatReplyFallback(mediaKind, kind);
+	const preview = clipReplyPreview((message.body ?? '').trim() || (mediaKind === null ? fallback : ''));
+	return {
+		id: message.clientId,
+		sender: message.sender,
+		preview,
+		mediaKind,
+		sent: { seq: message.seq, kind }
+	};
 }
 
 /** Display fallback for a quoted reply that has no text snippet (media-only messages). */
-export function chatReplyFallback(mediaKind: ChatMediaKind | null): string {
+export function chatReplyFallback(
+	mediaKind: ChatMediaKind | null,
+	sentKind: MessageKind | null = null
+): string {
+	if (sentKind === 'silent') return 'Quiet note';
+	if (sentKind === 'notify') return 'Note';
+	if (sentKind === 'drawing') return 'Drawing';
+	if (sentKind === 'voice') return 'Voice message';
+	if (sentKind === 'picture') return mediaKind === 'video' ? 'Video' : 'Photo';
 	if (mediaKind === 'image') return 'Photo';
 	if (mediaKind === 'video') return 'Video';
 	if (mediaKind === 'voice') return 'Voice message';
@@ -321,7 +371,16 @@ function parseReplyRef(raw: unknown): ChatReplyRef | null {
 	const mediaKind = mediaRaw ?? null;
 	// A quote must say something: either a text snippet or a media kind (Photo / Video / Voice / Sticker).
 	if (!preview && !mediaKind) return null;
-	return { id: raw.id, sender: raw.sender, preview, mediaKind };
+	let sent: ChatSentRef | undefined;
+	if (raw.sent !== undefined && raw.sent !== null) {
+		if (!isRecord(raw.sent)) return null;
+		const seq = finiteNumber(raw.sent.seq);
+		if (seq === null || !Number.isInteger(seq) || seq <= 0 || seq > Number.MAX_SAFE_INTEGER) return null;
+		const kind = raw.sent.kind;
+		if (typeof kind !== 'string' || !(MESSAGE_KINDS as readonly string[]).includes(kind)) return null;
+		sent = { seq, kind: kind as MessageKind };
+	}
+	return { id: raw.id, sender: raw.sender, preview, mediaKind, ...(sent ? { sent } : {}) };
 }
 
 /**
