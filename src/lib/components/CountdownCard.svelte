@@ -24,9 +24,11 @@
 		myRole: Role;
 		otherName: string;
 		onchanged: (next: Countdown | null, serverTime?: string) => void;
+		/** Render only the detail (no outer card/heading) — used inside the Home countdown widget. */
+		embedded?: boolean;
 	}
 
-	let { countdown, nowMs, myRole, otherName, onchanged }: Props = $props();
+	let { countdown, nowMs, myRole, otherName, onchanged, embedded = false }: Props = $props();
 
 	type Mode = 'duration' | 'date';
 
@@ -198,73 +200,101 @@
 	}
 </script>
 
-{#if countdown && parts}
-	<section class="card-pop mt-5 overflow-hidden" aria-labelledby="countdown-heading">
-		<div class="flex items-start justify-between gap-3 px-5 pt-4">
-			<div class="min-w-0">
-				<h2 id="countdown-heading" class="break-words font-display text-[20px] leading-tight">
-					{countdown.label || 'Until we see each other again'}
-				</h2>
-			</div>
-			<span
-				class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--coral)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
-				aria-hidden="true"
+{#snippet detail()}
+	{#if countdown && parts}
+		{#if expired}
+			<div
+				class="rounded-[18px] border-2 border-[var(--pop-border)] bg-[var(--butter-soft)] px-4 py-4 shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				role="status"
 			>
-				<Icon name="hourglass" size={19} />
-			</span>
-		</div>
-		<div class="px-5 pb-5 pt-3">
-			{#if expired}
-				<div
-					class="rounded-[18px] border-2 border-[var(--pop-border)] bg-[var(--butter-soft)] px-4 py-4 shadow-[2px_2px_0_0_var(--pop-shadow)]"
-					role="status"
-				>
-					<p class="font-display text-[24px] leading-tight">It's time! 🎉</p>
-					<p class="mt-1 text-sm leading-relaxed text-[var(--ink-soft)]">
-						{formatTargetDateTime(countdown.targetAt)}
-					</p>
-				</div>
-			{:else}
-				<div
-					class="flex flex-wrap items-stretch gap-2"
-					role="timer"
-					aria-label="Countdown: {formatCountdownText(parts)}"
-				>
-					{#each units as item (item.unit)}
-						<div
-							class="flex min-w-[62px] flex-1 flex-col items-center rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--paper)] px-2 py-2 shadow-[2px_2px_0_0_var(--pop-shadow)]"
-						>
-							<span class="font-display text-[28px] leading-none tabular-nums">
-								{String(item.value).padStart(2, '0')}
-							</span>
-							<span class="mt-1 text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
-								{item.short}
-							</span>
-						</div>
-					{/each}
-				</div>
-			{/if}
-
-			<p class="mt-3 text-xs leading-relaxed text-[var(--ink-soft)]">
-				{#if !expired}
-					Counting down to
-					<span class="font-semibold text-[var(--ink)]">{formatTargetDateTime(countdown.targetAt)}</span>
-					(your time).
-				{/if}
-				{#if setByLabel}Set by {setByLabel}.{/if}
-			</p>
-
-			<div class="mt-3 flex flex-wrap items-center gap-2">
-				<button type="button" class="btn btn-sm" onclick={openEdit}>
-					<Icon name="pencil" size={15} />
-					{expired ? 'Set a new countdown' : 'Edit'}
-				</button>
-				<button type="button" class="btn btn-sm btn-quiet" disabled={clearing} onclick={clearCountdown}>
-					{clearing ? 'Removing…' : 'Clear'}
-				</button>
+				<p class="font-display text-[24px] leading-tight">It's time! 🎉</p>
+				<p class="mt-1 text-sm leading-relaxed text-[var(--ink-soft)]">
+					{formatTargetDateTime(countdown.targetAt)}
+				</p>
 			</div>
+		{:else}
+			<div
+				class="flex flex-wrap items-stretch gap-2"
+				role="timer"
+				aria-label="Countdown: {formatCountdownText(parts)}"
+			>
+				{#each units as item (item.unit)}
+					<div
+						class="flex min-w-[62px] flex-1 flex-col items-center rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--paper)] px-2 py-2 shadow-[2px_2px_0_0_var(--pop-shadow)]"
+					>
+						<span class="font-display text-[28px] leading-none tabular-nums">
+							{String(item.value).padStart(2, '0')}
+						</span>
+						<span class="mt-1 text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
+							{item.short}
+						</span>
+					</div>
+				{/each}
+			</div>
+		{/if}
+
+		<p class="mt-3 text-xs leading-relaxed text-[var(--ink-soft)]">
+			{#if !expired}
+				Counting down to
+				<span class="font-semibold text-[var(--ink)]">{formatTargetDateTime(countdown.targetAt)}</span>
+				(your time).
+			{/if}
+			{#if setByLabel}Set by {setByLabel}.{/if}
+		</p>
+
+		<div class="mt-3 flex flex-wrap items-center gap-2">
+			<button type="button" class="btn btn-sm" onclick={openEdit}>
+				<Icon name="pencil" size={15} />
+				{expired ? 'Set a new countdown' : 'Edit'}
+			</button>
+			<button type="button" class="btn btn-sm btn-quiet" disabled={clearing} onclick={clearCountdown}>
+				{clearing ? 'Removing…' : 'Clear'}
+			</button>
 		</div>
-	</section>
+	{/if}
+{/snippet}
+
+{#if countdown && parts}
+	{#if embedded}
+		{@render detail()}
+	{:else}
+		<section class="card-pop mt-5 overflow-hidden" aria-labelledby="countdown-heading">
+			<div class="flex items-start justify-between gap-3 px-5 pt-4">
+				<div class="min-w-0">
+					<h2 id="countdown-heading" class="break-words font-display text-[20px] leading-tight">
+						{countdown.label || 'Until we see each other again'}
+					</h2>
+				</div>
+				<span
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--coral)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+					aria-hidden="true"
+				>
+					<Icon name="hourglass" size={19} />
+				</span>
+			</div>
+			<div class="px-5 pb-5 pt-3">
+				{@render detail()}
+			</div>
+		</section>
+	{/if}
+{:else if embedded}
+	<div
+		class="flex items-center gap-3 rounded-[16px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] p-3"
+	>
+		<span
+			class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--card)] text-[var(--ink)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
+			aria-hidden="true"
+		>
+			<Icon name="hourglass" size={20} />
+		</span>
+		<div class="min-w-0 flex-1">
+			<p class="font-display text-[16px] leading-tight">When do you see each other again?</p>
+			<p class="mt-1 text-xs leading-relaxed text-[var(--ink-soft)]">
+				Set a shared countdown — you'll both see it here.
+			</p>
+		</div>
+		<button type="button" class="btn btn-sm btn-primary shrink-0" onclick={openNew}>Set</button>
+	</div>
 {:else}
 	<section
 		class="mt-5 rounded-[20px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] p-3.5"

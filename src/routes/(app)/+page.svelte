@@ -11,17 +11,22 @@
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { unread } from '#lib/client/unread.svelte.ts';
-	import { dayLabel, timeAgo } from '#lib/client/format.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
-	import { formatDistance, haversineMeters } from '#lib/shared/distance.ts';
-	import CountdownCard from '#lib/components/CountdownCard.svelte';
+	import {
+		HOME_MESSAGE_LIMIT,
+		HOME_WIDGETS,
+		latestMediaMessage,
+		recentInteractions
+	} from '#lib/shared/home.ts';
+	import CountdownWidget from '#lib/components/home/CountdownWidget.svelte';
+	import LastMediaWidget from '#lib/components/home/LastMediaWidget.svelte';
+	import MessagesWidget from '#lib/components/home/MessagesWidget.svelte';
+	import StatusMapWidget from '#lib/components/home/StatusMapWidget.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import MessageDetail from '#lib/components/MessageDetail.svelte';
-	import MessageListItem from '#lib/components/MessageListItem.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import PushNotice from '#lib/components/PushNotice.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
-	import StatusCard from '#lib/components/StatusCard.svelte';
 	import type {
 		Countdown,
 		CountdownResponse,
@@ -51,17 +56,19 @@
 	/** True until user two has joined via the 24-hour invite link — Home shows the invite card. */
 	let waitingForPerson = $derived(Boolean(me?.partner && !me.partner.claimed));
 
-	// ---- the shared thread (both people's messages)
-	let messages = $state<Message[]>([]); // newest first
+	// ---- the shared thread (both people's messages), kept to the newest 20 on Home
+	let messages = $state<Message[]>([]); // newest first, at most HOME_MESSAGE_LIMIT
 	let lastSeq = $state(0);
-	let hasMoreOlder = $state(false);
-	let loadingOlder = $state(false);
 	let unreadCount = $state(0);
 	let initialLoading = $state(true);
 	let syncing = $state(false);
 	let offlineMode = $state(false);
 	let detail = $state<Message | null>(null);
 	let deleting = $state(false);
+
+	// ---- the last image or video sent through Send (Home's top "Last media" widget)
+	let latestMedia = $state<Message | null>(null);
+	let latestMediaLoading = $state(true);
 
 	// ---- the other person's status card + live-map preview (same for both roles)
 	let status = $state<PersonStatus | null>(null);
@@ -74,15 +81,6 @@
 	/** Server clock minus this device's clock (ms); applied to `nowMs` for the countdown. */
 	let clockOffsetMs = $state(0);
 	let serverNowMs = $derived(nowMs + clockOffsetMs);
-	/** Straight-line distance between our last spot and theirs (null until you both have one), in m/km. */
-	let distanceMeters = $derived(
-		selfLocation && status?.location ? haversineMeters(selfLocation, status.location) : null
-	);
-	let distanceLabel = $derived(
-		distanceMeters !== null && Number.isFinite(distanceMeters)
-			? formatDistance(distanceMeters)
-			: null
-	);
 
 	function onCountdownChanged(next: Countdown | null, serverTime?: string) {
 		countdown = next;
@@ -282,28 +280,51 @@
 		return `in ${Math.max(1, Math.round(ms / 60_000))} min`;
 	}
 
+	/** Newest image/video message for the top Home widget (kept fresh by sync + the 30 s poll). */
+	async function refreshLatestMedia() {
+		if (!navigator.onLine || session.readOnly) {
+			latestMediaLoading = false;
+			return;
+		}
+		try {
+			const res = await api.get<{ message: Message | null }>('/api/v1/messages/latest-media');
+			latestMedia = res.message;
+			void kvSet('latestMedia', res.message);
+		} catch {
+			// keep the previous last media; the next poll retries
+		} finally {
+			latestMediaLoading = false;
+		}
+	}
+
 	async function initialLoad() {
-		// Show the countdown straight away from the last known copy — it keeps ticking offline.
-		const cachedCountdown = await kvGet<Countdown | null>('countdown');
+		// Show the countdown and last media straight away from the last known copies (offline too).
+		const [cachedCountdown, cachedLatestMedia] = await Promise.all([
+			kvGet<Countdown | null>('countdown'),
+			kvGet<Message | null>('latestMedia')
+		]);
 		if (cachedCountdown !== undefined) countdown = cachedCountdown;
+		if (cachedLatestMedia !== undefined) latestMedia = cachedLatestMedia;
 		if (!navigator.onLine || session.readOnly) {
 			offlineMode = true;
-			messages = await cachedMessages();
+			messages = recentInteractions(await cachedMessages());
+			latestMedia = latestMedia ?? latestMediaMessage(messages);
+			latestMediaLoading = false;
 			lastSeq = messages[0]?.seq ?? 0;
 			setUnread(0);
 			initialLoading = false;
 			return;
 		}
 		try {
-			// Both people load /status for the other person's status card and the live-map preview.
+			// Both people load /status for the status & map widget; the thread is capped at 20.
 			const statusTask = refreshStatus();
-			const res = await api.get<MessagesResponse>('/api/v1/messages?limit=50');
-			messages = res.messages.slice().reverse();
+			const mediaTask = refreshLatestMedia();
+			const res = await api.get<MessagesResponse>(`/api/v1/messages?limit=${HOME_MESSAGE_LIMIT}`);
+			messages = recentInteractions(res.messages);
 			lastSeq = res.latestSeq;
-			hasMoreOlder = res.hasMore;
 			setUnread(res.unreadCount);
 			void cacheMessages(res.messages);
-			await statusTask;
+			await Promise.all([statusTask, mediaTask]);
 			const deepLink = page.url.searchParams.get('m');
 			if (deepLink) {
 				const seq = Number(deepLink);
@@ -316,7 +337,9 @@
 			}
 		} catch (err) {
 			offlineMode = true;
-			messages = await cachedMessages();
+			messages = recentInteractions(await cachedMessages());
+			latestMedia = latestMedia ?? latestMediaMessage(messages);
+			latestMediaLoading = false;
 			setUnread(0);
 			if (messages.length === 0) {
 				toasts.show(errorMessage(err, "Couldn't load your messages."), 'error');
@@ -329,13 +352,15 @@
 	async function sync() {
 		if (syncing || !navigator.onLine || session.readOnly || offlineMode) return;
 		syncing = true;
+		let received = false;
 		try {
 			for (let i = 0; i < 5; i += 1) {
 				const res = await api.get<MessagesResponse>(`/api/v1/messages?after=${lastSeq}&limit=100`);
 				if (res.messages.length > 0) {
+					received = true;
 					const incoming = res.messages;
 					const incomingSeqs = new Set(incoming.map((item) => item.seq));
-					messages = [
+					messages = recentInteractions([
 						...incoming
 							.slice()
 							.reverse()
@@ -344,7 +369,7 @@
 								return existing ? { ...item, readAt: item.readAt ?? existing.readAt } : item;
 							}),
 						...messages.filter((item) => !incomingSeqs.has(item.seq))
-					];
+					]);
 					lastSeq = Math.max(lastSeq, incoming[incoming.length - 1].seq);
 					void cacheMessages(incoming);
 				}
@@ -355,28 +380,11 @@
 				}
 				if (!res.hasMore) break;
 			}
+			if (received) void refreshLatestMedia();
 		} catch {
 			// transient errors are retried by the next poll
 		} finally {
 			syncing = false;
-		}
-	}
-
-	async function loadOlder() {
-		if (loadingOlder || !hasMoreOlder || !navigator.onLine || offlineMode) return;
-		const oldest = messages[messages.length - 1]?.seq;
-		if (!oldest) return;
-		loadingOlder = true;
-		try {
-			const res = await api.get<MessagesResponse>(`/api/v1/messages?before=${oldest}&limit=50`);
-			messages = [...messages, ...res.messages.slice().reverse()];
-			hasMoreOlder = res.hasMore;
-			void cacheMessages(res.messages);
-			setUnread(res.unreadCount);
-		} catch (err) {
-			toasts.show(errorMessage(err, "Couldn't load older messages."), 'error');
-		} finally {
-			loadingOlder = false;
 		}
 	}
 
@@ -422,9 +430,10 @@
 	}
 
 	async function markAllRead() {
-		const newestIncoming = messages.find((item) => item.sender !== myRole && !item.readAt);
-		if (!newestIncoming || unreadCount === 0) return;
-		await markUpTo(newestIncoming.seq);
+		if (unreadCount === 0) return;
+		// Marking up to the newest message reads everything, even older unread messages that are
+		// outside Home's newest-20 window.
+		await markUpTo(lastSeq);
 	}
 
 	async function deleteDetail() {
@@ -435,6 +444,7 @@
 		try {
 			await api.del(`/api/v1/messages/${message.seq}`);
 			messages = messages.filter((item) => item.seq !== message.seq);
+			if (latestMedia?.seq === message.seq) void refreshLatestMedia();
 			toasts.show('Deleted');
 			closeDetail();
 		} catch (err) {
@@ -461,6 +471,9 @@
 			);
 			if (detail?.seq === res.message.seq) {
 				detail = { ...detail, favorite: res.message.favorite, likes: res.message.likes };
+			}
+			if (latestMedia?.seq === res.message.seq) {
+				latestMedia = { ...latestMedia, favorite: res.message.favorite, likes: res.message.likes };
 			}
 			void cacheMessages([res.message]);
 		} catch (err) {
@@ -492,6 +505,7 @@
 			offlineMode = false;
 			void sync();
 			void refreshStatus();
+			void refreshLatestMedia();
 		};
 		navigator.serviceWorker?.addEventListener('message', onServiceWorkerMessage);
 		window.addEventListener('online', onOnline);
@@ -499,6 +513,7 @@
 		const poller = createVisiblePoller(() => {
 			void sync();
 			void refreshStatus();
+			void refreshLatestMedia();
 		}, 30_000);
 		// 1 s tick so the countdown, presence and ages stay live.
 		const ticker = window.setInterval(() => (nowMs = Date.now()), 1_000);
@@ -520,20 +535,6 @@
 			window.removeEventListener('online', onOnline);
 		};
 	});
-
-	let mapSubtitle = $derived.by(() => {
-		if (!status) return `See where you both are`;
-		if (!status.sharing.locationEnabled) return 'Sharing is paused';
-		if (!status.location) return 'No location yet';
-		if (distanceLabel) return `${distanceLabel} apart · Updated ${timeAgo(status.location.recordedAt, nowMs)}`;
-		return `Updated ${timeAgo(status.location.recordedAt, nowMs)}`;
-	});
-
-	let latest = $derived(messages.slice(0, 3));
-
-	function scrollToMessages() {
-		document.getElementById('messages')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-	}
 
 	let canDeleteDetail = $derived(Boolean(detail));
 </script>
@@ -622,41 +623,57 @@
 		</section>
 	{/if}
 
-	<!-- Shared countdown until you see each other again (both people see and can edit it) -->
-	<CountdownCard
-		{countdown}
-		nowMs={serverNowMs}
-		{myRole}
-		{otherName}
-		onchanged={onCountdownChanged}
-	/>
-
-	<!-- Latest: the last 3 messages in the shared thread, for one-tap access at the top -->
-	{#if !initialLoading && latest.length > 0}
-		<section class="mt-5" aria-labelledby="latest-heading">
-			<div class="flex items-end justify-between gap-2">
-				<h2 id="latest-heading" class="text-[24px] leading-none">Latest</h2>
-				<button
-					type="button"
-					class="text-xs font-semibold text-[var(--ink-soft)]"
-					onclick={scrollToMessages}
-				>
-					All messages ↓
-				</button>
-			</div>
-			<div class="mt-3 space-y-2.5">
-				{#each latest as message (message.seq)}
-					<MessageListItem
-						{message}
-						viewerRole={myRole}
-						{otherName}
-						senderColor={colorFor(message.sender)}
-						onopen={openMessage}
-					/>
-				{/each}
-			</div>
-		</section>
-	{/if}
+	<!--
+		Home widgets in display order (see HOME_WIDGETS in src/lib/shared/home.ts):
+		last media → status & map → countdown → messages (last 20 interactions).
+		Each widget is one compact line when collapsed and expands on tap; buttons inside it keep
+		their own click. Add new widgets under src/lib/components/home/ and list them there.
+	-->
+	<section class="mt-5 space-y-3" aria-label="Home widgets">
+		{#each HOME_WIDGETS as widget (widget.id)}
+			{#if widget.id === 'last-media'}
+				<LastMediaWidget
+					message={latestMedia}
+					viewerRole={myRole}
+					{otherName}
+					{nowMs}
+					loading={latestMediaLoading}
+					onopen={openMessage}
+				/>
+			{:else if widget.id === 'status-map'}
+				<StatusMapWidget
+					{status}
+					{selfLocation}
+					{otherName}
+					{otherColor}
+					{myColor}
+					{nowMs}
+					loading={initialLoading}
+					offline={session.offline}
+				/>
+			{:else if widget.id === 'countdown'}
+				<CountdownWidget
+					{countdown}
+					nowMs={serverNowMs}
+					{myRole}
+					{otherName}
+					onchanged={onCountdownChanged}
+				/>
+			{:else if widget.id === 'messages'}
+				<MessagesWidget
+					{messages}
+					viewerRole={myRole}
+					{otherName}
+					{unreadCount}
+					{initialLoading}
+					{offlineMode}
+					{colorFor}
+					onopen={openMessage}
+					onmarkallread={markAllRead}
+				/>
+			{/if}
+		{/each}
+	</section>
 
 	<!-- Notifications: on/off card, or an explanation of why push isn't available here -->
 	<PushNotice offline={offlineMode} />
@@ -698,130 +715,6 @@
 			</div>
 		</section>
 	{/if}
-
-	<!-- The other person's status card + live-map preview (same for both people) -->
-	<section class="mt-5" aria-label="Their status">
-		{#if status}
-			<StatusCard {status} {nowMs} color={otherColor} />
-		{:else if initialLoading}
-			<div class="card-pop space-y-3 p-5">
-				<div class="skeleton h-5 w-28"></div>
-				<div class="skeleton h-8 w-44"></div>
-				<div class="skeleton h-14 w-full"></div>
-				<div class="skeleton h-16 w-full"></div>
-			</div>
-		{:else}
-			<div class="card-pop p-5">
-				<div class="flex items-center gap-3">
-					<Pip size={64} pose="sleepy" soft />
-					<div>
-						<p class="font-display text-[17px] leading-tight">
-							{session.offline ? "Can't check on them right now" : "Couldn't load their status"}
-						</p>
-						<p class="text-sm text-[var(--ink-soft)]">
-							{session.offline ? "You're offline. This will refresh when you reconnect." : 'It will show up again in a moment.'}
-						</p>
-					</div>
-				</div>
-			</div>
-		{/if}
-	</section>
-
-	<a
-		href="/map"
-		class="card-pop-sm mt-4 flex items-center gap-3 p-3.5 transition-transform active:translate-x-[2px] active:translate-y-[2px] active:shadow-none"
-	>
-		<span
-			class="relative flex h-14 w-16 shrink-0 items-center justify-center overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sky-soft)]"
-			aria-hidden="true"
-		>
-			<svg width="64" height="56" viewBox="0 0 64 56" fill="none">
-				<path
-					d="M8 44 C 18 44 16 28 26 28 C 36 28 34 14 50 14"
-					stroke={myColor}
-					stroke-width="4"
-					stroke-linecap="round"
-					stroke-dasharray="0.5 8"
-				/>
-				<circle cx="50" cy="14" r="7" fill={otherColor} stroke="var(--pop-border)" stroke-width="2.5" />
-				<circle cx="8" cy="44" r="4" fill="var(--butter)" stroke="var(--pop-border)" stroke-width="2.5" />
-			</svg>
-		</span>
-		<span class="min-w-0 flex-1">
-			<span class="font-display text-[17px] leading-tight">Open the live map</span>
-			{#if distanceLabel && status?.location}
-				<span class="block truncate text-sm text-[var(--ink-soft)]">
-					<span class="font-display text-[15px] font-semibold text-[var(--ink)]">{distanceLabel} apart</span>
-					· Updated {timeAgo(status.location.recordedAt, nowMs)}
-				</span>
-			{:else}
-				<span class="block truncate text-sm text-[var(--ink-soft)]">{mapSubtitle}</span>
-			{/if}
-		</span>
-		<Icon name="chevron-right" size={20} class="shrink-0 text-[var(--ink-soft)]" />
-	</a>
-
-	<!-- shared thread -->
-	<section id="messages" class="mt-7 scroll-mt-4" aria-labelledby="thread-heading">
-		<div class="flex items-center justify-between gap-2">
-			<div class="flex items-center gap-2.5">
-				<h2 id="thread-heading" class="text-[24px] leading-none">Messages</h2>
-				{#if unreadCount > 0}
-					<span class="pill pill-coral">{unreadCount} new</span>
-				{/if}
-			</div>
-			{#if unreadCount > 0 && !offlineMode}
-				<button type="button" class="btn btn-sm" onclick={markAllRead}>
-					<Icon name="check" size={16} /> Mark all read
-				</button>
-			{/if}
-		</div>
-		{#if offlineMode}
-			<p class="mt-2 text-sm text-[var(--ink-soft)]">Saved messages — reconnect to sync.</p>
-		{/if}
-
-		<div class="mt-3">
-			{#if initialLoading}
-				<div class="space-y-2.5">
-					{#each [0, 1, 2] as index (index)}
-						<div class="card-pop-sm flex items-center gap-3 px-3.5 py-3">
-							<div class="skeleton h-11 w-11 !rounded-[16px]"></div>
-							<div class="flex-1 space-y-2">
-								<div class="skeleton h-3.5 w-24"></div>
-								<div class="skeleton h-3.5 w-3/5"></div>
-							</div>
-						</div>
-					{/each}
-				</div>
-			{:else if messages.length === 0}
-				<div class="card-pop flex flex-col items-center px-6 py-8 text-center">
-					<Pip size={116} pose="sleepy" />
-					<h3 class="mt-2 text-[22px] leading-tight">Nothing here yet</h3>
-				</div>
-			{:else}
-				{#each messages as message, index (message.seq)}
-					{const label = $derived(dayLabel(message.createdAt))}
-					{#if index === 0 || dayLabel(messages[index - 1].createdAt) !== label}
-						<p class="eyebrow mb-2 mt-5 px-1 first:mt-0">{label}</p>
-					{/if}
-					<div class="mb-2.5">
-						<MessageListItem
-							{message}
-							viewerRole={myRole}
-							{otherName}
-							senderColor={colorFor(message.sender)}
-							onopen={openMessage}
-						/>
-					</div>
-				{/each}
-				{#if hasMoreOlder && !offlineMode}
-					<button type="button" class="btn btn-sm btn-block mt-2" disabled={loadingOlder} onclick={loadOlder}>
-						{loadingOlder ? 'Loading…' : 'Load older'}
-					</button>
-				{/if}
-			{/if}
-		</div>
-	</section>
 
 </main>
 

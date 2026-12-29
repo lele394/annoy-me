@@ -190,6 +190,20 @@ export function getMessageFor(auth: AuthContext, seq: number): Message | null {
 	return row ? rowToMessage(row, auth.user.role) : null;
 }
 
+/**
+ * The newest picture or drawing (photo, video or drawing with stored media) from either person,
+ * for Home's "Last media" widget. Voice messages and text interactions never match; null when
+ * nothing visual has been sent yet.
+ */
+export function getLatestMediaMessage(viewerRole: Role): Message | null {
+	const row = db()
+		.prepare(
+			`${SELECT_MESSAGE} WHERE m.kind IN ('picture', 'drawing') AND m.media_id IS NOT NULL ORDER BY m.seq DESC LIMIT 1`
+		)
+		.get() as MessageRow | undefined;
+	return row ? rowToMessage(row, viewerRole) : null;
+}
+
 export interface CreateMessageInput {
 	clientId: string;
 	kind: MessageKind;
