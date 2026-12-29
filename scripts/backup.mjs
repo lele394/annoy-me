@@ -12,6 +12,8 @@ loadEnv();
 const dataDir = dataDirFromEnv();
 const dbPath = path.join(dataDir, 'app.db');
 const uploadsDir = path.join(dataDir, 'uploads');
+// Trip uploads live in their own per-trip folders next to uploads/.
+const tripsDir = path.join(dataDir, 'trips');
 // Spicy ciphertext files: encrypted on the devices, so a backup only ever contains ciphertext.
 const spicyDir = path.join(dataDir, 'spicy');
 // Temporary encrypted Chat relay blobs (kept alongside the backup DB so pending envelopes stay consistent).
@@ -51,19 +53,33 @@ for (const table of [
 }
 source.close();
 
+function countFiles(dir) {
+	let files = 0;
+	const walk = (current) => {
+		for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+			const full = path.join(current, entry.name);
+			if (entry.isDirectory()) walk(full);
+			else files += 1;
+		}
+	};
+	walk(dir);
+	return files;
+}
+
 let mediaFiles = 0;
+let uploadFiles = 0;
+let tripFiles = 0;
 if (fs.existsSync(uploadsDir)) {
 	const destUploads = path.join(setDir, 'uploads');
 	fs.cpSync(uploadsDir, destUploads, { recursive: true });
-	const walk = (dir) => {
-		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-			const full = path.join(dir, entry.name);
-			if (entry.isDirectory()) walk(full);
-			else mediaFiles += 1;
-		}
-	};
-	walk(destUploads);
+	uploadFiles = countFiles(destUploads);
 }
+if (fs.existsSync(tripsDir)) {
+	const destTrips = path.join(setDir, 'trips');
+	fs.cpSync(tripsDir, destTrips, { recursive: true });
+	tripFiles = countFiles(destTrips);
+}
+mediaFiles = uploadFiles + tripFiles;
 let spicyFiles = 0;
 if (fs.existsSync(spicyDir)) {
 	const destSpicy = path.join(setDir, 'spicy');
@@ -98,6 +114,8 @@ fs.writeFileSync(
 			pages,
 			counts,
 			mediaFiles,
+			uploadFiles,
+			tripFiles,
 			spicyFiles,
 			chatFiles,
 			appVersion: getBuildInfo().version,
@@ -120,4 +138,4 @@ for (const old of sets.slice(14)) {
 }
 
 console.log(`Backup written to ${setDir}`);
-console.log(`  ${JSON.stringify(counts)} · ${mediaFiles} media file(s) · ${spicyFiles} Spicy file(s) (ciphertext) · ${chatFiles} Chat relay file(s) · ${pages} page(s)`);
+console.log(`  ${JSON.stringify(counts)} · ${mediaFiles} media file(s) (${uploadFiles} uploads, ${tripFiles} trip files) · ${spicyFiles} Spicy file(s) (ciphertext) · ${chatFiles} Chat relay file(s) · ${pages} page(s)`);

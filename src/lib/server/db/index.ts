@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { config } from '../config';
+import { logger } from '../logger';
+import { runDataMigrations } from './data-migrations.ts';
 
 const migrationFiles = import.meta.glob('./migrations/*.sql', {
 	eager: true,
@@ -53,6 +55,11 @@ export function openDb(file: string): DatabaseSync {
 	db.exec('PRAGMA busy_timeout = 5000');
 	db.exec('PRAGMA trusted_schema = OFF');
 	runMigrations(db);
+	runDataMigrations(db, config, (entry) => {
+		if (entry.result.moved || entry.result.missingFiles) {
+			logger.info('data_migration', { name: entry.name, ...entry.result });
+		}
+	});
 	return db;
 }
 
@@ -63,6 +70,7 @@ export function db(): DatabaseSync {
 	if (!singleton) {
 		fs.mkdirSync(config.dataDir, { recursive: true });
 		fs.mkdirSync(config.uploadsDir, { recursive: true });
+		fs.mkdirSync(config.tripsDir, { recursive: true });
 		singleton = openDb(path.join(config.dataDir, 'app.db'));
 	}
 	return singleton;

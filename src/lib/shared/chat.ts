@@ -11,10 +11,12 @@ export const CHAT_ENVELOPE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 /** Server-generated ids for encrypted relay blobs. */
 export const CHAT_BLOB_ID_RE = /^chb_[A-Za-z0-9_-]{8,64}$/;
 
-export type ChatMediaKind = 'image' | 'video' | 'voice';
+export type ChatMediaKind = 'image' | 'video' | 'voice' | 'sticker';
 
 /** Max characters kept in an embedded reply snippet (the quoted preview carried with a reply). */
 export const CHAT_REPLY_PREVIEW_MAX = 240;
+/** Placeholder shown in place of a soft-deleted message (rendered italic in the bubble). */
+export const CHAT_DELETED_TEXT = 'Message deleted';
 
 /**
  * Snapshot of the message being replied to (stored locally + encrypted inside the reply). The
@@ -48,6 +50,7 @@ export function chatReplyFallback(mediaKind: ChatMediaKind | null): string {
 	if (mediaKind === 'image') return 'Photo';
 	if (mediaKind === 'video') return 'Video';
 	if (mediaKind === 'voice') return 'Voice message';
+	if (mediaKind === 'sticker') return 'Sticker';
 	return 'Message';
 }
 
@@ -64,11 +67,56 @@ export interface ChatLocalMedia {
 
 /**
  * Status of an own message on the device that sent it:
- *  - 'sending' → local only, envelope not yet accepted by the relay (shown as a dash);
+ *  - 'sending' → being prepared/encrypted/uploaded right now (shown as a dash);
+ *  - 'queued'  → saved on this device, waiting for a connection (shown as a clock; sent in order);
  *  - 'sent'    → relay accepted the envelope (grey dot; "received" by the relay);
- *  - 'read'    → the other person opened Chat and sent an encrypted read receipt (sender-coloured dot).
+ *  - 'read'    → the other person opened Chat and sent an encrypted read receipt (sender-coloured dot);
+ *  - 'failed'  → the relay permanently rejected it (shown as a warning; can be deleted).
  */
-export type ChatMessageStatus = 'sending' | 'sent' | 'read';
+export type ChatMessageStatus = 'sending' | 'queued' | 'sent' | 'read' | 'failed';
+
+/** Human-readable status for the bubble footer / accessibility label. */
+export function chatStatusLabel(status: ChatMessageStatus): string {
+	switch (status) {
+		case 'sending':
+			return 'Sending';
+		case 'queued':
+			return 'Queued — sends when online';
+		case 'failed':
+			return 'Not sent';
+		case 'sent':
+			return 'Received';
+		case 'read':
+			return 'Read';
+	}
+}
+
+/**
+ * Status of a rendered entry: a single message keeps its own status; an album is only "read" when
+ * every item is read, otherwise it surfaces the most urgent non-final item status.
+ */
+export function chatEntryStatus(statuses: readonly ChatMessageStatus[], album: boolean): ChatMessageStatus {
+	if (statuses.length === 0) return 'sent';
+	if (!album) return statuses[0];
+	for (const urgent of ['sending', 'queued', 'failed'] as const) {
+		if (statuses.includes(urgent)) return urgent;
+	}
+	return statuses.every((status) => status === 'read') ? 'read' : 'sent';
+}
+
+/** True while an own message has not been accepted by the relay yet. */
+export function chatMessageIsPending(status: ChatMessageStatus | undefined): boolean {
+	const value = status ?? 'sent';
+	return value === 'sending' || value === 'queued';
+}
+
+/** Queued offline mutation on one message (edit/delete), shown in that bubble's footer. */
+export type ChatPendingAction = 'edit' | 'delete';
+
+/** Footer label for a queued mutation, e.g. "offline - edit queued" / "offline - delete queued". */
+export function chatPendingActionLabel(action: ChatPendingAction): string {
+	return `offline - ${action} queued`;
+}
 
 /** One decrypted chat message stored on this device. */
 export interface ChatLocalMessage {
@@ -87,6 +135,55 @@ export interface ChatLocalMessage {
 	replyTo?: ChatReplyRef | null;
 	/** Shared by the image/video messages of one multi-attachment send (absent for single messages). */
 	albumId?: string;
+	/**
+	 * Sender-only soft delete: when set, the text/media/reactions are stripped and the bubble renders
+	 * the italic "Message deleted" placeholder. Kept as a tombstone so both devices converge.
+	 */
+	deletedAt?: number;
+	/** Sender-only edit metadata: when the text/caption was last changed (absent if never edited). */
+	editedAt?: number;
+	/** Envelope id of the accepted edit — deterministic tie-breaker for equal `editedAt` values. */
+	editId?: string;
+}
+
+/** Encrypted edit/delete commands relayed to the other devices (sender-only mutations). */
+export interface ChatEditPayload {
+	v: 1;
+	type: 'edit';
+	targetId: string;
+	text: string;
+	createdAt: number;
+}
+
+export interface ChatDeletePayload {
+	v: 1;
+	type: 'delete';
+	targetId: string;
+	createdAt: number;
+}
+
+export type ChatMessageMutation = ChatEditPayload | ChatDeletePayload;
+
+/**
+ * Ephemeral typing signal, encrypted with the Chat key and sent over the live typing endpoint
+ * (never stored as an envelope). The receiver shows "typing…" and hides it after 1 s without a
+ * newer signal.
+ */
+export interface ChatTypingPayload {
+	v: 1;
+	type: 'typing';
+	createdAt: number;
+}
+
+export function buildChatTypingPayload(now = Date.now()): ChatTypingPayload {
+	return { v: 1, type: 'typing', createdAt: now };
+}
+
+export function parseChatTypingPayload(raw: unknown): ChatTypingPayload | null {
+	if (!isRecord(raw) || raw.v !== 1 || raw.type !== 'typing') return null;
+	const createdAt = finiteNumber(raw.createdAt);
+	if (createdAt === null || createdAt <= 0) return null;
+	return { v: 1, type: 'typing', createdAt };
 }
 
 /** Media descriptor encrypted inside a message payload (uses server relay blob ids). */
@@ -122,6 +219,8 @@ export type ChatWirePayload =
 			emoji: string | null;
 			createdAt: number;
 	  }
+	| ChatEditPayload
+	| ChatDeletePayload
 	| {
 			v: 1;
 			/** Encrypted read receipt: the sender's device displayed these messages from the other person. */
@@ -133,6 +232,8 @@ export type ChatWirePayload =
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
 const AUDIO_MIMES = new Set(['audio/webm', 'audio/mp4', 'audio/ogg']);
+/** Stickers sent in Chat are static WebP images (the sender's library stays private to them). */
+const STICKER_MIMES = new Set(['image/webp']);
 
 export function chatLocalBlobKeys(id: string): { full: string; thumb: string } {
 	return { full: `${id}:full`, thumb: `${id}:thumb` };
@@ -155,9 +256,16 @@ function parseWireMedia(raw: unknown): ChatWireMedia | null | undefined {
 	if (raw === null || raw === undefined) return null;
 	if (!isRecord(raw)) return undefined;
 	const kind = raw.kind;
-	if (kind !== 'image' && kind !== 'video' && kind !== 'voice') return undefined;
+	if (kind !== 'image' && kind !== 'video' && kind !== 'voice' && kind !== 'sticker') return undefined;
 	const mime = typeof raw.mime === 'string' ? raw.mime.toLowerCase() : '';
-	const allowed = kind === 'image' ? IMAGE_MIMES : kind === 'video' ? VIDEO_MIMES : AUDIO_MIMES;
+	const allowed =
+		kind === 'image'
+			? IMAGE_MIMES
+			: kind === 'video'
+				? VIDEO_MIMES
+				: kind === 'sticker'
+					? STICKER_MIMES
+					: AUDIO_MIMES;
 	if (!allowed.has(mime)) return undefined;
 	const fullBlobId = raw.fullBlobId;
 	if (typeof fullBlobId !== 'string' || !/^chb_[A-Za-z0-9_-]{8,64}$/.test(fullBlobId)) return undefined;
@@ -176,11 +284,16 @@ function parseWireMedia(raw: unknown): ChatWireMedia | null | undefined {
 			: kind === 'video' && dur !== null && dur > 0
 				? Math.round(dur)
 				: null;
+	const width = nonNegativeInt(raw.width);
+	const height = nonNegativeInt(raw.height);
+	// Sticker bubbles need real dimensions to reserve their aspect ratio (the sender's server
+	// normalization always reports them).
+	if (kind === 'sticker' && (width <= 0 || height <= 0)) return undefined;
 	return {
 		kind,
 		mime,
-		width: nonNegativeInt(raw.width),
-		height: nonNegativeInt(raw.height),
+		width,
+		height,
 		durationMs,
 		fullBlobId,
 		thumbBlobId
@@ -195,11 +308,18 @@ function parseReplyRef(raw: unknown): ChatReplyRef | null {
 	const preview = raw.preview.replace(/\s+/g, ' ').trim();
 	if (preview.length > CHAT_REPLY_PREVIEW_MAX) return null;
 	const mediaRaw = raw.mediaKind;
-	if (mediaRaw !== null && mediaRaw !== undefined && mediaRaw !== 'image' && mediaRaw !== 'video' && mediaRaw !== 'voice') {
+	if (
+		mediaRaw !== null &&
+		mediaRaw !== undefined &&
+		mediaRaw !== 'image' &&
+		mediaRaw !== 'video' &&
+		mediaRaw !== 'voice' &&
+		mediaRaw !== 'sticker'
+	) {
 		return null;
 	}
 	const mediaKind = mediaRaw ?? null;
-	// A quote must say something: either a text snippet or a media kind (Photo / Video / Voice).
+	// A quote must say something: either a text snippet or a media kind (Photo / Video / Voice / Sticker).
 	if (!preview && !mediaKind) return null;
 	return { id: raw.id, sender: raw.sender, preview, mediaKind };
 }
@@ -228,6 +348,14 @@ export function parseChatPayload(raw: unknown): ChatWirePayload | null {
 			if (!targetIds.includes(id)) targetIds.push(id);
 		}
 		return { v: 1, type: 'receipt', targetIds, createdAt };
+	}
+	if (raw.type === 'edit' || raw.type === 'delete') {
+		if (typeof raw.targetId !== 'string' || !CHAT_ENVELOPE_ID_RE.test(raw.targetId)) return null;
+		if (raw.type === 'delete') return { v: 1, type: 'delete', targetId: raw.targetId, createdAt };
+		if (typeof raw.text !== 'string' || raw.text.length > LIMITS.chatMaxTextLength) return null;
+		// Empty text is allowed here only so a caption can be cleared from a media message; the
+		// target-aware apply helper rejects it for text-only messages.
+		return { v: 1, type: 'edit', targetId: raw.targetId, text: raw.text, createdAt };
 	}
 	if (raw.type === 'message') {
 		if (typeof raw.id !== 'string' || !CHAT_ENVELOPE_ID_RE.test(raw.id)) return null;
@@ -262,6 +390,60 @@ export function parseChatPayload(raw: unknown): ChatWirePayload | null {
 	return null;
 }
 
+export interface ChatMutationResult {
+	message: ChatLocalMessage;
+	/** True when the stored message changed (the caller should persist it + clean up removed media). */
+	changed: boolean;
+}
+
+/**
+ * Apply one encrypted edit/delete command to a local message (pure; IDB persistence/rendering are
+ * the caller's job). Both the editing device and every other device run this same function so they
+ * converge regardless of envelope arrival order:
+ *  - delete is terminal: it strips text, media, reactions, reply quote and album info and sets
+ *    `deletedAt`; once deleted a message can never be edited or revived;
+ *  - edits use last-write-wins on `createdAt`, with the envelope id (`mutationId`) as a stable
+ *    tie-breaker for equal timestamps;
+ *  - an empty edit is ignored for text-only messages, but allowed to clear a media caption.
+ */
+export function applyChatMutation(
+	message: ChatLocalMessage,
+	mutation: ChatMessageMutation,
+	mutationId = ''
+): ChatMutationResult {
+	if (mutation.targetId !== message.id) return { message, changed: false };
+	const at = Math.round(mutation.createdAt);
+	if (mutation.type === 'delete') {
+		if (message.deletedAt !== undefined && message.deletedAt >= at) return { message, changed: false };
+		const next: ChatLocalMessage = {
+			...message,
+			text: '',
+			media: null,
+			reactions: { owner: null, partner: null },
+			replyTo: null,
+			deletedAt: at
+		};
+		delete next.albumId;
+		delete next.editedAt;
+		delete next.editId;
+		return { message: next, changed: true };
+	}
+	if (message.deletedAt !== undefined) return { message, changed: false };
+	if (typeof mutation.text !== 'string' || mutation.text.length > LIMITS.chatMaxTextLength) {
+		return { message, changed: false };
+	}
+	if (!message.media && !mutation.text.trim()) return { message, changed: false };
+	const previousAt = message.editedAt ?? 0;
+	const previousId = message.editId ?? '';
+	if (at < previousAt || (at === previousAt && mutationId <= previousId)) {
+		return { message, changed: false };
+	}
+	return {
+		message: { ...message, text: mutation.text, editedAt: at, editId: mutationId || undefined },
+		changed: true
+	};
+}
+
 /** Local media metadata from a validated wire descriptor (blob ids are not stored locally). */
 export function chatLocalMediaFromWire(media: ChatWireMedia): ChatLocalMedia {
 	return {
@@ -293,6 +475,7 @@ export function buildChatNotifyLine(text: string, mediaKind: ChatMediaKind | nul
 	if (mediaKind === 'image') return `📷 Photo${caption ? ` — ${caption}` : ''}`;
 	if (mediaKind === 'video') return `🎥 Video${caption ? ` — ${caption}` : ''}`;
 	if (mediaKind === 'voice') return `🎤 Voice message${caption ? ` — ${caption}` : ''}`;
+	if (mediaKind === 'sticker') return '🧩 Sticker';
 	return caption || 'New message';
 }
 
