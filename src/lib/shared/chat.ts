@@ -2,7 +2,18 @@
 // (IndexedDB) message shape. The server never sees any of this — only opaque ciphertext.
 
 import { LIMITS, MESSAGE_KINDS } from './constants.ts';
-import type { Message, MessageKind, Role } from './types.ts';
+import { isVideoMime } from './media.ts';
+import type {
+	Likes,
+	Message,
+	MessageKind,
+	MessageMedia,
+	PhotoLocation,
+	Role,
+	TripImage,
+	TripKind,
+	TripSummary
+} from './types.ts';
 
 export const CHAT_REACTIONS = ['❤️', '😂', '😮', '😢', '🔥', '👍'] as const;
 
@@ -18,19 +29,37 @@ export const CHAT_REPLY_PREVIEW_MAX = 240;
 /** Placeholder shown in place of a soft-deleted message (rendered italic in the bubble). */
 export const CHAT_DELETED_TEXT = 'Message deleted';
 
-/** Reference to a sent Home/History item (note, photo/video, drawing or voice message). */
+/** Legacy reference to a sent Home/History message (note, photo/video, drawing or voice message). */
 export interface ChatSentRef {
-	/** Server message sequence (`messages.seq`) — links back to `/?m=<seq>`. */
+	/** Server message sequence (`messages.seq`) — older clients open `/?m=<seq>`. */
 	seq: number;
 	kind: MessageKind;
 }
+
+/** Snapshot of a trip item quoted by "Answer in chat" so the quote is self-contained. */
+export interface ChatSentTrip {
+	id: string;
+	title: string;
+	kind: TripKind;
+	image: TripImage;
+}
+
+/**
+ * Rich, self-contained snapshot of the sent Home/History/timeline/trip item a Chat answer replies
+ * to. It travels encrypted inside the reply so both devices can render the actual note/media and
+ * open the item's card from Chat (even when the original scrolled away or was deleted later).
+ * Older Chat clients ignore this unknown field and fall back to the plain quote snapshot.
+ */
+export type ChatSentItem =
+	| { source: 'message'; message: Message }
+	| { source: 'trip'; trip: ChatSentTrip };
 
 /**
  * Snapshot of the message being replied to (stored locally + encrypted inside the reply). The
  * quoted snippet is flattened to one line so bubbles can render it even after the original scrolls
  * out of the local window, without a lookup. Replies created from a Home/History card
- * ("Answer in chat") also carry `sent` so the quote can show the right item label/icon and open
- * the original via `/?m=<seq>`.
+ * ("Answer in chat") also carry `sent` (legacy back-link for older clients) and `sentItem` (the
+ * rich snapshot used for the inline media/note quote and the in-Chat card).
  */
 export interface ChatReplyRef {
 	id: string;
@@ -38,6 +67,7 @@ export interface ChatReplyRef {
 	preview: string;
 	mediaKind: ChatMediaKind | null;
 	sent?: ChatSentRef;
+	sentItem?: ChatSentItem;
 }
 
 function clipReplyPreview(text: string): string {
@@ -63,14 +93,91 @@ export function buildChatReplyRef(source: {
 }
 
 /**
- * Build a reply snapshot that links an "Answer in chat" message to a sent Home/History item.
- * `mediaKind` stays compatible with older Chat clients (they show Photo/Video/Voice fallback);
- * drawings use a text preview ("Drawing" or their caption) because older clients only know the
- * chat media kinds.
+ * Plain deep copy of a message for the encrypted Chat reply snapshot. Built field by field so
+ * Svelte state proxies never reach IndexedDB / JSON / structured clone.
  */
-export function buildSentChatReplyRef(
-	message: Pick<Message, 'clientId' | 'seq' | 'sender' | 'kind' | 'body' | 'media'>
-): ChatReplyRef {
+export function snapshotChatMessage(message: Message): Message {
+	return {
+		seq: message.seq,
+		clientId: message.clientId,
+		sender: message.sender,
+		kind: message.kind,
+		body: message.body ?? null,
+		media: message.media
+			? {
+					id: message.media.id,
+					width: message.media.width,
+					height: message.media.height,
+					mime: message.media.mime,
+					sizeBytes: message.media.sizeBytes,
+					thumbUrl: message.media.thumbUrl,
+					fullUrl: message.media.fullUrl,
+					originalUrl: message.media.originalUrl,
+					durationMs: message.media.durationMs ?? null,
+					storageBytes: message.media.storageBytes
+				}
+			: null,
+		preview: Boolean(message.preview),
+		createdAt: message.createdAt,
+		readAt: message.readAt ?? null,
+		location: message.location
+			? {
+					lat: message.location.lat,
+					lon: message.location.lon,
+					accuracyM: message.location.accuracyM ?? null,
+					source: message.location.source
+				}
+			: null,
+		favorite: Boolean(message.favorite),
+		likes: {
+			owner: Boolean(message.likes?.owner),
+			partner: Boolean(message.likes?.partner)
+		}
+	};
+}
+
+/** Plain deep copy of a trip item for the encrypted Chat reply snapshot. */
+export function snapshotChatTripImage(image: TripImage): TripImage {
+	return {
+		id: image.id,
+		tripId: image.tripId,
+		media: {
+			id: image.media.id,
+			width: image.media.width,
+			height: image.media.height,
+			mime: image.media.mime,
+			sizeBytes: image.media.sizeBytes,
+			thumbUrl: image.media.thumbUrl,
+			fullUrl: image.media.fullUrl,
+			originalUrl: image.media.originalUrl,
+			durationMs: image.media.durationMs ?? null,
+			storageBytes: image.media.storageBytes
+		},
+		addedBy: image.addedBy,
+		location: image.location
+			? {
+					lat: image.location.lat,
+					lon: image.location.lon,
+					accuracyM: image.location.accuracyM ?? null,
+					source: image.location.source
+				}
+			: null,
+		takenAt: image.takenAt ?? null,
+		createdAt: image.createdAt,
+		favorite: Boolean(image.favorite),
+		likes: {
+			owner: Boolean(image.likes?.owner),
+			partner: Boolean(image.likes?.partner)
+		}
+	};
+}
+
+/**
+ * Build a rich reply snapshot for an "Answer in chat" message from a sent Home/History/timeline
+ * message. `mediaKind` + `sent` stay compatible with older Chat clients (they show the fallback
+ * quote and link to Home); `sentItem` carries the full snapshot for new clients.
+ */
+export function buildSentChatReplyRef(message: Message): ChatReplyRef {
 	const kind = message.kind;
 	const isVideo =
 		kind === 'picture' && (message.media?.mime ?? '').toLowerCase().startsWith('video/');
@@ -83,7 +190,38 @@ export function buildSentChatReplyRef(
 		sender: message.sender,
 		preview,
 		mediaKind,
-		sent: { seq: message.seq, kind }
+		sent: { seq: message.seq, kind },
+		sentItem: { source: 'message', message: snapshotChatMessage(message) }
+	};
+}
+
+/**
+ * Build a rich reply snapshot for an "Answer in chat" message from a trip photo/video. There is no
+ * legacy `sent` back-link (trips have no message seq), but `preview` + `mediaKind` keep older Chat
+ * clients rendering a plain quote; new clients use `sentItem` for the inline media and card.
+ */
+export function buildTripChatReplyRef(
+	trip: Pick<TripSummary, 'id' | 'title' | 'kind'>,
+	image: TripImage
+): ChatReplyRef {
+	const isVideo = isVideoMime(image.media.mime);
+	const mediaKind: ChatMediaKind = isVideo ? 'video' : 'image';
+	const title = trip.title.trim();
+	const preview = clipReplyPreview(title || '');
+	return {
+		id: image.id,
+		sender: image.addedBy,
+		preview,
+		mediaKind,
+		sentItem: {
+			source: 'trip',
+			trip: {
+				id: trip.id,
+				title,
+				kind: trip.kind === 'personal' ? 'personal' : 'duo',
+				image: snapshotChatTripImage(image)
+			}
+		}
 	};
 }
 
@@ -350,6 +488,169 @@ function parseWireMedia(raw: unknown): ChatWireMedia | null | undefined {
 	};
 }
 
+const SENT_MEDIA_URL_RE = /^\/api\/v1\/media\/[A-Za-z0-9_-]{4,80}(?:\?variant=(?:thumb|original))?$/;
+const SENT_MESSAGE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const SENT_TRIP_ID_RE = /^trip_[A-Za-z0-9_-]{4,64}$/;
+const SENT_TRIP_IMAGE_ID_RE = /^timg_[A-Za-z0-9_-]{4,64}$/;
+const SENT_MEDIA_ID_RE = /^med_[A-Za-z0-9_-]{4,80}$/;
+const MAX_SENT_TEXT_LENGTH = 8000;
+const MAX_SENT_TITLE_LENGTH = 200;
+
+function parseSentLikes(raw: unknown): Likes | null {
+	if (!isRecord(raw)) return null;
+	if (typeof raw.owner !== 'boolean' || typeof raw.partner !== 'boolean') return null;
+	return { owner: raw.owner, partner: raw.partner };
+}
+
+function parseSentLocation(raw: unknown): PhotoLocation | null | undefined {
+	if (raw === null || raw === undefined) return null;
+	if (!isRecord(raw)) return undefined;
+	const lat = finiteNumber(raw.lat);
+	const lon = finiteNumber(raw.lon);
+	if (lat === null || lon === null || lat < -90 || lat > 90 || lon < -180 || lon > 180) return undefined;
+	const accuracy = raw.accuracyM;
+	let accuracyM: number | null = null;
+	if (accuracy !== null && accuracy !== undefined) {
+		const parsedAccuracy = finiteNumber(accuracy);
+		if (parsedAccuracy === null || parsedAccuracy < 0) return undefined;
+		accuracyM = parsedAccuracy;
+	}
+	if (raw.source !== 'exif' && raw.source !== 'device') return undefined;
+	return { lat, lon, accuracyM, source: raw.source };
+}
+
+function parseSentMedia(raw: unknown): MessageMedia | null | undefined {
+	if (raw === null || raw === undefined) return null;
+	if (!isRecord(raw)) return undefined;
+	if (typeof raw.id !== 'string' || !SENT_MEDIA_ID_RE.test(raw.id)) return undefined;
+	if (typeof raw.mime !== 'string' || raw.mime.length < 3 || raw.mime.length > 100) return undefined;
+	for (const key of ['thumbUrl', 'fullUrl', 'originalUrl'] as const) {
+		if (typeof raw[key] !== 'string' || !SENT_MEDIA_URL_RE.test(raw[key])) return undefined;
+	}
+	const width = finiteNumber(raw.width);
+	const height = finiteNumber(raw.height);
+	const sizeBytes = finiteNumber(raw.sizeBytes);
+	const storageBytes = finiteNumber(raw.storageBytes);
+	if (width === null || width < 0 || height === null || height < 0) return undefined;
+	if (sizeBytes === null || sizeBytes < 0 || storageBytes === null || storageBytes < 0) return undefined;
+	const duration = raw.durationMs;
+	let durationMs: number | null = null;
+	if (duration !== null && duration !== undefined) {
+		const parsedDuration = finiteNumber(duration);
+		if (parsedDuration === null || parsedDuration < 0) return undefined;
+		durationMs = parsedDuration;
+	}
+	return {
+		id: raw.id,
+		width: Math.round(width),
+		height: Math.round(height),
+		mime: raw.mime,
+		sizeBytes: Math.round(sizeBytes),
+		thumbUrl: raw.thumbUrl as string,
+		fullUrl: raw.fullUrl as string,
+		originalUrl: raw.originalUrl as string,
+		durationMs,
+		storageBytes: Math.round(storageBytes)
+	};
+}
+
+function parseSentIso(raw: unknown): string | null {
+	if (typeof raw !== 'string' || raw.length > 40) return null;
+	return Number.isFinite(Date.parse(raw)) ? raw : null;
+}
+
+function parseSentMessage(raw: unknown): Message | null {
+	if (!isRecord(raw)) return null;
+	const seq = finiteNumber(raw.seq);
+	if (seq === null || !Number.isInteger(seq) || seq <= 0 || seq > Number.MAX_SAFE_INTEGER) return null;
+	if (typeof raw.clientId !== 'string' || !SENT_MESSAGE_ID_RE.test(raw.clientId)) return null;
+	if (raw.sender !== 'owner' && raw.sender !== 'partner') return null;
+	if (typeof raw.kind !== 'string' || !(MESSAGE_KINDS as readonly string[]).includes(raw.kind)) return null;
+	if (raw.body !== null && (typeof raw.body !== 'string' || raw.body.length > MAX_SENT_TEXT_LENGTH)) return null;
+	const media = parseSentMedia(raw.media);
+	if (media === undefined) return null;
+	if (typeof raw.preview !== 'boolean' || typeof raw.favorite !== 'boolean') return null;
+	const createdAt = parseSentIso(raw.createdAt);
+	if (!createdAt) return null;
+	let readAt: string | null = null;
+	if (raw.readAt !== null && raw.readAt !== undefined) {
+		readAt = parseSentIso(raw.readAt);
+		if (!readAt) return null;
+	}
+	const location = parseSentLocation(raw.location);
+	if (location === undefined) return null;
+	const likes = parseSentLikes(raw.likes);
+	if (!likes) return null;
+	return {
+		seq,
+		clientId: raw.clientId,
+		sender: raw.sender,
+		kind: raw.kind as MessageKind,
+		body: raw.body,
+		media,
+		preview: raw.preview,
+		createdAt,
+		readAt,
+		location,
+		favorite: raw.favorite,
+		likes
+	};
+}
+
+function parseSentTripImage(raw: unknown, tripId: string): TripImage | null {
+	if (!isRecord(raw)) return null;
+	if (typeof raw.id !== 'string' || !SENT_TRIP_IMAGE_ID_RE.test(raw.id)) return null;
+	if (raw.tripId !== tripId) return null;
+	if (raw.addedBy !== 'owner' && raw.addedBy !== 'partner') return null;
+	const media = parseSentMedia(raw.media);
+	if (!media) return null;
+	const location = parseSentLocation(raw.location);
+	if (location === undefined) return null;
+	let takenAt: string | null = null;
+	if (raw.takenAt !== null && raw.takenAt !== undefined) {
+		takenAt = parseSentIso(raw.takenAt);
+		if (!takenAt) return null;
+	}
+	const createdAt = parseSentIso(raw.createdAt);
+	if (!createdAt) return null;
+	if (typeof raw.favorite !== 'boolean') return null;
+	const likes = parseSentLikes(raw.likes);
+	if (!likes) return null;
+	return {
+		id: raw.id,
+		tripId,
+		media,
+		addedBy: raw.addedBy,
+		location,
+		takenAt,
+		createdAt,
+		favorite: raw.favorite,
+		likes
+	};
+}
+
+function parseSentItem(raw: unknown): ChatSentItem | null {
+	if (!isRecord(raw)) return null;
+	if (raw.source === 'message') {
+		const message = parseSentMessage(raw.message);
+		return message ? { source: 'message', message } : null;
+	}
+	if (raw.source === 'trip') {
+		if (!isRecord(raw.trip)) return null;
+		const trip = raw.trip;
+		if (typeof trip.id !== 'string' || !SENT_TRIP_ID_RE.test(trip.id)) return null;
+		if (typeof trip.title !== 'string' || trip.title.length > MAX_SENT_TITLE_LENGTH) return null;
+		if (trip.kind !== 'personal' && trip.kind !== 'duo') return null;
+		const image = parseSentTripImage(trip.image, trip.id);
+		if (!image) return null;
+		return {
+			source: 'trip',
+			trip: { id: trip.id, title: trip.title, kind: trip.kind as TripKind, image }
+		};
+	}
+	return null;
+}
+
 function parseReplyRef(raw: unknown): ChatReplyRef | null {
 	if (!isRecord(raw)) return null;
 	if (typeof raw.id !== 'string' || !CHAT_ENVELOPE_ID_RE.test(raw.id)) return null;
@@ -380,7 +681,23 @@ function parseReplyRef(raw: unknown): ChatReplyRef | null {
 		if (typeof kind !== 'string' || !(MESSAGE_KINDS as readonly string[]).includes(kind)) return null;
 		sent = { seq, kind: kind as MessageKind };
 	}
-	return { id: raw.id, sender: raw.sender, preview, mediaKind, ...(sent ? { sent } : {}) };
+	let sentItem: ChatSentItem | undefined;
+	if (raw.sentItem !== undefined && raw.sentItem !== null) {
+		const parsed = parseSentItem(raw.sentItem);
+		if (!parsed) return null;
+		// The reply id must match the quoted source: message clientId, or trip image id.
+		if (parsed.source === 'message' && parsed.message.clientId !== raw.id) return null;
+		if (parsed.source === 'trip' && parsed.trip.image.id !== raw.id) return null;
+		sentItem = parsed;
+	}
+	return {
+		id: raw.id,
+		sender: raw.sender,
+		preview,
+		mediaKind,
+		...(sent ? { sent } : {}),
+		...(sentItem ? { sentItem } : {})
+	};
 }
 
 /**

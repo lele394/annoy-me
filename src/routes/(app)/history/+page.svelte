@@ -16,12 +16,11 @@
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import Icon from '#lib/components/Icon.svelte';
 	import LikeBadges from '#lib/components/LikeBadges.svelte';
-	import LikeSummary from '#lib/components/LikeSummary.svelte';
 	import MessageDetail from '#lib/components/MessageDetail.svelte';
 	import PhotoMap from '#lib/components/PhotoMap.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
-	import StorageFootprint from '#lib/components/StorageFootprint.svelte';
+	import TripImageDetail from '#lib/components/TripImageDetail.svelte';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import { groupByDay } from '#lib/shared/day-group.ts';
 	import {
@@ -33,7 +32,7 @@
 		type LikeFilter,
 		type LikeFilterState
 	} from '#lib/shared/likes.ts';
-	import { imageExtension, isVideoMime, mediaCountLabel, mediaNoun, videoExtension } from '#lib/shared/media.ts';
+	import { isVideoMime, mediaCountLabel } from '#lib/shared/media.ts';
 	import { tripDayLabel, tripTimeWindow } from '#lib/shared/trip-order.ts';
 	import { clampSlideWindow, slideWindowDown, slideWindowUp } from '#lib/shared/window.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
@@ -322,20 +321,6 @@
 	function openTile(tile: TimelineTile) {
 		if (tile.message) void openPhoto(tile.message);
 		else if (tile.tripItem) tripItemDetail = tile.tripItem;
-	}
-
-	function tripItemTakenFull(item: TripHistoryItem): string {
-		if (!item.takenAt) return 'Date unknown';
-		const date = new Date(item.takenAt);
-		if (Number.isNaN(date.getTime())) return 'Date unknown';
-		const day = date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
-		return `${day} · ${formatClock(item.takenAt)}`;
-	}
-
-	function tripItemMapUrl(item: TripHistoryItem): string {
-		const loc = item.location;
-		if (!loc) return '';
-		return `https://www.openstreetmap.org/?mlat=${loc.lat.toFixed(6)}&mlon=${loc.lon.toFixed(6)}#map=16/${loc.lat.toFixed(5)}/${loc.lon.toFixed(5)}`;
 	}
 
 	/** Tapping a map pin selects it and brings its card in the photo rail into view. */
@@ -773,7 +758,7 @@
 	}
 
 	/** Like / unlike a trip photo or video from the timeline's trip sheet (own like only). */
-	async function favoriteTripItem(item: TripHistoryItem) {
+	async function favoriteTripItem(item: TripHistoryItem, favorite = !item.favorite) {
 		if (tripFavoriting) return;
 		if (online.offline || session.readOnly) {
 			toasts.show("You're offline — likes need a connection.", 'error');
@@ -783,7 +768,7 @@
 		try {
 			const res = await api.patch<{ image: TripImage }>(
 				`/api/v1/trips/${item.tripId}/images/${item.id}/favorite`,
-				{ favorite: !item.favorite }
+				{ favorite }
 			);
 			const next: TripHistoryItem = { ...item, ...res.image };
 			tripItems = tripItems.map((entry) => (entry.id === next.id ? next : entry));
@@ -1469,130 +1454,18 @@
 	onclose={() => (tripItemDetail = null)}
 >
 	{#if tripItemDetail}
-		<div class="space-y-4">
-			<div class="flex items-center gap-3">
-				<span
-					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
-				>
-					<Icon name={isVideoMime(tripItemDetail.media.mime) ? 'play' : 'image'} size={18} />
-				</span>
-				<div class="min-w-0">
-					<p class="truncate font-display text-lg leading-tight">{tripItemDetail.tripTitle}</p>
-					<p class="flex items-center gap-1.5 text-xs text-[var(--ink-soft)]">
-						<span
-							class="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--pop-border)]"
-							style="background: {colorFor(tripItemDetail.addedBy)};"
-							aria-hidden="true"
-						></span>
-						from trip · {tripItemDetail.tripKind === 'duo' ? 'Duo' : 'Personal'} · added by {tripItemDetail.addedBy ===
-						myRole
-							? 'you'
-							: otherName}
-					</p>
-					<p class="text-xs text-[var(--ink-soft)]">
-						{tripItemDetail.takenAt ? `Taken ${tripItemTakenFull(tripItemDetail)}` : 'Date unknown'}
-					</p>
-				</div>
-			</div>
-
-			{#if isVideoMime(tripItemDetail.media.mime)}
-				<figure
-					class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-black shadow-[3px_3px_0_0_var(--pop-shadow)]"
-				>
-					<!-- svelte-ignore a11y_media_has_caption -->
-					<video
-						src={tripItemDetail.media.fullUrl}
-						poster={tripItemDetail.media.thumbUrl}
-						controls
-						playsinline
-						preload="metadata"
-						class="block max-h-[58dvh] w-full bg-black object-contain"
-					></video>
-				</figure>
-			{:else}
-				<figure
-					class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
-				>
-					<img
-						src={tripItemDetail.media.fullUrl}
-						alt={`Photo from ${tripItemDetail.tripTitle}`}
-						class="block max-h-[58dvh] w-full object-contain"
-					/>
-				</figure>
-			{/if}
-
-			{#if tripItemDetail.location}
-				<div class="flex items-center gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-3">
-					<span
-						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
-					>
-						<Icon name="map-pin" size={19} />
-					</span>
-					<div class="min-w-0 flex-1">
-						<p class="eyebrow text-[10px]">Saved location</p>
-						<p class="font-display text-[16px] leading-tight">
-							{formatCoords(tripItemDetail.location.lat, tripItemDetail.location.lon)}
-						</p>
-						<p class="text-xs text-[var(--ink-soft)]">From the photo's own GPS tags</p>
-					</div>
-					<a
-						class="btn btn-sm btn-sky shrink-0"
-						href={tripItemMapUrl(tripItemDetail)}
-						target="_blank"
-						rel="noopener noreferrer"
-						aria-label="Open this location in OpenStreetMap"
-					>
-						Map ↗
-					</a>
-				</div>
-			{/if}
-
-			<LikeSummary
-				likes={tripItemDetail.likes}
-				viewerRole={myRole}
-				{otherName}
-				{myColor}
-				{otherColor}
-			/>
-
-			<div class="flex flex-wrap items-center gap-2">
-				<button
-					type="button"
-					class="btn btn-sm {tripItemDetail.favorite ? 'btn-coral' : ''}"
-					aria-pressed={tripItemDetail.favorite}
-					aria-label={tripItemDetail.favorite ? 'Remove your like' : 'Like this'}
-					disabled={tripFavoriting}
-					onclick={() => {
-						const item = tripItemDetail;
-						if (item) void favoriteTripItem(item);
-					}}
-				>
-					<Icon name="heart" size={16} />
-					{tripFavoriting ? 'Saving…' : tripItemDetail.favorite ? 'Favorited' : 'Favorite'}
-				</button>
-				<a
-					class="btn btn-sm"
-					href={tripItemDetail.media.originalUrl}
-					download={`trip-${tripItemDetail.tripId}-${tripItemDetail.id}.${isVideoMime(tripItemDetail.media.mime)
-						? videoExtension(tripItemDetail.media.mime)
-						: imageExtension(tripItemDetail.media.mime)}`}
-					rel="noopener"
-				>
-					<Icon name="download" size={16} /> Save {mediaNoun(tripItemDetail.media.mime)}
-				</a>
-				<a class="btn btn-sm" href={`/trips/${tripItemDetail.tripId}`}>
-					<Icon name="suitcase" size={16} /> Open trip
-				</a>
-			</div>
-
-			<StorageFootprint
-				totalBytes={tripItemDetail.media.storageBytes}
-				fullLabel={isVideoMime(tripItemDetail.media.mime) ? 'Video' : 'Photo'}
-				fullBytes={tripItemDetail.media.sizeBytes}
-				thumbLabel={isVideoMime(tripItemDetail.media.mime) ? 'Poster' : 'Thumbnail'}
-				thumbBytes={Math.max(0, tripItemDetail.media.storageBytes - tripItemDetail.media.sizeBytes)}
-			/>
-		</div>
+		<TripImageDetail
+			image={tripItemDetail}
+			trip={{ id: tripItemDetail.tripId, title: tripItemDetail.tripTitle, kind: tripItemDetail.tripKind }}
+			viewerRole={myRole}
+			{otherName}
+			{myColor}
+			{otherColor}
+			onfavorite={(image, favorite) => {
+				const current = tripItemDetail;
+				if (current) return favoriteTripItem({ ...current, ...image }, favorite);
+			}}
+		/>
 	{/if}
 </Sheet>
 

@@ -2,19 +2,23 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { errorMessage } from '#lib/client/api.ts';
 	import { CHAT_STATUS_EVENT } from '#lib/client/chat-outbox.ts';
-	import { queueChatAnswer } from '#lib/client/chat-answer.ts';
+	import { queueChatAnswer, type ChatAnswerSource } from '#lib/client/chat-answer.ts';
 	import { spicy } from '#lib/client/spicy.svelte.ts';
 	import type { ChatMessageStatus } from '#lib/shared/chat.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
-	import type { Message, Role } from '#lib/shared/types.ts';
+	import type { Message, Role, TripImage, TripSummary } from '#lib/shared/types.ts';
 	import Icon from './Icon.svelte';
 
 	interface Props {
-		message: Message;
 		viewerRole: Role;
+		/** Sent message card (Home / History timeline). */
+		message?: Message;
+		/** Trip photo/video card (timeline trip item, trip page or in-Chat card). */
+		trip?: Pick<TripSummary, 'id' | 'title' | 'kind'>;
+		image?: TripImage;
 	}
 
-	let { message, viewerRole }: Props = $props();
+	let { viewerRole, message, trip, image }: Props = $props();
 
 	const MAX_TEXT = LIMITS.chatMaxTextLength;
 
@@ -27,8 +31,13 @@
 	let resultError = $state<string | null>(null);
 	let textareaEl = $state<HTMLTextAreaElement | undefined>(undefined);
 	let focusedForOpen = false;
-	let shownSeq = $state<number | null>(null);
+	let shownKey = $state<string | null>(null);
 
+	let isTrip = $derived(Boolean(trip && image));
+	let sourceKey = $derived(
+		isTrip && trip && image ? `trip:${trip.id}:${image.id}` : message ? `message:${message.seq}` : 'none'
+	);
+	let fieldId = $derived(`answer-chat-${sourceKey.replace(/[^a-zA-Z0-9_-]/g, '-')}`);
 	let trimmed = $derived(text.trim());
 	let canSend = $derived(trimmed.length > 0 && trimmed.length <= MAX_TEXT && !sending);
 	let chatReady = $derived(spicy.chatReady);
@@ -37,6 +46,10 @@
 	let chatNotSetUp = $derived(!spicy.chatReady && !spicy.chatKeyLoading && !spicy.hasKey);
 
 	let originalLabel = $derived.by(() => {
+		if (image) {
+			return (image.media.mime ?? '').toLowerCase().startsWith('video/') ? 'trip video' : 'trip photo';
+		}
+		if (!message) return 'item';
 		if (message.kind === 'silent') return 'quiet note';
 		if (message.kind === 'notify') return 'note';
 		if (message.kind === 'drawing') return 'drawing';
@@ -53,19 +66,21 @@
 	});
 
 	let resultDetail = $derived.by(() => {
-		if (resultStatus === 'queued') return "Sends when you're back online — already linked to this message.";
-		if (resultStatus === 'sent' || resultStatus === 'read') return 'Your answer is in Chat with this message linked.';
+		if (resultStatus === 'queued') return `Sends when you're back online — already linked to this ${originalLabel}.`;
+		if (resultStatus === 'sent' || resultStatus === 'read') {
+			return `Your answer is in Chat with this ${originalLabel} linked.`;
+		}
 		if (resultStatus === 'failed') return 'Open Chat to see it.';
 		return 'Encrypting and sending it to Chat…';
 	});
 
 	// Switching cards inside the same sheet (rare deep-link case) starts a fresh answer state.
 	$effect(() => {
-		const seq = message.seq;
-		if (shownSeq === seq) return;
-		const hadSeq = shownSeq !== null;
-		shownSeq = seq;
-		if (!hadSeq) return;
+		const key = sourceKey;
+		if (shownKey === key) return;
+		const hadKey = shownKey !== null;
+		shownKey = key;
+		if (!hadKey) return;
 		open = false;
 		text = '';
 		sending = false;
@@ -150,7 +165,14 @@
 					return;
 				}
 			}
-			const answer = await queueChatAnswer({ message, text: trimmed, sender: viewerRole });
+			const source: ChatAnswerSource | null =
+				trip && image
+					? { source: 'trip', trip, image }
+					: message
+						? { source: 'message', message }
+						: null;
+			if (!source) throw new Error('This item is no longer available.');
+			const answer = await queueChatAnswer({ source, text: trimmed, sender: viewerRole });
 			resultId = answer.id;
 			resultStatus = answer.status;
 			resultError = null;
@@ -164,7 +186,12 @@
 	}
 </script>
 
-<div data-answer-chat data-answer-chat-seq={message.seq}>
+<div
+	data-answer-chat
+	data-answer-chat-seq={message?.seq}
+	data-answer-chat-trip={trip?.id}
+	data-answer-chat-image={image?.id}
+>
 	{#if resultStatus}
 		<div
 			class="rounded-[18px] border-2 border-[var(--pop-border)] bg-[var(--paper)] p-3 shadow-[2px_2px_0_0_var(--pop-shadow)]"
@@ -278,7 +305,7 @@
 					}}
 				>
 					<div class="mb-1.5 flex items-center justify-between gap-2">
-						<label class="field-label !mb-0" for={`answer-chat-${message.seq}`}>Answer in chat</label>
+						<label class="field-label !mb-0" for={fieldId}>Answer in chat</label>
 						<button
 							type="button"
 							class="icon-btn !h-8 !w-8 shrink-0"
@@ -292,7 +319,7 @@
 					</div>
 					<textarea
 						bind:this={textareaEl}
-						id={`answer-chat-${message.seq}`}
+						id={fieldId}
 						rows="2"
 						class="input min-h-[84px] resize-y"
 						maxlength={MAX_TEXT}
@@ -304,10 +331,10 @@
 						}}
 						onkeydown={onComposerKeydown}
 						disabled={sending}
-						aria-describedby={`answer-chat-hint-${message.seq}`}
+						aria-describedby={`${fieldId}-hint`}
 					></textarea>
 					<div
-						id={`answer-chat-hint-${message.seq}`}
+						id={`${fieldId}-hint`}
 						class="mt-1.5 flex flex-wrap items-center justify-between gap-2"
 					>
 						<p class="text-[11px] leading-snug text-[var(--ink-soft)]">

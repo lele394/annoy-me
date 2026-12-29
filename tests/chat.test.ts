@@ -13,6 +13,7 @@ import {
 	buildChatNotifyLine,
 	buildChatReplyRef,
 	buildSentChatReplyRef,
+	buildTripChatReplyRef,
 	chatReplyFallback,
 	mergeChatNotificationBody,
 	normalizeChatAudioMime,
@@ -34,6 +35,7 @@ import {
 } from '../src/lib/shared/spicy-crypto.ts';
 import { authFor, seedPair } from './helpers.ts';
 import type { AuthContext } from '../src/lib/server/services/auth.ts';
+import type { Message, TripImage } from '../src/lib/shared/types.ts';
 
 let chat: typeof import('../src/lib/server/services/chat.ts');
 let owner1: AuthContext;
@@ -452,7 +454,7 @@ describe('chat wire payload validation + schemas', () => {
 		expect(chatReplyFallback('image', 'picture')).toBe('Photo');
 	});
 
-	it('builds and parses linked "Answer in chat" reply refs for sent items', () => {
+	it('builds and parses rich "Answer in chat" reply refs for sent messages and trips', () => {
 		const base = { v: 1, type: 'message', id: 'msg_12345678', createdAt: 1234, text: 'love it', media: null };
 		const clientId = '2a1f6c0e-6f24-4f0d-9f5e-33d5e8a1b2c3';
 		const media = {
@@ -461,91 +463,185 @@ describe('chat wire payload validation + schemas', () => {
 			height: 20,
 			mime: 'image/jpeg',
 			sizeBytes: 100,
-			thumbUrl: '/thumb',
-			fullUrl: '/full',
-			originalUrl: '/orig',
+			thumbUrl: '/api/v1/media/med_1234567890?variant=thumb',
+			fullUrl: '/api/v1/media/med_1234567890',
+			originalUrl: '/api/v1/media/med_1234567890?variant=original',
 			durationMs: null,
 			storageBytes: 120
 		};
-		const note = buildSentChatReplyRef({
-			clientId,
+		const makeMessage = (overrides: Partial<Message> = {}): Message => ({
 			seq: 42,
+			clientId,
 			sender: 'partner',
 			kind: 'notify',
 			body: '  Dinner\n is ready  ',
-			media: null
+			media: null,
+			preview: false,
+			createdAt: '2026-12-29T20:30:00.000Z',
+			readAt: null,
+			location: null,
+			favorite: false,
+			likes: { owner: false, partner: false },
+			...overrides
 		});
+		const noteMessage = makeMessage();
+		const note = buildSentChatReplyRef(noteMessage);
 		expect(note).toEqual({
 			id: clientId,
 			sender: 'partner',
 			preview: 'Dinner is ready',
 			mediaKind: null,
-			sent: { seq: 42, kind: 'notify' }
+			sent: { seq: 42, kind: 'notify' },
+			sentItem: { source: 'message', message: noteMessage }
 		});
-		// The new parser keeps the sent back-link, and the ref still satisfies the old quote rule
-		// (preview or mediaKind) so older Chat clients accept the message.
+		// The new parser keeps the sent back-link + rich snapshot, and the ref still satisfies the
+		// old quote rule (preview or mediaKind) so older Chat clients accept the message.
 		expect(parseChatPayload({ ...base, replyTo: note })).toEqual({ ...base, replyTo: note });
+		// The snapshot is a plain deep copy, never the caller's reactive object.
+		expect(note.sentItem?.source === 'message' && note.sentItem.message).not.toBe(noteMessage);
 
-		const drawing = buildSentChatReplyRef({
-			clientId,
-			seq: 43,
-			sender: 'owner',
-			kind: 'drawing',
-			body: null,
-			media: { ...media, mime: 'image/webp' }
-		});
+		const drawing = buildSentChatReplyRef(
+			makeMessage({
+				seq: 43,
+				sender: 'owner',
+				kind: 'drawing',
+				body: null,
+				media: { ...media, mime: 'image/webp' }
+			})
+		);
 		expect(drawing).toMatchObject({
 			preview: 'Drawing',
 			mediaKind: null,
-			sent: { seq: 43, kind: 'drawing' }
+			sent: { seq: 43, kind: 'drawing' },
+			sentItem: { source: 'message', message: { kind: 'drawing', media: { mime: 'image/webp' } } }
 		});
-		const photo = buildSentChatReplyRef({
-			clientId,
-			seq: 44,
-			sender: 'owner',
-			kind: 'picture',
-			body: 'beach day',
-			media
-		});
+		const photo = buildSentChatReplyRef(
+			makeMessage({ seq: 44, sender: 'owner', kind: 'picture', body: 'beach day', media })
+		);
 		expect(photo).toMatchObject({
 			preview: 'beach day',
 			mediaKind: 'image',
-			sent: { seq: 44, kind: 'picture' }
+			sent: { seq: 44, kind: 'picture' },
+			sentItem: { source: 'message', message: { media, body: 'beach day' } }
 		});
-		const video = buildSentChatReplyRef({
-			clientId,
-			seq: 45,
+		const video = buildSentChatReplyRef(
+			makeMessage({
+				seq: 45,
+				kind: 'picture',
+				body: null,
+				media: { ...media, mime: 'video/mp4' }
+			})
+		);
+		expect(video).toMatchObject({
+			preview: '',
+			mediaKind: 'video',
+			sent: { seq: 45, kind: 'picture' },
+			sentItem: { source: 'message', message: { media: { mime: 'video/mp4' } } }
+		});
+		const voice = buildSentChatReplyRef(
+			makeMessage({
+				seq: 46,
+				kind: 'voice',
+				body: null,
+				media: { ...media, mime: 'audio/webm', durationMs: 5000 }
+			})
+		);
+		expect(voice).toMatchObject({
+			preview: '',
+			mediaKind: 'voice',
+			sent: { seq: 46, kind: 'voice' },
+			sentItem: { source: 'message', message: { media: { mime: 'audio/webm', durationMs: 5000 } } }
+		});
+		const quiet = buildSentChatReplyRef(
+			makeMessage({ seq: 47, sender: 'owner', kind: 'silent', body: 'just thinking of you' })
+		);
+		expect(quiet).toMatchObject({
+			preview: 'just thinking of you',
+			mediaKind: null,
+			sent: { seq: 47, kind: 'silent' },
+			sentItem: { source: 'message', message: { kind: 'silent' } }
+		});
+
+		// Trip photo/video quotes carry a rich snapshot with no legacy `sent` seq.
+		const trip = { id: 'trip_abcdefgh', title: 'Lisbon weekend', kind: 'duo' as const };
+		const tripImage: TripImage = {
+			id: 'timg_abcdefgh',
+			tripId: trip.id,
+			media,
+			addedBy: 'partner',
+			location: { lat: 38.7223, lon: -9.1393, accuracyM: null, source: 'exif' },
+			takenAt: '2026-12-20T10:00:00.000Z',
+			createdAt: '2026-12-21T10:00:00.000Z',
+			favorite: true,
+			likes: { owner: false, partner: true }
+		};
+		const tripPhoto = buildTripChatReplyRef(trip, tripImage);
+		expect(tripPhoto).toEqual({
+			id: 'timg_abcdefgh',
 			sender: 'partner',
-			kind: 'picture',
-			body: null,
+			preview: 'Lisbon weekend',
+			mediaKind: 'image',
+			sentItem: {
+				source: 'trip',
+				trip: { id: trip.id, title: trip.title, kind: 'duo', image: tripImage }
+			}
+		});
+		expect(tripPhoto.sent).toBeUndefined();
+		expect(parseChatPayload({ ...base, replyTo: tripPhoto })).toEqual({ ...base, replyTo: tripPhoto });
+		const tripVideo = buildTripChatReplyRef(trip, {
+			...tripImage,
+			id: 'timg_video1234',
 			media: { ...media, mime: 'video/mp4' }
 		});
-		expect(video).toMatchObject({ preview: '', mediaKind: 'video', sent: { seq: 45, kind: 'picture' } });
-		const voice = buildSentChatReplyRef({
-			clientId,
-			seq: 46,
-			sender: 'partner',
-			kind: 'voice',
-			body: null,
-			media: { ...media, mime: 'audio/webm', durationMs: 5000 }
+		expect(tripVideo).toMatchObject({
+			id: 'timg_video1234',
+			preview: 'Lisbon weekend',
+			mediaKind: 'video',
+			sentItem: { source: 'trip', trip: { image: { media: { mime: 'video/mp4' } } } }
 		});
-		expect(voice).toMatchObject({ preview: '', mediaKind: 'voice', sent: { seq: 46, kind: 'voice' } });
-		const quiet = buildSentChatReplyRef({
-			clientId,
-			seq: 47,
-			sender: 'owner',
-			kind: 'silent',
-			body: 'just thinking of you',
-			media: null
-		});
-		expect(quiet).toMatchObject({ preview: 'just thinking of you', mediaKind: null, sent: { seq: 47, kind: 'silent' } });
+		expect(parseChatPayload({ ...base, replyTo: tripVideo })).toEqual({ ...base, replyTo: tripVideo });
 
 		// Malformed sent back-links are rejected rather than stored.
 		expect(parseChatPayload({ ...base, replyTo: { ...note, sent: '42' } })).toBeNull();
 		expect(parseChatPayload({ ...base, replyTo: { ...note, sent: { seq: 0, kind: 'notify' } } })).toBeNull();
 		expect(parseChatPayload({ ...base, replyTo: { ...note, sent: { seq: 1.5, kind: 'notify' } } })).toBeNull();
 		expect(parseChatPayload({ ...base, replyTo: { ...note, sent: { seq: 1, kind: 'spicy' } } })).toBeNull();
-		// Older reply refs without `sent` are unchanged.
+		// Malformed rich snapshots are rejected (the whole reply is dropped, never trusted).
+		expect(parseChatPayload({ ...base, replyTo: { ...note, sentItem: 'note' } })).toBeNull();
+		expect(
+			parseChatPayload({ ...base, replyTo: { ...photo, sentItem: { source: 'message', message: 'photo' } } })
+		).toBeNull();
+		expect(
+			parseChatPayload({
+				...base,
+				replyTo: {
+					...photo,
+					sentItem: {
+						source: 'message',
+						message: {
+							...photo.sentItem.message,
+							media: { ...media, originalUrl: 'javascript:alert(1)' }
+						}
+					}
+				}
+			})
+		).toBeNull();
+		expect(
+			parseChatPayload({
+				...base,
+				replyTo: {
+					...tripPhoto,
+					sentItem: { source: 'trip', trip: { ...trip, image: { ...tripImage, tripId: 'trip_other123' } } }
+				}
+			})
+		).toBeNull();
+		expect(
+			parseChatPayload({
+				...base,
+				replyTo: { ...tripPhoto, sentItem: { source: 'trip', trip: { ...trip, kind: 'group' } } }
+			})
+		).toBeNull();
+		// Older reply refs without `sent`/`sentItem` are unchanged.
 		expect(
 			parseChatPayload({ ...base, replyTo: { id: 'msg_abcdefgh', sender: 'partner', preview: 'hi', mediaKind: null } })
 		).toMatchObject({ replyTo: { id: 'msg_abcdefgh', preview: 'hi', mediaKind: null } });

@@ -18,6 +18,7 @@
 	import { formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
 	import { isVideoFile } from '#lib/client/images.ts';
 	import {
+		cachedMessages,
 		chatDeleteBlob,
 		chatDeleteMessage,
 		chatGetBlob,
@@ -58,9 +59,11 @@
 		type ChatMessageStatus,
 		type ChatPendingAction,
 		type ChatReplyRef,
+		type ChatSentItem,
 		type ChatWirePayload
 	} from '#lib/shared/chat.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
+	import { isVideoMime } from '#lib/shared/media.ts';
 	import {
 		base64ToBytes,
 		bytesToBase64,
@@ -70,13 +73,23 @@
 		decryptString,
 		encryptString
 	} from '#lib/shared/spicy-crypto.ts';
-	import type { ChatEnvelopeListResponse, Role, Sticker } from '#lib/shared/types.ts';
+	import type {
+		ChatEnvelopeListResponse,
+		Message,
+		Role,
+		Sticker,
+		TripDetail,
+		TripImage
+	} from '#lib/shared/types.ts';
+	import ChatSentQuote from './ChatSentQuote.svelte';
 	import Icon from './Icon.svelte';
 	import MediaViewer from './MediaViewer.svelte';
+	import MessageDetail from './MessageDetail.svelte';
 	import Pip from './Pip.svelte';
 	import Sheet from './Sheet.svelte';
 	import StickerCropper from './StickerCropper.svelte';
 	import StickerPanel from './StickerPanel.svelte';
+	import TripImageDetail from './TripImageDetail.svelte';
 
 	// E2E Chat panel: messages are encrypted/decrypted on this device with the dedicated Chat key
 	// (derived one-way from the E2E vault CEK, stored locally and auto-unlocked until manually
@@ -212,6 +225,30 @@
 		mode: MessageDialogMode;
 	}
 	let messageDialog = $state<MessageDialogState | null>(null);
+
+	// ---- original-item card sheet (opened from a quoted "Answer in chat" item; stays inside Chat) --
+	interface SentCardState {
+		item: ChatSentItem;
+		loading: boolean;
+		/** The original item was removed from the server (the quote snapshot still exists). */
+		missing: boolean;
+	}
+	let sentCard = $state<SentCardState | null>(null);
+	let sentCardBusy = $state(false);
+	let sentCardMessage = $derived(
+		sentCard?.item.source === 'message' ? sentCard.item.message : null
+	);
+	let sentCardTrip = $derived(sentCard?.item.source === 'trip' ? sentCard.item.trip : null);
+	let sentCardTitle = $derived.by(() => {
+		const item = sentCard?.item;
+		if (!item) return 'Message';
+		if (item.source === 'trip') return isVideoMime(item.trip.image.media.mime) ? 'Video' : 'Photo';
+		const m = item.message;
+		if (m.kind === 'drawing') return 'Doodle';
+		if (m.kind === 'voice') return 'Voice message';
+		if (m.kind === 'picture') return isVideoMime(m.media?.mime) ? 'Video' : 'Picture';
+		return 'Message';
+	});
 
 	// ---- typing indicator (ephemeral encrypted signals over SSE; see ChatPanel typing section) ---
 	let partnerTyping = $state(false);
@@ -2162,6 +2199,18 @@
 	}
 
 	function replyIcon(reply: ChatReplyRef): string | null {
+		const item = reply.sentItem;
+		if (item?.source === 'trip') {
+			return isVideoMime(item.trip.image.media.mime) ? 'video' : 'image';
+		}
+		if (item?.source === 'message') {
+			const kind = item.message.kind;
+			if (kind === 'silent') return 'send';
+			if (kind === 'notify') return 'bell';
+			if (kind === 'picture') return isVideoMime(item.message.media?.mime) ? 'video' : 'image';
+			if (kind === 'drawing') return 'pencil';
+			if (kind === 'voice') return 'mic';
+		}
 		if (reply.sent) {
 			if (reply.sent.kind === 'silent') return 'send';
 			if (reply.sent.kind === 'notify') return 'bell';
@@ -2177,6 +2226,190 @@
 
 	function replySender(reply: ChatReplyRef): string {
 		return reply.sender === myRole ? 'You' : otherName;
+	}
+
+	// ---- quoted item card sheet (stays in Chat; fresh copy replaces the snapshot when online) ----
+
+	function closeSentCard(): void {
+		sentCard = null;
+		sentCardBusy = false;
+	}
+
+	async function openSentCard(item: ChatSentItem): Promise<void> {
+		closeStickerPanel();
+		reactingId = null;
+		attachMenuOpen = false;
+		sentCard = { item, loading: true, missing: false };
+		if (online.offline || session.readOnly) {
+			if (sentCard?.item === item) sentCard = { ...sentCard, loading: false };
+			return;
+		}
+		if (item.source === 'message') {
+			const seq = item.message.seq;
+			try {
+				let fresh = (await api.get<{ message: Message }>(`/api/v1/messages/${seq}`)).message;
+				// Opening the card counts as reading it (same as Home's detail sheet).
+				if (fresh.sender !== myRole && !fresh.readAt) {
+					await api.post('/api/v1/messages/read', { upTo: seq }).catch(() => {});
+					try {
+						fresh = (await api.get<{ message: Message }>(`/api/v1/messages/${seq}`)).message;
+					} catch {
+						// keep the earlier copy; the next open refreshes it
+					}
+				}
+				if (
+					sentCard?.item.source === 'message' &&
+					sentCard.item.message.seq === seq
+				) {
+					sentCard = {
+						item: { source: 'message', message: fresh },
+						loading: false,
+						missing: false
+					};
+				}
+			} catch (err) {
+				if (sentCard?.item.source !== 'message' || sentCard.item.message.seq !== seq) return;
+				if (err instanceof ApiError && err.status === 404) {
+					sentCard = { ...sentCard, loading: false, missing: true };
+				} else {
+					sentCard = { ...sentCard, loading: false };
+				}
+			}
+			return;
+		}
+		const tripId = item.trip.id;
+		const imageId = item.trip.image.id;
+		try {
+			const fresh = (await api.get<{ trip: TripDetail }>(`/api/v1/trips/${tripId}`)).trip;
+			const image = fresh.images.find((entry) => entry.id === imageId);
+			if (
+				sentCard?.item.source === 'trip' &&
+				sentCard.item.trip.id === tripId &&
+				sentCard.item.trip.image.id === imageId
+			) {
+				if (image) {
+					sentCard = {
+						item: {
+							source: 'trip',
+							trip: { id: fresh.id, title: fresh.title, kind: fresh.kind, image }
+						},
+						loading: false,
+						missing: false
+					};
+				} else {
+					sentCard = { ...sentCard, loading: false, missing: true };
+				}
+			}
+		} catch (err) {
+			if (
+				sentCard?.item.source !== 'trip' ||
+				sentCard.item.trip.id !== tripId ||
+				sentCard.item.trip.image.id !== imageId
+			) {
+				return;
+			}
+			if (err instanceof ApiError && err.status === 404) {
+				sentCard = { ...sentCard, loading: false, missing: true };
+			} else {
+				sentCard = { ...sentCard, loading: false };
+			}
+		}
+	}
+
+	/** Older `sent`-only quotes: resolve the message and open its card in Chat too (never Home). */
+	async function openLegacySentCard(seq: number): Promise<void> {
+		let found = (await cachedMessages()).find((entry) => entry.seq === seq);
+		if (!found && !online.offline && !session.readOnly) {
+			try {
+				found = (await api.get<{ message: Message }>(`/api/v1/messages/${seq}`)).message;
+			} catch (err) {
+				toasts.show(
+					err instanceof ApiError && err.status === 404
+						? 'That message was deleted.'
+						: errorMessage(err, "Couldn't load that message."),
+					'error'
+				);
+				return;
+			}
+		}
+		if (!found) {
+			toasts.show("That message isn't saved on this device yet.", 'error');
+			return;
+		}
+		await openSentCard({ source: 'message', message: found });
+	}
+
+	async function favoriteSentCard(message: Message, favorite: boolean): Promise<void> {
+		if (online.offline || session.readOnly) {
+			toasts.show("You're offline — likes need a connection.", 'error');
+			return;
+		}
+		try {
+			const res = await api.patch<{ message: Message }>(
+				`/api/v1/messages/${message.seq}/favorite`,
+				{ favorite }
+			);
+			if (sentCard?.item.source === 'message' && sentCard.item.message.seq === res.message.seq) {
+				sentCard = { ...sentCard, item: { source: 'message', message: res.message } };
+			}
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't update that like."), 'error');
+		}
+	}
+
+	async function favoriteSentTripImage(image: TripImage, favorite: boolean): Promise<void> {
+		const state = sentCard;
+		if (!state || state.item.source !== 'trip' || state.item.trip.id !== image.tripId) return;
+		if (online.offline || session.readOnly) {
+			toasts.show("You're offline — likes need a connection.", 'error');
+			return;
+		}
+		try {
+			const res = await api.patch<{ image: TripImage }>(
+				`/api/v1/trips/${image.tripId}/images/${image.id}/favorite`,
+				{ favorite }
+			);
+			if (
+				sentCard?.item.source === 'trip' &&
+				sentCard.item.trip.id === image.tripId &&
+				sentCard.item.trip.image.id === res.image.id
+			) {
+				sentCard = {
+					...sentCard,
+					item: {
+						source: 'trip',
+						trip: { ...sentCard.item.trip, image: res.image }
+					}
+				};
+			}
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't update that like."), 'error');
+		}
+	}
+
+	async function deleteSentCard(): Promise<void> {
+		const state = sentCard;
+		if (!state || sentCardBusy) return;
+		if (online.offline || session.readOnly) {
+			toasts.show("You're offline — deleting needs a connection.", 'error');
+			return;
+		}
+		sentCardBusy = true;
+		try {
+			if (state.item.source === 'message') {
+				await api.del(`/api/v1/messages/${state.item.message.seq}`);
+				toasts.show('Deleted');
+			} else {
+				const { trip } = state.item;
+				await api.del(`/api/v1/trips/${trip.id}/images/${trip.image.id}`);
+				toasts.show(isVideoMime(trip.image.media.mime) ? 'Video deleted' : 'Photo deleted');
+			}
+			sentCard = null;
+		} catch (err) {
+			toasts.show(errorMessage(err, "Couldn't delete that item."), 'error');
+		} finally {
+			sentCardBusy = false;
+		}
 	}
 
 	/** Engage "replying to": show the quote above the composer and focus the input. */
@@ -2753,43 +2986,45 @@
 									{:else}
 									{#if replyTo}
 										<!-- Quoted snapshot of the message this one replies to (WhatsApp-style).
-										     Answers created from a Home/History card link back to the original item. -->
-										<svelte:element
-											this={replyTo.sent ? 'a' : 'div'}
-											href={replyTo.sent ? `/?m=${replyTo.sent.seq}` : undefined}
-											class="mb-1.5 flex items-stretch gap-2 rounded-[10px] border border-[var(--hairline)] bg-[var(--paper)] px-2 py-1.5 {replyTo.sent
-												? 'transition-colors hover:bg-[var(--sunken)]'
-												: ''}"
-											data-chat-reply
-											data-chat-reply-seq={replyTo.sent?.seq}
-											aria-label={replyTo.sent ? 'Open the original message' : undefined}
-											title={replyTo.sent ? 'Open original' : undefined}
-										>
-											<span
-												class="w-[3px] shrink-0 rounded-full"
-												style="background: {colorFor(replyTo.sender)};"
-												aria-hidden="true"
-											></span>
-											<div class="min-w-0 flex-1">
-												<p
-													class="font-display text-[11px] font-semibold leading-none"
-													style="color: {colorFor(replyTo.sender)};"
-												>
-													{replySender(replyTo)}
-												</p>
-												<p class="mt-1 flex items-center gap-1 text-[12px] leading-snug text-[var(--ink-soft)]">
-													{#if replyIcon(replyTo)}
-														<Icon name={replyIcon(replyTo) ?? 'note'} size={12} class="shrink-0" />
-													{/if}
-													<span class="line-clamp-2 break-words">{replySnippet(replyTo)}</span>
-												</p>
+										     Answers created from a Home/History/trip card carry a rich snapshot with
+										     the actual note/media and a top-corner button that opens its card right
+										     here in Chat (never navigates to Home). -->
+										{#if replyTo.sentItem || replyTo.sent}
+											<ChatSentQuote
+												reply={replyTo}
+												viewerRole={myRole}
+												{otherName}
+												{myColor}
+												{otherColor}
+												onopen={(item) => void openSentCard(item)}
+												onopenlegacy={(seq) => void openLegacySentCard(seq)}
+											/>
+										{:else}
+											<div
+												class="mb-1.5 flex items-stretch gap-2 rounded-[10px] border border-[var(--hairline)] bg-[var(--paper)] px-2 py-1.5"
+												data-chat-reply
+											>
+												<span
+													class="w-[3px] shrink-0 rounded-full"
+													style="background: {colorFor(replyTo.sender)};"
+													aria-hidden="true"
+												></span>
+												<div class="min-w-0 flex-1">
+													<p
+														class="font-display text-[11px] font-semibold leading-none"
+														style="color: {colorFor(replyTo.sender)};"
+													>
+														{replySender(replyTo)}
+													</p>
+													<p class="mt-1 flex items-center gap-1 text-[12px] leading-snug text-[var(--ink-soft)]">
+														{#if replyIcon(replyTo)}
+															<Icon name={replyIcon(replyTo) ?? 'note'} size={12} class="shrink-0" />
+														{/if}
+														<span class="line-clamp-2 break-words">{replySnippet(replyTo)}</span>
+													</p>
+												</div>
 											</div>
-											{#if replyTo.sent}
-												<span class="flex shrink-0 items-center text-[var(--ink-soft)]" aria-hidden="true">
-													<Icon name="chevron-right" size={14} />
-												</span>
-											{/if}
-										</svelte:element>
+										{/if}
 									{/if}
 									{#if showAlbum}
 										<div class="grid w-[320px] max-w-full grid-cols-2 gap-1" data-chat-album-grid>
@@ -3615,6 +3850,64 @@
 					This message is no longer available on this device.
 				</p>
 				<button type="button" class="btn btn-block mt-4" onclick={closeMessageDialog}>Close</button>
+			</div>
+		{/if}
+	</Sheet>
+
+	<!-- Original item card from a quoted "Answer in chat" reply: opens as a sheet above Chat,
+	     so the Chat tab and its history entry stay put. -->
+	<Sheet open={sentCard !== null} title={sentCardTitle} onclose={closeSentCard}>
+		{#if sentCard}
+			<div data-chat-sent-card data-chat-sent-card-source={sentCard.item.source}>
+				{#if sentCard.missing}
+					<div
+						class="rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] p-4"
+						role="status"
+						data-chat-sent-card-missing
+					>
+						<div class="flex items-center gap-3">
+							<span
+								class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] text-[var(--ink-soft)]"
+								aria-hidden="true"
+							>
+								<Icon name="trash" size={19} />
+							</span>
+							<div class="min-w-0">
+								<p class="font-display text-[17px] leading-tight">This item was deleted</p>
+								<p class="mt-0.5 text-sm leading-snug text-[var(--ink-soft)]">
+									It's no longer on the server. The quote in Chat keeps its saved snapshot.
+								</p>
+							</div>
+						</div>
+					</div>
+				{:else if sentCardMessage}
+					<MessageDetail
+						message={sentCardMessage}
+						viewerRole={myRole}
+						{otherName}
+						senderColor={colorFor(sentCardMessage.sender)}
+						{myColor}
+						{otherColor}
+						canDelete={true}
+						busy={sentCardBusy}
+						ondelete={() => void deleteSentCard()}
+						onfavorite={favoriteSentCard}
+					/>
+				{:else if sentCardTrip}
+					<TripImageDetail
+						image={sentCardTrip.image}
+						trip={{ id: sentCardTrip.id, title: sentCardTrip.title, kind: sentCardTrip.kind }}
+						viewerRole={myRole}
+						{otherName}
+						{myColor}
+						{otherColor}
+						canDelete={sentCardTrip.kind === 'duo' || sentCardTrip.image.addedBy === myRole}
+						busy={sentCardBusy}
+						showOpenTrip={true}
+						ondelete={() => void deleteSentCard()}
+						onfavorite={favoriteSentTripImage}
+					/>
+				{/if}
 			</div>
 		{/if}
 	</Sheet>

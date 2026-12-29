@@ -16,23 +16,22 @@
 		duplicateUploaderNames,
 		parseDuplicateDetails
 	} from '#lib/shared/duplicates.ts';
-	import { imageExtension, isVideoMime, mediaCountLabel, mediaNoun, videoExtension } from '#lib/shared/media.ts';
+	import { isVideoMime, mediaCountLabel, mediaNoun } from '#lib/shared/media.ts';
 	import {
 		clampSlideWindow,
 		slideWindowDown,
 		slideWindowUp
 	} from '#lib/shared/window.ts';
-	import { formatClock, formatCoords, formatDateTime } from '#lib/client/format.ts';
+	import { formatCoords, formatDateTime } from '#lib/client/format.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import Icon from '#lib/components/Icon.svelte';
 	import LikeBadges from '#lib/components/LikeBadges.svelte';
-	import LikeSummary from '#lib/components/LikeSummary.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
-	import StorageFootprint from '#lib/components/StorageFootprint.svelte';
 	import Switch from '#lib/components/Switch.svelte';
+	import TripImageDetail from '#lib/components/TripImageDetail.svelte';
 	import TripMap from '#lib/components/TripMap.svelte';
 	import { likesAriaSuffix } from '#lib/shared/likes.ts';
 	import { groupTripImagesByDay, tripDayLabel, tripTimeWindow } from '#lib/shared/trip-order.ts';
@@ -235,19 +234,6 @@
 		if (!image.takenAt) return 'date unknown';
 		const ms = Date.parse(image.takenAt);
 		return Number.isFinite(ms) ? tripDayLabel(ms, nowMs) : 'date unknown';
-	}
-
-	/** "Sat, Dec 27, 2026 · 2:30 PM" from the photo's own date; "Date unknown" when it has none. */
-	function takenFull(image: TripImage): string {
-		if (!image.takenAt) return 'Date unknown';
-		const date = new Date(image.takenAt);
-		if (Number.isNaN(date.getTime())) return 'Date unknown';
-		const day = date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
-		return `${day} · ${formatClock(image.takenAt)}`;
-	}
-
-	function mapUrlFor(location: PhotoLocation): string {
-		return `https://www.openstreetmap.org/?mlat=${location.lat.toFixed(6)}&mlon=${location.lon.toFixed(6)}#map=16/${location.lat.toFixed(5)}/${location.lon.toFixed(5)}`;
 	}
 
 	// ---- loading / refreshing
@@ -540,12 +526,11 @@
 	// ---- deleting one item (photo or video)
 	async function deleteImage(image: TripImage) {
 		if (!trip || deletingImage) return;
-		if (!window.confirm(`Delete this ${mediaNoun(image.media.mime)} from the trip for good?`)) return;
 		deletingImage = true;
 		try {
 			await api.del(`/api/v1/trips/${trip.id}/images/${image.id}`);
 			viewer = null;
-			toasts.show('Photo deleted');
+			toasts.show(isVideo(image) ? 'Video deleted' : 'Photo deleted');
 			await load(false);
 		} catch (err) {
 			toasts.show(errorMessage(err, "Couldn't delete that photo."), 'error');
@@ -998,134 +983,25 @@
 <!-- One photo or video -->
 <Sheet open={viewer !== null} title={viewer && isVideo(viewer) ? 'Video' : 'Photo'} onclose={() => (viewer = null)}>
 	{#if viewer && trip}
-		<div class="space-y-4">
-			<div class="flex items-center gap-3">
-				<span
-					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
-				>
-					<Icon name={isVideo(viewer) ? 'play' : 'image'} size={18} />
-				</span>
-				<div class="min-w-0">
-					<p class="truncate font-display text-lg leading-tight">{trip.title}</p>
-					<p class="flex items-center gap-1.5 text-xs text-[var(--ink-soft)]">
-						<span
-							class="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--pop-border)]"
-							style="background: {colorFor(viewer.addedBy)};"
-							aria-hidden="true"
-						></span>
-						added by {lowerNameOf(viewer.addedBy)}
-					</p>
-					<p class="text-xs text-[var(--ink-soft)]">
-						{#if viewer.takenAt}
-							Taken {takenFull(viewer)}
-						{:else}
-							Date unknown
-						{/if}
-					</p>
-				</div>
-			</div>
-
-			{#if isVideo(viewer)}
-				<figure
-					class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-black shadow-[3px_3px_0_0_var(--pop-shadow)]"
-				>
-					<!-- svelte-ignore a11y_media_has_caption -->
-					<video
-						src={viewer.media.fullUrl}
-						poster={viewer.media.thumbUrl}
-						controls
-						playsinline
-						preload="metadata"
-						class="block max-h-[58dvh] w-full bg-black object-contain"
-					></video>
-				</figure>
-			{:else}
-				<figure
-					class="overflow-hidden rounded-[20px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[3px_3px_0_0_var(--pop-shadow)]"
-				>
-					<img
-						src={viewer.media.fullUrl}
-						alt={`Photo from ${trip.title}`}
-						class="block max-h-[58dvh] w-full object-contain"
-					/>
-				</figure>
-			{/if}
-
-			{#if viewer.location}
-				<div class="flex items-center gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-3">
-					<span
-						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--sky)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
-					>
-						<Icon name="map-pin" size={19} />
-					</span>
-					<div class="min-w-0 flex-1">
-						<p class="eyebrow text-[10px]">Saved location</p>
-						<p class="font-display text-[16px] leading-tight">
-							{formatCoords(viewer.location.lat, viewer.location.lon)}
-						</p>
-						<p class="text-xs text-[var(--ink-soft)]">From the photo's own GPS tags</p>
-					</div>
-					<a
-						class="btn btn-sm btn-sky shrink-0"
-						href={mapUrlFor(viewer.location)}
-						target="_blank"
-						rel="noopener noreferrer"
-						aria-label="Open this location in OpenStreetMap"
-					>
-						Map ↗
-					</a>
-				</div>
-			{/if}
-
-			<LikeSummary likes={viewer.likes} viewerRole={myRole} {otherName} {myColor} {otherColor} />
-
-			<div class="flex flex-wrap items-center gap-2">
-				<button
-					type="button"
-					class="btn btn-sm {viewer.favorite ? 'btn-coral' : ''}"
-					aria-pressed={viewer.favorite}
-					aria-label={viewer.favorite ? 'Remove your like' : 'Like this'}
-					disabled={favoriting}
-					onclick={() => {
-						if (viewer) void toggleFavorite(viewer);
-					}}
-				>
-					<Icon name="heart" size={16} />
-					{favoriting ? 'Saving…' : viewer.favorite ? 'Favorited' : 'Favorite'}
-				</button>
-				<a
-					class="btn btn-sm"
-					href={viewer.media.originalUrl}
-					download={`trip-${trip.id}-${viewer.id}.${isVideo(viewer) ? videoExtension(viewer.media.mime) : imageExtension(viewer.media.mime)}`}
-					rel="noopener"
-				>
-					<Icon name="download" size={16} /> Save {mediaNoun(viewer.media.mime)}
-				</a>
-			</div>
-
-			{#if trip.canEdit}
-				<div class="flex items-center justify-end gap-3 border-t-2 border-dashed border-[var(--hairline)] pt-4">
-					<button
-						type="button"
-						class="btn btn-danger btn-sm"
-						disabled={deletingImage}
-						onclick={() => {
-							if (viewer) void deleteImage(viewer);
-						}}
-					>
-						<Icon name="trash" size={16} /> {deletingImage ? 'Deleting…' : 'Delete'}
-					</button>
-				</div>
-			{/if}
-
-			<StorageFootprint
-				totalBytes={viewer.media.storageBytes}
-				fullLabel={isVideo(viewer) ? 'Video' : 'Photo'}
-				fullBytes={viewer.media.sizeBytes}
-				thumbLabel={isVideo(viewer) ? 'Poster' : 'Thumbnail'}
-				thumbBytes={Math.max(0, viewer.media.storageBytes - viewer.media.sizeBytes)}
-			/>
-		</div>
+		<TripImageDetail
+			image={viewer}
+			trip={{ id: trip.id, title: trip.title, kind: trip.kind }}
+			viewerRole={myRole}
+			{otherName}
+			{myColor}
+			{otherColor}
+			canDelete={trip.canEdit}
+			busy={deletingImage}
+			showOpenTrip={false}
+			ondelete={() => {
+				if (viewer) void deleteImage(viewer);
+			}}
+			onfavorite={(image, favorite) => {
+				if (!viewer) return;
+				if (favorite === viewer.favorite) return;
+				return toggleFavorite(image);
+			}}
+		/>
 	{/if}
 </Sheet>
 
