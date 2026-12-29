@@ -1,12 +1,11 @@
 <script lang="ts">
 	import type { Message, Role } from '#lib/shared/types.ts';
-	import { dayLabel, formatClock, formatCoords, formatDurationMs, kindLabel } from '#lib/client/format.ts';
+	import { dayLabel, formatClock, formatCoords, formatDurationMs } from '#lib/client/format.ts';
 	import { DEFAULT_ACCENTS } from '#lib/shared/accents.ts';
 	import { audioExtension, imageExtension, isAudioMime, isVideoMime, videoExtension } from '#lib/shared/media.ts';
 	import AnswerInChat from './AnswerInChat.svelte';
 	import Icon from './Icon.svelte';
 	import KindTile from './KindTile.svelte';
-	import LikeSummary from './LikeSummary.svelte';
 	import StorageFootprint from './StorageFootprint.svelte';
 
 	interface Props {
@@ -40,11 +39,17 @@
 
 	let favoriting = $state(false);
 	let video = $derived(message.kind === 'picture' && isVideoMime(message.media?.mime));
-	let label = $derived(video ? 'Video' : kindLabel(message.kind));
 	let canFavorite = $derived(
 		(message.kind === 'picture' || message.kind === 'drawing' || message.kind === 'voice') &&
 			Boolean(message.media)
 	);
+	let likeEntries = $derived.by(() => {
+		const otherRole: Role = viewerRole === 'owner' ? 'partner' : 'owner';
+		return [
+			{ role: viewerRole, liked: message.likes[viewerRole], color: myColor, label: 'you' },
+			{ role: otherRole, liked: message.likes[otherRole], color: otherColor, label: otherName }
+		];
+	});
 
 	async function toggleFavorite() {
 		if (favoriting || !onfavorite) return;
@@ -88,8 +93,17 @@
 <div class="space-y-4">
 	<div class="flex items-center gap-3">
 		<KindTile kind={message.kind} {video} />
-		<div>
-			<p class="font-display text-lg leading-tight">{label}</p>
+		<div class="min-w-0 flex-1">
+			{#if message.readAt}
+				<p class="flex items-center gap-1 font-display text-lg leading-tight" data-message-status="read">
+					<Icon name="check" size={18} stroke={2.5} class="shrink-0 text-[var(--mint)]" />
+					<span>{formatClock(message.readAt)}</span>
+				</p>
+			{:else}
+				<p class="font-display text-lg leading-tight text-[var(--ink-soft)]" data-message-status="pending">
+					pending
+				</p>
+			{/if}
 			<p class="flex items-center gap-1.5 text-xs text-[var(--ink-soft)]">
 				<span
 					class="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--pop-border)]"
@@ -99,6 +113,43 @@
 				from {senderName} · {dayLabel(message.createdAt)} · {formatClock(message.createdAt)}
 			</p>
 		</div>
+		{#if canFavorite}
+			<div class="flex shrink-0 items-center gap-1.5" data-message-likes>
+				<span class="flex shrink-0 flex-col items-center justify-center" role="group" aria-label="Likes">
+					{#each likeEntries as entry (entry.role)}
+						<span
+							class="flex h-[18px] w-[18px] items-center justify-center"
+							style={entry.liked
+								? `color: ${entry.color};`
+								: 'color: var(--ink-soft); opacity: 0.3;'}
+							title={entry.liked ? `Liked by ${entry.label}` : `Not liked by ${entry.label}`}
+							role="img"
+							aria-label={entry.liked ? `Liked by ${entry.label}` : `Not liked by ${entry.label}`}
+							data-message-like={entry.role}
+							data-liked={entry.liked ? 'true' : 'false'}
+						>
+							<Icon name="heart" size={15} stroke={entry.liked ? 2.6 : 2} />
+						</span>
+					{/each}
+				</span>
+				{#if onfavorite}
+					<button
+						type="button"
+						class="icon-btn card-pop-sm !h-10 !w-10 shrink-0"
+						style={message.favorite ? `background: ${myColor}; color: var(--on-accent);` : ''}
+						aria-pressed={message.favorite}
+						aria-label={message.favorite ? 'Remove your like' : 'Like this'}
+						aria-busy={favoriting}
+						title={message.favorite ? 'Remove your like' : 'Like this'}
+						disabled={favoriting}
+						data-message-favorite
+						onclick={toggleFavorite}
+					>
+						<Icon name="heart" size={19} stroke={message.favorite ? 2.5 : 2} />
+					</button>
+				{/if}
+			</div>
+		{/if}
 	</div>
 
 	{#if message.media}
@@ -195,43 +246,8 @@
 		</div>
 	{/if}
 
-	<div class="flex flex-wrap items-center gap-2">
-		{#if message.readAt}
-			<span class="pill pill-mint"><Icon name="check" size={13} /> Read {formatClock(message.readAt)}</span>
-		{:else if own}
-			<span class="pill pill-soft">Sent — not read yet</span>
-		{:else}
-			<span class="pill pill-coral">Unread</span>
-		{/if}
-		{#if message.kind === 'notify' || message.kind === 'picture' || message.kind === 'drawing'}
-			<span class="pill pill-ghost">
-				{#if message.preview}
-					<Icon name="eye" size={13} /> Preview shown
-				{:else}
-					<Icon name="eye-off" size={13} /> Preview hidden
-				{/if}
-			</span>
-		{/if}
-	</div>
-
 	{#if message.media}
-		{#if canFavorite}
-			<LikeSummary likes={message.likes} {viewerRole} {otherName} {myColor} {otherColor} />
-		{/if}
 		<div class="flex flex-wrap items-center gap-2">
-			{#if canFavorite && onfavorite}
-				<button
-					type="button"
-					class="btn btn-sm {message.favorite ? 'btn-coral' : ''}"
-					aria-pressed={message.favorite}
-					aria-label={message.favorite ? 'Remove your like' : 'Like this'}
-					disabled={favoriting}
-					onclick={toggleFavorite}
-				>
-					<Icon name="heart" size={16} />
-					{favoriting ? 'Saving…' : message.favorite ? 'Favorited' : 'Favorite'}
-				</button>
-			{/if}
 			<a
 				class="btn btn-sm"
 				href={message.media.originalUrl}
