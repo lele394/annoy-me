@@ -1,6 +1,6 @@
 import { openDB, type IDBPDatabase } from 'idb';
 import type { ChatLocalMessage } from '#lib/shared/chat.ts';
-import type { Message } from '#lib/shared/types.ts';
+import type { Message, Role, Sticker } from '#lib/shared/types.ts';
 
 export interface OutboxSample {
 	clientId: string;
@@ -16,7 +16,7 @@ export interface OutboxSample {
 }
 
 const DB_NAME = 'annoy-me';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const MESSAGE_CACHE_LIMIT = 200;
 
 let dbPromise: Promise<IDBPDatabase> | null = null;
@@ -37,6 +37,11 @@ function getDb(): Promise<IDBPDatabase> {
 					const messages = db.createObjectStore('chat_messages', { keyPath: 'id' });
 					messages.createIndex('by_order', ['createdAt', 'id']);
 					db.createObjectStore('chat_blobs');
+				}
+				if (oldVersion < 3) {
+					// Offline sticker cache: one record per sticker of the signed-in person (metadata +
+					// WebP blob). Keyed by `<role>:<stickerId>` so role changes never mix collections.
+					db.createObjectStore('stickers_cache', { keyPath: 'key' });
 				}
 			}
 		});
@@ -257,6 +262,45 @@ export async function chatGetBlob(key: string): Promise<Blob | null> {
 	}
 }
 
+// ---------------------------------------------------------- local stickers cache
+
+export interface StickerCacheRecord {
+	key: string;
+	role: Role;
+	sticker: Sticker;
+	blob: Blob;
+	cachedAt: number;
+}
+
+export function stickerCacheKey(role: Role, id: string): string {
+	return `${role}:${id}`;
+}
+
+/** All cached sticker records (all roles; the sticker store filters by the signed-in role). */
+export async function stickerCacheAll(): Promise<StickerCacheRecord[]> {
+	try {
+		return (await (await getDb()).getAll('stickers_cache')) as StickerCacheRecord[];
+	} catch {
+		return [];
+	}
+}
+
+export async function stickerCachePut(record: StickerCacheRecord): Promise<void> {
+	try {
+		await (await getDb()).put('stickers_cache', record);
+	} catch {
+		// storage is best-effort (memory copy still works for this session)
+	}
+}
+
+export async function stickerCacheDelete(key: string): Promise<void> {
+	try {
+		await (await getDb()).delete('stickers_cache', key);
+	} catch {
+		// ignore
+	}
+}
+
 // ------------------------------------------- chat notification preview key (service worker reads)
 
 const NOTIFY_DB = 'annoy-me-notify';
@@ -310,7 +354,8 @@ export async function clearLocalData(): Promise<void> {
 			db.clear('telemetry_outbox'),
 			db.clear('messages_cache'),
 			db.clear('chat_messages'),
-			db.clear('chat_blobs')
+			db.clear('chat_blobs'),
+			db.clear('stickers_cache')
 		]);
 	} catch {
 		// ignore

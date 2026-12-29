@@ -11,6 +11,7 @@ interface StorageUsageRow {
 	uploads_bytes: number;
 	spicy_bytes: number;
 	chat_bytes: number;
+	stickers_bytes: number;
 	cache_bytes: number;
 	database_bytes: number;
 	other_bytes: number;
@@ -23,6 +24,7 @@ function rowToUsage(row: StorageUsageRow): StorageUsage {
 		uploadsBytes: row.uploads_bytes,
 		spicyBytes: row.spicy_bytes,
 		chatBytes: row.chat_bytes ?? 0,
+		stickersBytes: row.stickers_bytes ?? 0,
 		cacheBytes: row.cache_bytes,
 		databaseBytes: row.database_bytes,
 		otherBytes: row.other_bytes,
@@ -36,6 +38,7 @@ function rowToUsage(row: StorageUsageRow): StorageUsage {
  *  - uploads:  DATA_DIR/uploads (message/trip media + thumbnails)
  *  - spicy:    DATA_DIR/spicy (opaque Spicy ciphertext)
  *  - chat:     DATA_DIR/chat (temporary encrypted Chat relay blobs)
+ *  - stickers: DATA_DIR/stickers (per-person sticker images)
  *  - cache:    DATA_DIR/cache (on-the-fly picture derivative cache)
  *  - database: DATA_DIR/app.db + its -wal / -shm files
  *  - other:    anything else under the data folder
@@ -47,6 +50,7 @@ export async function measureDataDir(rootDir: string = config.dataDir): Promise<
 		uploadsBytes: 0,
 		spicyBytes: 0,
 		chatBytes: 0,
+		stickersBytes: 0,
 		cacheBytes: 0,
 		databaseBytes: 0,
 		otherBytes: 0
@@ -77,6 +81,7 @@ export async function measureDataDir(rootDir: string = config.dataDir): Promise<
 			if (top === 'uploads') totals.uploadsBytes += size;
 			else if (top === 'spicy') totals.spicyBytes += size;
 			else if (top === 'chat') totals.chatBytes += size;
+			else if (top === 'stickers') totals.stickersBytes += size;
 			else if (top === 'cache') totals.cacheBytes += size;
 			else if (relPath.startsWith('app.db')) totals.databaseBytes += size;
 			else totals.otherBytes += size;
@@ -108,13 +113,14 @@ export async function recomputeStorageUsage(): Promise<StorageUsage> {
 		db()
 			.prepare(
 				`INSERT INTO storage_usage
-				   (id, total_bytes, uploads_bytes, spicy_bytes, chat_bytes, cache_bytes, database_bytes, other_bytes, computed_at)
-				 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+				   (id, total_bytes, uploads_bytes, spicy_bytes, chat_bytes, stickers_bytes, cache_bytes, database_bytes, other_bytes, computed_at)
+				 VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(id) DO UPDATE SET
 				   total_bytes = excluded.total_bytes,
 				   uploads_bytes = excluded.uploads_bytes,
 				   spicy_bytes = excluded.spicy_bytes,
 				   chat_bytes = excluded.chat_bytes,
+				   stickers_bytes = excluded.stickers_bytes,
 				   cache_bytes = excluded.cache_bytes,
 				   database_bytes = excluded.database_bytes,
 				   other_bytes = excluded.other_bytes,
@@ -125,6 +131,7 @@ export async function recomputeStorageUsage(): Promise<StorageUsage> {
 				measured.uploadsBytes,
 				measured.spicyBytes,
 				measured.chatBytes,
+				measured.stickersBytes,
 				measured.cacheBytes,
 				measured.databaseBytes,
 				measured.otherBytes,

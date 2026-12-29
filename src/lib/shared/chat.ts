@@ -11,7 +11,7 @@ export const CHAT_ENVELOPE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 /** Server-generated ids for encrypted relay blobs. */
 export const CHAT_BLOB_ID_RE = /^chb_[A-Za-z0-9_-]{8,64}$/;
 
-export type ChatMediaKind = 'image' | 'video' | 'voice';
+export type ChatMediaKind = 'image' | 'video' | 'voice' | 'sticker';
 
 /** Max characters kept in an embedded reply snippet (the quoted preview carried with a reply). */
 export const CHAT_REPLY_PREVIEW_MAX = 240;
@@ -50,6 +50,7 @@ export function chatReplyFallback(mediaKind: ChatMediaKind | null): string {
 	if (mediaKind === 'image') return 'Photo';
 	if (mediaKind === 'video') return 'Video';
 	if (mediaKind === 'voice') return 'Voice message';
+	if (mediaKind === 'sticker') return 'Sticker';
 	return 'Message';
 }
 
@@ -164,6 +165,8 @@ export type ChatWirePayload =
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
 const AUDIO_MIMES = new Set(['audio/webm', 'audio/mp4', 'audio/ogg']);
+/** Stickers sent in Chat are static WebP images (the sender's library stays private to them). */
+const STICKER_MIMES = new Set(['image/webp']);
 
 export function chatLocalBlobKeys(id: string): { full: string; thumb: string } {
 	return { full: `${id}:full`, thumb: `${id}:thumb` };
@@ -186,9 +189,16 @@ function parseWireMedia(raw: unknown): ChatWireMedia | null | undefined {
 	if (raw === null || raw === undefined) return null;
 	if (!isRecord(raw)) return undefined;
 	const kind = raw.kind;
-	if (kind !== 'image' && kind !== 'video' && kind !== 'voice') return undefined;
+	if (kind !== 'image' && kind !== 'video' && kind !== 'voice' && kind !== 'sticker') return undefined;
 	const mime = typeof raw.mime === 'string' ? raw.mime.toLowerCase() : '';
-	const allowed = kind === 'image' ? IMAGE_MIMES : kind === 'video' ? VIDEO_MIMES : AUDIO_MIMES;
+	const allowed =
+		kind === 'image'
+			? IMAGE_MIMES
+			: kind === 'video'
+				? VIDEO_MIMES
+				: kind === 'sticker'
+					? STICKER_MIMES
+					: AUDIO_MIMES;
 	if (!allowed.has(mime)) return undefined;
 	const fullBlobId = raw.fullBlobId;
 	if (typeof fullBlobId !== 'string' || !/^chb_[A-Za-z0-9_-]{8,64}$/.test(fullBlobId)) return undefined;
@@ -207,11 +217,16 @@ function parseWireMedia(raw: unknown): ChatWireMedia | null | undefined {
 			: kind === 'video' && dur !== null && dur > 0
 				? Math.round(dur)
 				: null;
+	const width = nonNegativeInt(raw.width);
+	const height = nonNegativeInt(raw.height);
+	// Sticker bubbles need real dimensions to reserve their aspect ratio (the sender's server
+	// normalization always reports them).
+	if (kind === 'sticker' && (width <= 0 || height <= 0)) return undefined;
 	return {
 		kind,
 		mime,
-		width: nonNegativeInt(raw.width),
-		height: nonNegativeInt(raw.height),
+		width,
+		height,
 		durationMs,
 		fullBlobId,
 		thumbBlobId
@@ -226,11 +241,18 @@ function parseReplyRef(raw: unknown): ChatReplyRef | null {
 	const preview = raw.preview.replace(/\s+/g, ' ').trim();
 	if (preview.length > CHAT_REPLY_PREVIEW_MAX) return null;
 	const mediaRaw = raw.mediaKind;
-	if (mediaRaw !== null && mediaRaw !== undefined && mediaRaw !== 'image' && mediaRaw !== 'video' && mediaRaw !== 'voice') {
+	if (
+		mediaRaw !== null &&
+		mediaRaw !== undefined &&
+		mediaRaw !== 'image' &&
+		mediaRaw !== 'video' &&
+		mediaRaw !== 'voice' &&
+		mediaRaw !== 'sticker'
+	) {
 		return null;
 	}
 	const mediaKind = mediaRaw ?? null;
-	// A quote must say something: either a text snippet or a media kind (Photo / Video / Voice).
+	// A quote must say something: either a text snippet or a media kind (Photo / Video / Voice / Sticker).
 	if (!preview && !mediaKind) return null;
 	return { id: raw.id, sender: raw.sender, preview, mediaKind };
 }
@@ -386,6 +408,7 @@ export function buildChatNotifyLine(text: string, mediaKind: ChatMediaKind | nul
 	if (mediaKind === 'image') return `📷 Photo${caption ? ` — ${caption}` : ''}`;
 	if (mediaKind === 'video') return `🎥 Video${caption ? ` — ${caption}` : ''}`;
 	if (mediaKind === 'voice') return `🎤 Voice message${caption ? ` — ${caption}` : ''}`;
+	if (mediaKind === 'sticker') return '🧩 Sticker';
 	return caption || 'New message';
 }
 

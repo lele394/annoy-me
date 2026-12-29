@@ -1148,6 +1148,7 @@
 					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Uploads {formatBytes(storageUsage.uploadsBytes)}</span>
 					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Spicy {formatBytes(storageUsage.spicyBytes)}</span>
 					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Chat {formatBytes(storageUsage.chatBytes ?? 0)}</span>
+					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Stickers {formatBytes(storageUsage.stickersBytes ?? 0)}</span>
 					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Cache {formatBytes(storageUsage.cacheBytes)}</span>
 					<span class="pill pill-soft !px-2 !py-0.5 !text-[11px]">Database {formatBytes(storageUsage.databaseBytes)}</span>
 					{#if storageUsage.otherBytes > 0}
@@ -1156,7 +1157,7 @@
 				</div>
 				<p class="mt-2 text-[11px] leading-relaxed text-[var(--ink-soft)]">
 					Sums every file in the server's data folder: uploads &amp; thumbnails, Spicy ciphertext, temporary Chat relay
-					blobs, picture caches and database files. Tap Recompute after adding or deleting things.
+					blobs, stickers, picture caches and database files. Tap Recompute after adding or deleting things.
 				</p>
 			{/if}
 		</div>

@@ -91,7 +91,7 @@ describe('install reset (backup + fresh state)', () => {
 		]);
 
 		// --- the fresh install: migrations applied, two unclaimed placeholder accounts, no data
-		for (const table of ['devices', 'sessions', 'invites', 'messages', 'media', 'push_subscriptions', 'push_jobs']) {
+		for (const table of ['devices', 'sessions', 'invites', 'messages', 'media', 'stickers', 'push_subscriptions', 'push_jobs']) {
 			expect(count(table), table).toBe(0);
 		}
 		const users = db()
@@ -102,7 +102,7 @@ describe('install reset (backup + fresh state)', () => {
 			{ id: 'usr_partner', role: 'partner', display_name: 'Partner', claimed_at: null }
 		]);
 		expect(count('sharing_settings')).toBe(2);
-		expect(count('schema_migrations')).toBe(19);
+		expect(count('schema_migrations')).toBe(20);
 		expect(count('countdown')).toBe(0);
 		expect(count('spicy_items')).toBe(0);
 		expect(count('spicy_notes')).toBe(0);

@@ -116,6 +116,22 @@ export const LIMITS = {
 	chatMaxAttachmentsPerBatch: 10,
 	chatPageDefault: 50,
 	chatPageMax: 100,
+	/**
+	 * Stickers (static images, per person): the client crops + compresses the selected zone, the
+	 * server normalises it again to WebP with the longest side ≤ 512 px and keeps it under
+	 * DATA_DIR/stickers/<role>/ for that person's devices only.
+	 */
+	stickerMaxEdge: 512,
+	stickerWebpQuality: 86,
+	stickerClientQuality: 0.9,
+	/** Largest cropped image the server accepts (the client output is a tiny ≤ 512 px WebP). */
+	stickerMaxUploadBytes: 2 * 1024 * 1024,
+	/** Client-side guard for the original gallery image before cropping (never uploaded as-is). */
+	stickerMaxSourceBytes: 40 * 1024 * 1024,
+	stickerMaxSourcePixels: 100_000_000,
+	stickerMaxPerUser: 200,
+	stickerUploadsPerHour: 60,
+	stickerActionsPerHour: 1200,
 	presenceWindowMs: 90_000,
 	heartbeatIntervalMs: 60_000,
 	locationIntervalMinutes: 5,

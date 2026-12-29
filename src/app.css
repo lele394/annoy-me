@@ -681,6 +681,222 @@
 		-webkit-touch-callout: none;
 	}
 
+	/* Chat sticker box: opens in a new card under the composer, with the dock collapsed so the
+	   panel (5-column tile grid) gets the vertical space instead. */
+	html.chat-stickers-open .nav-dock {
+		display: none;
+	}
+	html.chat-stickers-open .chat-page {
+		padding-bottom: calc(10px + env(safe-area-inset-bottom));
+	}
+	.sticker-panel-scroll {
+		max-height: min(34dvh, 292px);
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		touch-action: pan-y;
+		scrollbar-width: thin;
+		padding: 2px 2px 4px;
+	}
+	.sticker-grid {
+		display: grid;
+		grid-template-columns: repeat(5, minmax(0, 1fr));
+		gap: 6px;
+		width: 100%;
+		max-width: 360px;
+		margin-inline: auto;
+	}
+	.sticker-tile {
+		position: relative;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		aspect-ratio: 1 / 1;
+		min-width: 0;
+		overflow: hidden;
+		border: 2px solid var(--hairline);
+		border-radius: 14px;
+		background: var(--card);
+		padding: 4px;
+		transition:
+			transform 0.1s ease,
+			box-shadow 0.1s ease,
+			border-color 0.1s ease;
+		touch-action: manipulation;
+		-webkit-touch-callout: none;
+		user-select: none;
+	}
+	.sticker-tile:active:not(:disabled) {
+		transform: translate(1px, 1px) scale(0.97);
+	}
+	.sticker-tile:disabled {
+		opacity: 0.45;
+	}
+	.sticker-tile-add {
+		border-style: dashed;
+		border-color: var(--pop-border);
+		background: var(--butter-soft);
+		color: var(--ink);
+		box-shadow: 2px 2px 0 0 var(--pop-shadow);
+	}
+	.sticker-tile-add:hover {
+		background: var(--butter);
+	}
+	.sticker-tile-image {
+		cursor: pointer;
+		background-color: var(--card);
+		background-image: repeating-conic-gradient(from 0deg, var(--sunken) 0% 25%, var(--card) 0% 50%);
+		background-size: 12px 12px;
+	}
+	.sticker-tile-pinned {
+		border-color: var(--pop-border);
+		box-shadow:
+			0 0 0 2px var(--butter),
+			2px 2px 0 0 var(--pop-shadow);
+	}
+	.sticker-tile-img {
+		display: block;
+		width: 100%;
+		height: 100%;
+		object-fit: contain;
+		pointer-events: none;
+		-webkit-user-drag: none;
+	}
+	.sticker-pin-badge {
+		position: absolute;
+		top: 3px;
+		right: 3px;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 20px;
+		height: 20px;
+		border: 2px solid var(--pop-border);
+		border-radius: 999px;
+		background: var(--butter);
+		color: var(--on-accent);
+		box-shadow: 1px 1px 0 0 var(--pop-shadow);
+		pointer-events: none;
+	}
+	.sticker-panel-empty {
+		grid-column: 2 / -1;
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		justify-content: center;
+		gap: 4px;
+		min-height: 60px;
+		padding-right: 4px;
+		font-size: 12px;
+		line-height: 1.35;
+		color: var(--ink-soft);
+	}
+
+	/* Sticker cropper (inside the "New sticker" Sheet): image area + movable/resizable crop zone. */
+	.sticker-crop-stage {
+		position: relative;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: 100%;
+		height: clamp(220px, 44dvh, 380px);
+		margin-top: 10px;
+		padding: 16px;
+		overflow: hidden;
+		border: 2px solid var(--pop-border);
+		border-radius: 20px;
+		background: var(--sunken);
+		overscroll-behavior: contain;
+		touch-action: none;
+		-webkit-user-select: none;
+		user-select: none;
+	}
+	.sticker-crop-box {
+		position: relative;
+		flex: none;
+		border-radius: 10px;
+		background: var(--paper);
+	}
+	.sticker-crop-img {
+		display: block;
+		width: 100%;
+		height: 100%;
+		border-radius: 10px;
+		pointer-events: none;
+		-webkit-user-drag: none;
+		user-select: none;
+	}
+	.sticker-crop-dim {
+		position: absolute;
+		z-index: 1;
+		background: rgba(8, 7, 12, 0.58);
+		pointer-events: none;
+	}
+	.sticker-crop-selection {
+		position: absolute;
+		z-index: 2;
+		border: 2px solid var(--butter);
+		box-shadow: 0 0 0 1px var(--pop-border);
+		cursor: move;
+		touch-action: none;
+	}
+	.sticker-crop-line-v,
+	.sticker-crop-line-h {
+		position: absolute;
+		background: rgba(255, 255, 255, 0.5);
+		pointer-events: none;
+	}
+	.sticker-crop-line-v {
+		top: 0;
+		bottom: 0;
+		width: 1px;
+	}
+	.sticker-crop-line-h {
+		left: 0;
+		right: 0;
+		height: 1px;
+	}
+	.sticker-crop-handle {
+		position: absolute;
+		z-index: 3;
+		width: 26px;
+		height: 26px;
+		padding: 0;
+		border: 2px solid var(--pop-border);
+		border-radius: 999px;
+		background: var(--butter);
+		box-shadow: 1px 1px 0 0 var(--pop-shadow);
+		cursor: pointer;
+		touch-action: none;
+	}
+	.sticker-crop-handle-nw {
+		left: -13px;
+		top: -13px;
+		cursor: nwse-resize;
+	}
+	.sticker-crop-handle-ne {
+		right: -13px;
+		top: -13px;
+		cursor: nesw-resize;
+	}
+	.sticker-crop-handle-sw {
+		left: -13px;
+		bottom: -13px;
+		cursor: nesw-resize;
+	}
+	.sticker-crop-handle-se {
+		right: -13px;
+		bottom: -13px;
+		cursor: nwse-resize;
+	}
+	.sticker-crop-loading {
+		position: absolute;
+		inset: 0;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		pointer-events: none;
+	}
+
 	/* Mobile keyboard open on Chat: hide the dock and drop the shell's bottom padding. The shell
 	   itself already tracks the visible viewport (--chat-vv-height/--chat-vv-top), so the composer
 	   sits flush on the keyboard's top edge and stays there while scrolling/panning. */

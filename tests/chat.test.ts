@@ -405,6 +405,10 @@ describe('chat wire payload validation + schemas', () => {
 		expect(
 			parseChatPayload({ ...base, replyTo: { id: 'msg_abcdefgh', sender: 'owner', preview: '', mediaKind: 'image' } })
 		).toMatchObject({ replyTo: { id: 'msg_abcdefgh', sender: 'owner', preview: '', mediaKind: 'image' } });
+		// Sticker replies carry no text snippet, only the `sticker` media kind fallback.
+		expect(
+			parseChatPayload({ ...base, replyTo: { id: 'msg_abcdefgh', sender: 'partner', preview: '', mediaKind: 'sticker' } })
+		).toMatchObject({ replyTo: { id: 'msg_abcdefgh', sender: 'partner', preview: '', mediaKind: 'sticker' } });
 		// No replyTo (or null) keeps the payload identical to older non-reply messages.
 		expect(parseChatPayload(base)).toEqual(base);
 		expect(parseChatPayload({ ...base, replyTo: null })).toEqual(base);
@@ -437,6 +441,7 @@ describe('chat wire payload validation + schemas', () => {
 		expect(chatReplyFallback('image')).toBe('Photo');
 		expect(chatReplyFallback('video')).toBe('Video');
 		expect(chatReplyFallback('voice')).toBe('Voice message');
+		expect(chatReplyFallback('sticker')).toBe('Sticker');
 		expect(chatReplyFallback(null)).toBe('Message');
 	});
 
@@ -663,6 +668,42 @@ describe('chat wire payload validation + schemas', () => {
 		expect(editThenDelete.message.media).toBeNull();
 		expect(deleteThenEdit.message.media).toBeNull();
 		expect(applyChatMutation(base, { ...deletePayload, targetId: 'msg_abcdefgh' }).changed).toBe(false);
+	});
+
+	it('accepts static WebP sticker media in chat messages (no caption, no poster, no album)', () => {
+		const base = {
+			v: 1,
+			type: 'message',
+			id: 'msg_12345678',
+			createdAt: 1234,
+			text: '',
+			media: {
+				kind: 'sticker',
+				mime: 'IMAGE/WEBP',
+				width: 512,
+				height: 384,
+				durationMs: null,
+				fullBlobId,
+				thumbBlobId: null
+			}
+		};
+		const sticker = parseChatPayload(base);
+		expect(sticker).toEqual({
+			...base,
+			media: { ...base.media, mime: 'image/webp', durationMs: null }
+		});
+		expect(buildChatNotifyLine('', 'sticker')).toBe('🧩 Sticker');
+		// Sticker messages still need a valid encrypted media reference; other image types and
+		// poster/album variants are rejected so receivers only render static WebP stickers.
+		expect(parseChatPayload({ ...base, media: { ...base.media, mime: 'image/jpeg' } })).toBeNull();
+		expect(parseChatPayload({ ...base, media: { ...base.media, mime: 'image/gif' } })).toBeNull();
+		expect(parseChatPayload({ ...base, media: { ...base.media, width: 0 } })).toBeNull();
+		expect(parseChatPayload({ ...base, media: { ...base.media, height: 0 } })).toBeNull();
+		expect(parseChatPayload({ ...base, media: { ...base.media, thumbBlobId: posterBlobId } })).toBeNull();
+		expect(parseChatPayload({ ...base, albumId: 'album_12345678' })).toBeNull();
+		expect(
+			parseChatPayload({ ...base, media: { ...base.media, durationMs: 5000 } })
+		).toMatchObject({ media: { kind: 'sticker', durationMs: null } });
 	});
 
 	it('validates envelope creation + ack schemas', () => {

@@ -20,6 +20,7 @@
 	import { spicy } from '#lib/client/spicy.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
+	import { stickerStore } from '#lib/client/stickers.svelte.ts';
 	import {
 		CHAT_DELETED_TEXT,
 		CHAT_NOTIFY_TAG,
@@ -53,11 +54,13 @@
 		encryptLargeBlob,
 		encryptString
 	} from '#lib/shared/spicy-crypto.ts';
-	import type { ChatBlobInfo, ChatEnvelopeListResponse, Role } from '#lib/shared/types.ts';
+	import type { ChatBlobInfo, ChatEnvelopeListResponse, Role, Sticker } from '#lib/shared/types.ts';
 	import Icon from './Icon.svelte';
 	import MediaViewer from './MediaViewer.svelte';
 	import Pip from './Pip.svelte';
 	import Sheet from './Sheet.svelte';
+	import StickerCropper from './StickerCropper.svelte';
+	import StickerPanel from './StickerPanel.svelte';
 
 	// E2E Chat panel: messages are encrypted/decrypted on this device with the dedicated Chat key
 	// (derived one-way from the E2E vault CEK, stored locally and auto-unlocked until manually
@@ -179,6 +182,18 @@
 		mode: MessageDialogMode;
 	}
 	let messageDialog = $state<MessageDialogState | null>(null);
+	// ---- sticker box + cropper (own library, cached per person; see client/stickers.svelte.ts) ----
+	let stickerPanelOpen = $state(false);
+	let stickerCropFile = $state<File | null>(null);
+	let stickerInputEl = $state<HTMLInputElement | undefined>(undefined);
+
+	$effect(() => {
+		if (typeof document === 'undefined') return;
+		// Collapse the dock (and drop its reserved bottom padding) while the sticker box is open.
+		document.documentElement.classList.toggle('chat-stickers-open', stickerPanelOpen);
+		return () => document.documentElement.classList.remove('chat-stickers-open');
+	});
+
 	let dialogEditText = $state('');
 	let dialogBusy = $state<'edit' | 'delete' | null>(null);
 	let dialogError = $state<string | null>(null);
@@ -186,7 +201,13 @@
 	let dialogMessage = $derived(
 		messageDialog ? (messages.find((m) => m.id === messageDialog?.id) ?? null) : null
 	);
-	let dialogTitle = $derived(messageDialog?.mode === 'edit' ? 'Edit message' : 'Message');
+	let dialogTitle = $derived(
+		messageDialog?.mode === 'edit'
+			? 'Edit message'
+			: dialogMessage?.media?.kind === 'sticker'
+				? 'Sticker'
+				: 'Message'
+	);
 	let dialogCanSave = $derived.by(() => {
 		const target = dialogMessage;
 		if (!target || target.deletedAt !== undefined || dialogBusy !== null) return false;
@@ -1004,6 +1025,7 @@
 
 	async function startRecording(): Promise<void> {
 		if (recording || voiceStarting || sending) return;
+		closeStickerPanel();
 		voiceError = null;
 		composerError = null;
 		if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -1506,6 +1528,161 @@
 		}
 	}
 
+	// ---- sticker box, cropper + sending stickers -------------------------------------------
+
+	function closeStickerPanel(): void {
+		if (stickerPanelOpen) stickerPanelOpen = false;
+	}
+
+	function toggleStickerPanel(): void {
+		if (sending || voiceStarting) return;
+		if (stickerPanelOpen) {
+			stickerPanelOpen = false;
+			return;
+		}
+		attachMenuOpen = false;
+		reactingId = null;
+		stickerPanelOpen = true;
+		void stickerStore.refresh();
+	}
+
+	function toggleAttachMenu(): void {
+		if (sending) return;
+		closeStickerPanel();
+		attachMenuOpen = !attachMenuOpen;
+	}
+
+	/** The "+" tile in the sticker box opens the gallery picker; a chosen image goes to the cropper. */
+	function onStickerFilePicked(event: Event): void {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0] ?? null;
+		input.value = '';
+		if (!file) return;
+		const looksLikeImage =
+			file.type.toLowerCase().startsWith('image/') ||
+			/\.(jpe?g|png|webp|heic|heif|gif|bmp|avif)$/i.test(file.name);
+		if (!looksLikeImage) {
+			toasts.show('Pick an image from your gallery to turn into a sticker.', 'error');
+			return;
+		}
+		if (file.size > LIMITS.stickerMaxSourceBytes) {
+			const mb = Math.round(LIMITS.stickerMaxSourceBytes / (1024 * 1024));
+			toasts.show(`That image is too large — pick one under ${mb} MB.`, 'error');
+			return;
+		}
+		stickerCropFile = file;
+	}
+
+	function closeStickerCropper(): void {
+		stickerCropFile = null;
+	}
+
+	/** Cropper callback: upload the cropped/compressed image, cache it, and refresh the box. */
+	async function saveStickerBlob(blob: Blob): Promise<void> {
+		await stickerStore.addSticker(blob);
+		stickerCropFile = null;
+		if (!disposed) toasts.show('Sticker added', 'success');
+	}
+
+	/**
+	 * Send one sticker as an encrypted Chat message (media kind `sticker`): the cached WebP is
+	 * encrypted/uploaded like any other Chat attachment, so only the other person can decrypt it.
+	 * The sender's sticker library itself is never shared. Any active reply target is attached.
+	 */
+	async function sendSticker(sticker: Sticker): Promise<void> {
+		if (sending || voiceBusy) return;
+		const key = spicy.chatKey;
+		if (!key) return;
+		const stickerBlob = stickerStore.blobFor(sticker.id);
+		if (!stickerBlob) {
+			toasts.show("Couldn't load that sticker yet — try again in a moment.", 'error');
+			return;
+		}
+		if (navigator.onLine === false) {
+			composerError = "You're offline — reconnect to send.";
+			return;
+		}
+		sending = true;
+		composerError = null;
+		const id = crypto.randomUUID();
+		const createdAt = Date.now();
+		const keys = chatLocalBlobKeys(id);
+		const savedReply: ChatReplyRef | null = replyTarget ? { ...replyTarget } : null;
+		let inserted = false;
+		let relayAccepted = false;
+		try {
+			const fullPlain = new Blob([stickerBlob], { type: 'image/webp' });
+			const localMedia: ChatLocalMedia = {
+				kind: 'sticker',
+				mime: 'image/webp',
+				width: Math.max(1, Math.round(sticker.width)),
+				height: Math.max(1, Math.round(sticker.height)),
+				durationMs: null,
+				posterMime: null
+			};
+			await chatPutBlob(keys.full, fullPlain);
+			const optimistic: ChatLocalMessage = {
+				id,
+				createdAt,
+				sender: myRole,
+				text: '',
+				media: localMedia,
+				reactions: { owner: null, partner: null },
+				status: 'sending',
+				...(savedReply ? { replyTo: savedReply } : {})
+			};
+			await chatPutMessage(optimistic);
+			inserted = true;
+			replyTarget = null;
+			await jumpToLatest();
+
+			const uploaded = await encryptAndUploadMedia(key, localMedia, fullPlain, null);
+			const payload: ChatWirePayload = {
+				v: 1,
+				type: 'message',
+				id,
+				createdAt,
+				text: '',
+				media: uploaded.wire,
+				...(savedReply ? { replyTo: savedReply } : {})
+			};
+			sendStage = 'encrypting';
+			const cipher = await encryptString(key, JSON.stringify(payload));
+			const preview = await encryptedPreviewLine(key, '', 'sticker');
+			sendStage = 'uploading';
+			await api.post('/api/v1/chat/envelopes', {
+				id,
+				ciphertext: bytesToBase64(cipher),
+				blobIds: uploaded.blobIds,
+				...(preview ? { preview } : {})
+			});
+			relayAccepted = true;
+			const storedMessage: ChatLocalMessage = { ...optimistic, status: 'sent' };
+			await chatPutMessage(storedMessage);
+			if (!disposed) {
+				messages = messages.map((m) => (m.id === id ? { ...m, status: 'sent' } : m));
+			}
+			// Latest-use ordering: moves this sticker to the top of the unpinned group on every device.
+			void stickerStore.markUsed(sticker.id);
+		} catch (err) {
+			if (inserted && !relayAccepted) {
+				revokeMessageMedia(id);
+				await chatDeleteMessage(id).catch(() => {});
+				await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
+				await jumpToLatest().catch(() => {});
+				if (!replyTarget && savedReply && !disposed) replyTarget = savedReply;
+				await autoGrow();
+			}
+			composerError =
+				err instanceof Error && !(err as { status?: number }).status
+					? err.message
+					: errorMessage(err, "Couldn't send that sticker.");
+		} finally {
+			sending = false;
+			sendStage = 'idle';
+		}
+	}
+
 	// ---- reactions -------------------------------------------------------------------------
 
 	const HEART_REACTION = '❤️';
@@ -1689,6 +1866,7 @@
 			return;
 		}
 		if (messageDialog?.id === message.id) return;
+		closeStickerPanel();
 		reactingId = null;
 		attachMenuOpen = false;
 		dialogError = null;
@@ -1697,7 +1875,14 @@
 	}
 
 	function openEditDialog(target: ChatLocalMessage): void {
-		if (dialogBusy !== null || target.sender !== myRole || target.deletedAt !== undefined) return;
+		if (
+			dialogBusy !== null ||
+			target.sender !== myRole ||
+			target.deletedAt !== undefined ||
+			target.media?.kind === 'sticker'
+		) {
+			return;
+		}
 		dialogError = null;
 		dialogEditText = target.text;
 		messageDialog = { id: target.id, mode: 'edit' };
@@ -1736,6 +1921,10 @@
 		}
 		if (target.sender !== myRole || target.deletedAt !== undefined) {
 			dialogError = 'This message can no longer be edited.';
+			return;
+		}
+		if (target.media?.kind === 'sticker') {
+			dialogError = "Stickers can't be edited — delete it and send another.";
 			return;
 		}
 		const text = dialogEditText.trim();
@@ -1881,6 +2070,7 @@
 	/** Engage "replying to": show the quote above the composer and focus the input. */
 	function beginReply(message: ChatLocalMessage): void {
 		if (message.deletedAt !== undefined) return;
+		closeStickerPanel();
 		replyTarget = buildChatReplyRef({
 			id: message.id,
 			sender: message.sender,
@@ -2154,6 +2344,8 @@
 
 	onMount(async () => {
 		document.documentElement.classList.add('chat-scroll-lock');
+		// Warm the signed-in person's sticker cache (IndexedDB → memory) and reconcile with the server.
+		void stickerStore.init(myRole);
 		document.addEventListener('visibilitychange', onVisibilityChange);
 		window.addEventListener('pagehide', onPageHide);
 		window.addEventListener('resize', onResize);
@@ -2213,6 +2405,8 @@
 		if (presenceTimer) clearInterval(presenceTimer);
 		if (ticker) clearInterval(ticker);
 		stopPoller?.();
+		closeStickerPanel();
+		stickerCropFile = null;
 		cancelBubbleGesture();
 		cancelActiveRecording();
 		clearRecordedVoice();
@@ -2397,6 +2591,8 @@
 														<Icon name="video" size={12} class="shrink-0" />
 													{:else if replyTo.mediaKind === 'voice'}
 														<Icon name="mic" size={12} class="shrink-0" />
+													{:else if replyTo.mediaKind === 'sticker'}
+														<Icon name="image" size={12} class="shrink-0" />
 													{/if}
 													<span class="line-clamp-2 break-words">{replySnippet(replyTo)}</span>
 												</p>
@@ -2531,6 +2727,19 @@
 											{/if}
 										{:else}
 											<div class="skeleton h-10 w-56 !rounded-full"></div>
+										{/if}
+									{:else if media?.kind === 'sticker'}
+										{#if urls?.full}
+											<img
+												src={urls.full}
+												alt="Sticker"
+												class="block h-auto max-h-[168px] w-auto max-w-[176px] object-contain drop-shadow-[2px_2px_1px_rgba(0,0,0,0.22)]"
+												data-chat-sticker
+												loading="lazy"
+												draggable="false"
+											/>
+										{:else}
+											<div class="skeleton h-32 w-32 !rounded-[14px]"></div>
 										{/if}
 									{/if}
 									{#if caption}
@@ -2702,6 +2911,8 @@
 								<Icon name="video" size={12} class="shrink-0" />
 							{:else if replyTarget.mediaKind === 'voice'}
 								<Icon name="mic" size={12} class="shrink-0" />
+							{:else if replyTarget.mediaKind === 'sticker'}
+								<Icon name="image" size={12} class="shrink-0" />
 							{/if}
 							<span class="truncate">{replySnippet(replyTarget)}</span>
 						</p>
@@ -2906,6 +3117,7 @@
 						value={draft}
 						oninput={onDraftInput}
 						onkeydown={onInputKeydown}
+						onfocus={() => closeStickerPanel()}
 						aria-label="Message"
 					></textarea>
 				</div>
@@ -2917,7 +3129,7 @@
 							aria-label="Add photo or video"
 							aria-expanded={attachMenuOpen}
 							disabled={sending}
-							onclick={() => (attachMenuOpen = !attachMenuOpen)}
+							onclick={toggleAttachMenu}
 						>
 							<Icon name="plus" size={19} />
 						</button>
@@ -2929,6 +3141,20 @@
 							onclick={() => void startRecording()}
 						>
 							<Icon name="mic" size={19} />
+						</button>
+						<button
+							type="button"
+							class="icon-btn !h-10 !w-10 {stickerPanelOpen
+								? 'border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]'
+								: ''}"
+							aria-label="Stickers"
+							title="Stickers"
+							aria-expanded={stickerPanelOpen}
+							aria-controls="chat-sticker-panel"
+							disabled={sending || voiceStarting}
+							onclick={toggleStickerPanel}
+						>
+							<Icon name="image" size={19} />
 						</button>
 						{#if sending}
 							<span class="ml-1 truncate text-[11px] leading-none text-[var(--ink-soft)]" role="status">
@@ -2969,6 +3195,16 @@
 				</p>
 			{/if}
 		</div>
+		{#if stickerPanelOpen}
+			<div id="chat-sticker-panel" class="mt-2">
+				<StickerPanel
+					busy={sending || recording || voiceStarting}
+					onsend={sendSticker}
+					onadd={() => stickerInputEl?.click()}
+					onclose={closeStickerPanel}
+				/>
+			</div>
+		{/if}
 		{#if syncError}
 			<p class="mt-1.5 text-center text-[11px] leading-snug text-[var(--ink-soft)]" role="status">{syncError}</p>
 		{/if}
@@ -3005,6 +3241,20 @@
 		aria-hidden="true"
 		onchange={onAttachmentPicked}
 	/>
+	<!-- Sticker gallery picker (no `capture`: the device gallery/photo picker opens). -->
+	<input
+		bind:this={stickerInputEl}
+		type="file"
+		accept="image/*"
+		class="sr-only"
+		tabindex="-1"
+		aria-hidden="true"
+		onchange={onStickerFilePicked}
+	/>
+
+	{#if stickerCropFile}
+		<StickerCropper file={stickerCropFile} onclose={closeStickerCropper} onsave={saveStickerBlob} />
+	{/if}
 
 	<!-- Own-message action sheet: long-press / right-click a bubble → Edit / Delete. -->
 	<Sheet open={messageDialog !== null} title={dialogTitle} onclose={closeMessageDialog}>
@@ -3012,8 +3262,13 @@
 			{#if messageDialog.mode === 'actions'}
 				<div data-chat-message-dialog="actions">
 					<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
-						Edit the text or delete it for both of you. Deleted messages stay in the chat as
-						<span class="italic">“{CHAT_DELETED_TEXT}”</span>.
+						{#if dialogMessage.media?.kind === 'sticker'}
+							Delete this sticker for both of you. It stays in the chat as
+							<span class="italic">“{CHAT_DELETED_TEXT}”</span>.
+						{:else}
+							Edit the text or delete it for both of you. Deleted messages stay in the chat as
+							<span class="italic">“{CHAT_DELETED_TEXT}”</span>.
+						{/if}
 					</p>
 					{#if dialogError}
 						<p
@@ -3024,15 +3279,17 @@
 						</p>
 					{/if}
 					<div class="mt-4 grid gap-2">
-						<button
-							type="button"
-							class="btn btn-block !justify-start"
-							data-chat-action="edit"
-							disabled={dialogBusy !== null}
-							onclick={() => openEditDialog(dialogMessage)}
-						>
-							<Icon name="pencil" size={18} /> Edit message
-						</button>
+						{#if dialogMessage.media?.kind !== 'sticker'}
+							<button
+								type="button"
+								class="btn btn-block !justify-start"
+								data-chat-action="edit"
+								disabled={dialogBusy !== null}
+								onclick={() => openEditDialog(dialogMessage)}
+							>
+								<Icon name="pencil" size={18} /> Edit message
+							</button>
+						{/if}
 						<button
 							type="button"
 							class="btn btn-danger btn-block !justify-start"
@@ -3047,7 +3304,8 @@
 								></span>
 								Deleting…
 							{:else}
-								<Icon name="trash" size={18} /> Delete message
+								<Icon name="trash" size={18} />
+								{dialogMessage.media?.kind === 'sticker' ? 'Delete sticker' : 'Delete message'}
 							{/if}
 						</button>
 					</div>

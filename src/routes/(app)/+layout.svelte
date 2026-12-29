@@ -7,6 +7,7 @@
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { spicy } from '#lib/client/spicy.svelte.ts';
+	import { stickerStore } from '#lib/client/stickers.svelte.ts';
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import { update } from '#lib/client/update.svelte.ts';
@@ -91,6 +92,9 @@
 	async function afterBoot() {
 		const me = session.me;
 		if (!me) return;
+		// Cache this person's sticker library on every device at launch (a new/replaced device
+		// downloads it from the server; existing devices reconcile changes + order in the background).
+		void stickerStore.init(me.user.role);
 		await session.restoreSharing();
 		startTelemetry();
 		// Both people receive push notifications now (partner → owner's devices, owner → partner's),

@@ -74,6 +74,8 @@ export interface AppConfig {
 	spicyDir: string;
 	/** Temporary opaque encrypted Chat relay blobs (`<DATA_DIR>/chat`) — never plaintext, short-lived. */
 	chatDir: string;
+	/** Per-person sticker images (`<DATA_DIR>/stickers/<role>/<id>.webp`). */
+	stickersDir: string;
 	backupDir: string;
 	locationRetentionDays: number;
 	messageRetentionCount: number;
@@ -136,6 +138,7 @@ function buildConfig(): AppConfig {
 		cacheDir: path.join(dataDir, 'cache', 'media'),
 		spicyDir: path.join(dataDir, 'spicy'),
 		chatDir: path.join(dataDir, 'chat'),
+		stickersDir: path.join(dataDir, 'stickers'),
 		backupDir,
 		locationRetentionDays: env.LOCATION_RETENTION_DAYS,
 		messageRetentionCount: env.MESSAGE_RETENTION_COUNT,

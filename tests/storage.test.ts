@@ -14,7 +14,7 @@ beforeAll(async () => {
 });
 
 describe('data-folder storage usage', () => {
-	it('measures every file under the folder and splits it into uploads, Spicy, cache, database and other', async () => {
+	it('measures every file under the folder and splits it into uploads, Spicy, Chat, stickers, cache, database and other', async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'annoy-storage-'));
 		try {
 			const write = (rel: string, bytes: number) => {
@@ -28,6 +28,7 @@ describe('data-folder storage usage', () => {
 			write('spicy/spi_x-thumb.bin', 300);
 			write('spicy/spi_x-meta.bin', 40);
 			write('chat/chb_x.bin', 700);
+			write('stickers/owner/stk_x.webp', 300);
 			write('cache/media/2026/12/a-w1200.webp', 800);
 			write('app.db', 4096);
 			write('app.db-wal', 512);
@@ -36,10 +37,11 @@ describe('data-folder storage usage', () => {
 
 			const measured = await storage.measureDataDir(root);
 			expect(measured).toEqual({
-				totalBytes: 1000 + 200 + 5000 + 300 + 40 + 700 + 800 + 4096 + 512 + 10 + 5,
+				totalBytes: 1000 + 200 + 5000 + 300 + 40 + 700 + 300 + 800 + 4096 + 512 + 10 + 5,
 				uploadsBytes: 1200,
 				spicyBytes: 5340,
 				chatBytes: 700,
+				stickersBytes: 300,
 				cacheBytes: 800,
 				databaseBytes: 4608,
 				otherBytes: 15
@@ -56,6 +58,7 @@ describe('data-folder storage usage', () => {
 			uploadsBytes: 0,
 			spicyBytes: 0,
 			chatBytes: 0,
+			stickersBytes: 0,
 			cacheBytes: 0,
 			databaseBytes: 0,
 			otherBytes: 0
@@ -68,9 +71,11 @@ describe('data-folder storage usage', () => {
 
 		fs.mkdirSync(config.uploadsDir, { recursive: true });
 		fs.mkdirSync(config.spicyDir, { recursive: true });
+		fs.mkdirSync(config.stickersDir, { recursive: true });
 		fs.mkdirSync(config.cacheDir, { recursive: true });
 		fs.writeFileSync(path.join(config.uploadsDir, 'probe.jpg'), Buffer.alloc(1234, 1));
 		fs.writeFileSync(path.join(config.spicyDir, 'probe-full.bin'), Buffer.alloc(432, 2));
+		fs.writeFileSync(path.join(config.stickersDir, 'probe.webp'), Buffer.alloc(210, 5));
 		fs.writeFileSync(path.join(config.cacheDir, 'probe-w1200.webp'), Buffer.alloc(64, 3));
 
 		// First GET-like call has no cache yet → scans and caches.
@@ -78,12 +83,14 @@ describe('data-folder storage usage', () => {
 		expect(first.uploadsBytes).toBe(1234);
 		expect(first.spicyBytes).toBe(432);
 		expect(first.chatBytes).toBe(0);
+		expect(first.stickersBytes).toBe(210);
 		expect(first.cacheBytes).toBe(64);
 		expect(first.databaseBytes).toBeGreaterThan(0);
 		expect(first.totalBytes).toBe(
 			first.uploadsBytes +
 				first.spicyBytes +
 				first.chatBytes +
+				first.stickersBytes +
 				first.cacheBytes +
 				first.databaseBytes +
 				first.otherBytes
@@ -98,6 +105,7 @@ describe('data-folder storage usage', () => {
 		const second = await storage.recomputeStorageUsage();
 		expect(second.uploadsBytes).toBe(1234 + 2000);
 		expect(second.spicyBytes).toBe(432);
+		expect(second.stickersBytes).toBe(210);
 		expect(second.cacheBytes).toBe(64);
 		expect(Date.parse(second.computedAt)).toBeGreaterThanOrEqual(Date.parse(first.computedAt));
 		expect(storage.getCachedStorageUsage()).toEqual(second);

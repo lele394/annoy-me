@@ -285,6 +285,11 @@ export const ReadSchema = z.object({
 	upTo: z.number().int().min(0)
 });
 
+/** Sticker actions: `use` bumps latest-use order; `pin` / `unpin` toggle the favorite pin. */
+export const StickerPatchSchema = z.object({
+	action: z.enum(['use', 'pin', 'unpin'])
+});
+
 export const SharingPatchSchema = z
 	.object({
 		locationEnabled: z.boolean().optional(),
