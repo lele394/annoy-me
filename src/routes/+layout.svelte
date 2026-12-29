@@ -3,11 +3,24 @@
 	import type { Snippet } from 'svelte';
 	import { onMount } from 'svelte';
 	import { install } from '#lib/client/install.svelte.ts';
+	import { online } from '#lib/client/online.svelte.ts';
+	import { registerChatOutbox } from '#lib/client/chat-outbox.ts';
+	import { registerSendOutbox } from '#lib/client/send-outbox.ts';
+	import { startOutboxSync } from '#lib/client/outbox.svelte.ts';
 	import { update } from '#lib/client/update.svelte.ts';
 	import ToastHost from '#lib/components/ToastHost.svelte';
 	import UpdatePrompt from '#lib/components/UpdatePrompt.svelte';
 
 	let { children }: { children: Snippet } = $props();
+
+	// Boot the client-only offline plumbing before any page mounts: connectivity tracking, Chat's
+	// outbox handler, and the automatic outbox flush triggers (launch / reconnect / visibility / 15 s).
+	if (typeof window !== 'undefined') {
+		online.init();
+		registerChatOutbox();
+		registerSendOutbox();
+		startOutboxSync();
+	}
 
 	onMount(() => {
 		// Capture Android/Chrome's install prompt so "Install app" buttons can trigger it later.

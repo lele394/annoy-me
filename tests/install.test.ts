@@ -41,6 +41,8 @@ describe('install reset (backup + fresh state)', () => {
 		messages.createMessage(ownerAuth, { clientId: makeClientId(), kind: 'notify', body: 'hello' });
 		messages.createMessage(partnerAuth, { clientId: makeClientId(), kind: 'silent', body: 'hi back' });
 		fs.writeFileSync(path.join(config.uploadsDir, 'keep-me.webp'), 'fake-image-bytes');
+		fs.mkdirSync(path.join(config.tripsDir, 'trip_keep'), { recursive: true });
+		fs.writeFileSync(path.join(config.tripsDir, 'trip_keep', 'keep-me-trip.webp'), 'fake-trip-bytes');
 		fs.mkdirSync(config.spicyDir, { recursive: true });
 		fs.writeFileSync(path.join(config.spicyDir, 'keep-me-cipher.bin'), 'fake-ciphertext-bytes');
 
@@ -62,20 +64,23 @@ describe('install reset (backup + fresh state)', () => {
 			path.relative(process.cwd(), result.backupDir).split(path.sep).join('/')
 		);
 		expect(result.counts).toMatchObject(before);
-		expect(result.mediaFiles).toBe(1);
+		expect(result.mediaFiles).toBe(2);
 
-		// --- the backup holds the complete old install: DB, uploads and a manifest
+		// --- the backup holds the complete old install: DB, uploads, trips and a manifest
 		const backupData = path.join(result.backupDir, 'data');
 		expect(fs.existsSync(path.join(backupData, 'app.db'))).toBe(true);
 		expect(fs.readFileSync(path.join(backupData, 'uploads', 'keep-me.webp'), 'utf8')).toBe(
 			'fake-image-bytes'
+		);
+		expect(fs.readFileSync(path.join(backupData, 'trips', 'trip_keep', 'keep-me-trip.webp'), 'utf8')).toBe(
+			'fake-trip-bytes'
 		);
 		// Spicy ciphertext files are moved into the backup too (still ciphertext — never plaintext).
 		expect(fs.readFileSync(path.join(backupData, 'spicy', 'keep-me-cipher.bin'), 'utf8')).toBe(
 			'fake-ciphertext-bytes'
 		);
 		const manifest = JSON.parse(fs.readFileSync(path.join(result.backupDir, 'manifest.json'), 'utf8'));
-		expect(manifest).toMatchObject({ reason: 'install-reset', mediaFiles: 1 });
+		expect(manifest).toMatchObject({ reason: 'install-reset', mediaFiles: 2 });
 		expect(manifest.counts.messages).toBe(2);
 		const oldDb = new DatabaseSync(path.join(backupData, 'app.db'), { readOnly: true });
 		const oldMessages = oldDb.prepare('SELECT COUNT(*) AS n FROM messages').get() as { n: number };
@@ -91,7 +96,7 @@ describe('install reset (backup + fresh state)', () => {
 		]);
 
 		// --- the fresh install: migrations applied, two unclaimed placeholder accounts, no data
-		for (const table of ['devices', 'sessions', 'invites', 'messages', 'media', 'push_subscriptions', 'push_jobs']) {
+		for (const table of ['devices', 'sessions', 'invites', 'messages', 'media', 'stickers', 'push_subscriptions', 'push_jobs']) {
 			expect(count(table), table).toBe(0);
 		}
 		const users = db()
@@ -102,7 +107,7 @@ describe('install reset (backup + fresh state)', () => {
 			{ id: 'usr_partner', role: 'partner', display_name: 'Partner', claimed_at: null }
 		]);
 		expect(count('sharing_settings')).toBe(2);
-		expect(count('schema_migrations')).toBe(19);
+		expect(count('schema_migrations')).toBe(21);
 		expect(count('countdown')).toBe(0);
 		expect(count('spicy_items')).toBe(0);
 		expect(count('spicy_notes')).toBe(0);
@@ -121,6 +126,8 @@ describe('install reset (backup + fresh state)', () => {
 		expect(defaults.every((row) => row.accent_color === null)).toBe(true);
 		expect(fs.existsSync(config.uploadsDir)).toBe(true);
 		expect(fs.readdirSync(config.uploadsDir)).toEqual([]);
+		expect(fs.existsSync(config.tripsDir)).toBe(true);
+		expect(fs.readdirSync(config.tripsDir)).toEqual([]);
 
 		// --- old sessions are dead; the install is back at the first-account screen
 		expect(auth.resolveSession(first.token)).toBeNull();

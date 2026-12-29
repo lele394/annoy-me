@@ -222,6 +222,26 @@ export function formatCountdownText(parts: CountdownParts): string {
 	return units.join(', ');
 }
 
+const COMPACT_UNIT_SUFFIX: Record<CountdownUnitKey, string> = {
+	years: 'y',
+	months: 'mo',
+	days: 'd',
+	hours: 'h',
+	minutes: 'm',
+	seconds: 's'
+};
+
+/**
+ * One-line countdown for the collapsed Home widget: "3d 4h 12m 5s" (uses the same adaptive
+ * visible units as the tile row). Expired → "It's time! 🎉".
+ */
+export function formatCountdownCompact(parts: CountdownParts): string {
+	if (parts.expired) return "It's time! 🎉";
+	return countdownDisplayUnits(parts)
+		.map((item) => `${item.value}${COMPACT_UNIT_SUFFIX[item.unit]}`)
+		.join(' ');
+}
+
 // -------------------------------------------------------- date-time input helpers
 
 /** Local "YYYY-MM-DDTHH:mm" for an <input type="datetime-local"> (seconds are dropped). */

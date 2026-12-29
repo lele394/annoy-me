@@ -196,9 +196,12 @@ export function resetInstall(): InstallResetResult {
 
 	let mediaFiles = 0;
 	try {
-		if (moved) mediaFiles = countFiles(path.join(payloadDir, 'uploads'));
+		if (moved) {
+			mediaFiles =
+				countFiles(path.join(payloadDir, 'uploads')) + countFiles(path.join(payloadDir, 'trips'));
+		}
 		fs.mkdirSync(dataDir, { recursive: true });
-		const fresh = db(); // runs migrations + creates uploads/
+		const fresh = db(); // runs migrations + creates uploads/ and trips/
 		ensureInstallRows(fresh);
 		fs.writeFileSync(
 			path.join(set.dir, 'manifest.json'),

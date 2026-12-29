@@ -7,6 +7,7 @@
 		type SendKind
 	} from '#lib/client/send-kinds.ts';
 	import Icon from './Icon.svelte';
+	import OfflineNotice from './OfflineNotice.svelte';
 
 	interface Props {
 		/** Active kind; "silent" resolves to the "Quiet note" entry. */
@@ -67,4 +68,5 @@
 			</a>
 		{/each}
 	</nav>
+	<OfflineNotice class="mt-3" />
 </header>

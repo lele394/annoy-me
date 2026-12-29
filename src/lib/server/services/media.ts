@@ -1,13 +1,24 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import sharp, { type OutputInfo } from 'sharp';
+import sharp, { type OutputInfo, type Sharp } from 'sharp';
 import { config } from '../config';
 import { db, tx } from '../db';
 import { newId, sha256hexBytes } from '../ids';
 import { ApiError } from '../http';
+import {
+	isTripStorageKey,
+	mediaDerivativeCachePath,
+	mediaStoragePaths,
+	pruneEmptyDirs,
+	relocateStoredMedia,
+	removeDerivativeCacheFiles,
+	storageKeyBasePath,
+	tripStorageKey
+} from '../media-paths.ts';
 import { LIMITS } from '#lib/shared/constants.ts';
 import { stripJpegExifSegments } from '#lib/shared/exif.ts';
+import { fitCompactPhoto } from '#lib/shared/photo-compress.ts';
 import {
 	decideMediaCacheHit,
 	derivativeCacheKey,
@@ -156,35 +167,25 @@ export function sniffAudio(buffer: Uint8Array): SniffedAudio | null {
 	return null;
 }
 
-const AUDIO_FULL_EXT: Record<string, string> = {
-	'audio/webm': 'webm',
-	'audio/mp4': 'm4a',
-	'audio/ogg': 'ogg'
-};
-
-const VIDEO_FULL_EXT: Record<string, string> = {
-	'video/mp4': 'mp4',
-	'video/quicktime': 'mov',
-	'video/webm': 'webm'
-};
-
-/** Extension of the stored full file for image rows (new uploads are JPEG; older rows are WebP). */
-const IMAGE_FULL_EXT: Record<string, string> = {
-	'image/jpeg': 'jpg',
-	'image/webp': 'webp'
-};
-
 /**
- * Storage filenames for a media row. Images: `-full.jpg` (JPEG, good quality) + `-thumb.webp`.
- * Older image rows: `-full.webp` + `-thumb.webp`. Videos: the original video file as
- * `-full.<mp4|mov|webm>` + the client-generated poster frame as `-thumb.webp`. Voice recordings:
- * the original audio file as `-full.<webm|m4a|ogg>` (no thumbnail).
+ * Storage filenames for a media row. Regular uploads live under `DATA_DIR/uploads/YYYY/MM/…`,
+ * trip uploads under `DATA_DIR/trips/<tripId>/…` (storage_key `trips/<tripId>/<id>`). Images:
+ * `-full.jpg` (JPEG, good quality) + `-thumb.webp`. Older image rows: `-full.webp` +
+ * `-thumb.webp`. Videos: the original video file as `-full.<mp4|mov|webm>` + the client-generated
+ * poster frame as `-thumb.webp`. Voice recordings: the original audio file as
+ * `-full.<webm|m4a|ogg>` (no thumbnail).
  */
 function storagePaths(storageKey: string, mime = 'image/jpeg'): { full: string; thumb: string } {
-	const base = path.join(config.uploadsDir, ...storageKey.split('/'));
-	const ext =
-		AUDIO_FULL_EXT[mime] ?? VIDEO_FULL_EXT[mime] ?? IMAGE_FULL_EXT[mime] ?? 'jpg';
-	return { full: `${base}-full.${ext}`, thumb: `${base}-thumb.webp` };
+	return mediaStoragePaths(storageKey, mime, config);
+}
+
+/** Storage key for a new upload: trip uploads go under `trips/<tripId>/<id>`. */
+function storageKeyForNewMedia(id: string, tripId?: string): string {
+	if (tripId) return tripStorageKey(tripId, id);
+	const now = new Date();
+	const yyyy = String(now.getUTCFullYear());
+	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+	return `${yyyy}/${mm}/${id}`;
 }
 
 async function writeAtomic(file: string, data: Buffer): Promise<void> {
@@ -229,9 +230,70 @@ export function findDuplicateImage(sha256: string): DuplicateMediaDetails | null
 
 const WHITE = { r: 255, g: 255, b: 255 };
 
+/** JPEG quality steps tried (best first) before shrinking a compact master a little more. */
+const COMPACT_JPEG_QUALITIES = [82, 76, 70, 64, 58, 52, 46] as const;
+const COMPACT_SHRINK = 0.82;
+const COMPACT_MIN_LONG_EDGE = 480;
+
+export interface CreateMediaOptions {
+	/**
+	 * Send → Picture compact preset: keep the stored master in the 1080p box (shortest side
+	 * ≤ 1080 px, longest side ≤ 1920 px) and within `LIMITS.sendPhotoMaxBytes` (512 KB), still
+	 * normalised to an upright JPEG with EXIF. Trip and un-compressed Send uploads leave this off
+	 * and keep the full 2560 px master.
+	 */
+	compact?: boolean;
+	/**
+	 * When the upload is for a trip, store it straight into that trip's folder
+	 * (`DATA_DIR/trips/<tripId>/<mediaId>-full…` + `-thumb.webp`) instead of `DATA_DIR/uploads/`.
+	 * The caller is responsible for checking the uploader may add photos to that trip.
+	 */
+	tripId?: string;
+}
+
+/**
+ * Normalise a compact (Send) photo: resize into the 1080p box, then step the JPEG quality down
+ * until the stored bytes fit `LIMITS.sendPhotoMaxBytes`; if even the lowest step is too big,
+ * shrink the pixel box and try again.
+ */
+async function encodeCompactMaster(
+	input: () => Sharp,
+	width: number,
+	height: number
+): Promise<{ data: Buffer; info: OutputInfo }> {
+	let target = fitCompactPhoto(width, height);
+	let last: { data: Buffer; info: OutputInfo } | null = null;
+	for (let pass = 0; pass < 5; pass += 1) {
+		for (const quality of COMPACT_JPEG_QUALITIES) {
+			const encoded = await input()
+				.rotate()
+				.resize({
+					width: target.width,
+					height: target.height,
+					fit: 'inside',
+					withoutEnlargement: true
+				})
+				.flatten({ background: WHITE })
+				.keepExif()
+				.jpeg({ quality, chromaSubsampling: '4:2:0', progressive: true })
+				.toBuffer({ resolveWithObject: true });
+			last = encoded;
+			if (encoded.data.length <= LIMITS.sendPhotoMaxBytes) return encoded;
+		}
+		const nextWidth = Math.round(target.width * COMPACT_SHRINK);
+		const nextHeight = Math.round(target.height * COMPACT_SHRINK);
+		if (Math.max(nextWidth, nextHeight) < COMPACT_MIN_LONG_EDGE) break;
+		target = { width: nextWidth, height: nextHeight };
+	}
+	if (!last) throw new Error('compact encode failed');
+	return last;
+}
+
 /**
  * Validate, normalise to JPEG (good quality, long edge ≤ 2560, EXIF **kept**, transparency
  * flattened onto white), create a WebP thumbnail, store the files and insert the media row.
+ * With `options.compact` (Send → Picture compressed photos) the stored JPEG is kept in the 1080p
+ * box and within 512 KB instead.
  *
  * Deduplication: the SHA-256 of the normalised JPEG **with its APP1 EXIF segment stripped** is
  * checked against existing pictures, so the same pixels uploaded with different metadata still
@@ -240,7 +302,8 @@ const WHITE = { r: 255, g: 255, b: 255 };
  */
 export async function createMediaFromUpload(
 	buffer: Buffer,
-	senderId: string
+	senderId: string,
+	options: CreateMediaOptions = {}
 ): Promise<MessageMedia> {
 	if (buffer.length > LIMITS.maxUploadBytes) {
 		throw new ApiError(413, 'payload_too_large', 'That image is too large.');
@@ -261,22 +324,31 @@ export async function createMediaFromUpload(
 		if (meta.width * meta.height > LIMITS.maxSourcePixels) {
 			throw new ApiError(422, 'image_unprocessable', 'That image has too many pixels.');
 		}
-		// Stored master: normalised JPEG (resized, rotated upright, flattened onto white for
-		// transparency, fixed quality). EXIF is kept — sharp updates Orientation to 1 and the
-		// pixel dimensions after rotate/resize, and all other tags (GPS, capture dates, camera…)
-		// stay in the APP1 segment.
-		full = await input()
-			.rotate()
-			.resize({
-				width: LIMITS.mediaLongEdge,
-				height: LIMITS.mediaLongEdge,
-				fit: 'inside',
-				withoutEnlargement: true
-			})
-			.flatten({ background: WHITE })
-			.keepExif()
-			.jpeg({ quality: LIMITS.mediaJpegQuality, chromaSubsampling: '4:2:0' })
-			.toBuffer({ resolveWithObject: true });
+		if (options.compact) {
+			// Compact Send photo: upright dimensions first (EXIF orientations 5–8 swap width/height),
+			// then fit into the 1080p box and step the JPEG quality down to the 512 KB budget.
+			const rotated = (meta.orientation ?? 1) >= 5;
+			const uprightWidth = rotated ? meta.height : meta.width;
+			const uprightHeight = rotated ? meta.width : meta.height;
+			full = await encodeCompactMaster(input, uprightWidth, uprightHeight);
+		} else {
+			// Stored master: normalised JPEG (resized, rotated upright, flattened onto white for
+			// transparency, fixed quality). EXIF is kept — sharp updates Orientation to 1 and the
+			// pixel dimensions after rotate/resize, and all other tags (GPS, capture dates, camera…)
+			// stay in the APP1 segment.
+			full = await input()
+				.rotate()
+				.resize({
+					width: LIMITS.mediaLongEdge,
+					height: LIMITS.mediaLongEdge,
+					fit: 'inside',
+					withoutEnlargement: true
+				})
+				.flatten({ background: WHITE })
+				.keepExif()
+				.jpeg({ quality: LIMITS.mediaJpegQuality, chromaSubsampling: '4:2:0' })
+				.toBuffer({ resolveWithObject: true });
+		}
 	} catch (err) {
 		if (err instanceof ApiError) throw err;
 		throw new ApiError(422, 'image_unprocessable', "Couldn't process that image — try another one.");
@@ -315,10 +387,7 @@ export async function createMediaFromUpload(
 	}
 
 	const id = newId('med', 16);
-	const now = new Date();
-	const yyyy = String(now.getUTCFullYear());
-	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-	const storageKey = `${yyyy}/${mm}/${id}`;
+	const storageKey = storageKeyForNewMedia(id, options.tripId);
 	const paths = storagePaths(storageKey, 'image/jpeg');
 	await writeAtomic(paths.full, full.data);
 	await writeAtomic(paths.thumb, thumb.data);
@@ -379,7 +448,8 @@ export async function createMediaFromUpload(
 export async function createVideoMediaFromUpload(
 	video: Buffer,
 	poster: Buffer,
-	senderId: string
+	senderId: string,
+	options: { tripId?: string } = {}
 ): Promise<MessageMedia> {
 	if (video.length > LIMITS.maxVideoUploadBytes) {
 		const mb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
@@ -415,10 +485,7 @@ export async function createVideoMediaFromUpload(
 	}
 
 	const id = newId('med', 16);
-	const now = new Date();
-	const yyyy = String(now.getUTCFullYear());
-	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-	const storageKey = `${yyyy}/${mm}/${id}`;
+	const storageKey = storageKeyForNewMedia(id, options.tripId);
 	const paths = storagePaths(storageKey, sniffed.mime);
 	await writeAtomic(paths.full, video);
 	await writeAtomic(paths.thumb, thumb.data);
@@ -493,10 +560,7 @@ export async function createVoiceMediaFromUpload(
 		);
 	}
 	const id = newId('med', 16);
-	const now = new Date();
-	const yyyy = String(now.getUTCFullYear());
-	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-	const storageKey = `${yyyy}/${mm}/${id}`;
+	const storageKey = storageKeyForNewMedia(id);
 	const paths = storagePaths(storageKey, sniffed.mime);
 	await writeAtomic(paths.full, buffer);
 	const row: MediaRow = {
@@ -556,6 +620,48 @@ export function mediaFilePath(row: MediaRow, variant: 'full' | 'thumb'): string 
 	return variant === 'thumb' ? paths.thumb : paths.full;
 }
 
+export interface MediaRelocation {
+	oldKey: string;
+	newKey: string;
+}
+
+/**
+ * Move a media row's files to a new storage key (e.g. from `uploads/YYYY/MM/<id>` into
+ * `trips/<tripId>/<id>` when a photo is attached to a trip) and clear its old cached derivatives.
+ * The caller updates `media.storage_key` (and `media_cache`) in its transaction; use
+ * `revertMediaRelocation` if that transaction fails.
+ */
+export function relocateMediaFiles(
+	row: Pick<MediaRow, 'mime' | 'storage_key'>,
+	targetKey: string
+): MediaRelocation | null {
+	if (row.storage_key === targetKey) return null;
+	const oldKey = row.storage_key;
+	relocateStoredMedia(oldKey, targetKey, row.mime, config);
+	removeDerivativeCacheFiles(oldKey, config.cacheDir);
+	if (isTripStorageKey(oldKey)) {
+		try {
+			pruneEmptyDirs(path.dirname(storageKeyBasePath(oldKey, config)), config.tripsDir);
+		} catch {
+			// best effort cleanup
+		}
+	}
+	return { oldKey, newKey: targetKey };
+}
+
+/** Best-effort rollback of `relocateMediaFiles` when the matching DB transaction failed. */
+export function revertMediaRelocation(
+	row: Pick<MediaRow, 'mime'>,
+	relocation: MediaRelocation
+): void {
+	try {
+		relocateStoredMedia(relocation.newKey, relocation.oldKey, row.mime, config);
+	} catch {
+		// keep the relocated files; the DB still points at the old key and the next operation
+		// will report the missing file rather than deleting anything.
+	}
+}
+
 // ---------------------------------------------------------------------------------------------
 // On-the-fly WebP derivatives + parameterised on-disk cache
 // ---------------------------------------------------------------------------------------------
@@ -570,8 +676,7 @@ interface MediaCacheRow {
 
 /** Path of the cached WebP derivative for a media row and cache key (e.g. "w1200"). */
 export function mediaCacheFilePath(row: Pick<MediaRow, 'storage_key'>, cacheKey: string): string {
-	const base = path.join(config.cacheDir, ...row.storage_key.split('/'));
-	return `${base}-${cacheKey}.webp`;
+	return mediaDerivativeCachePath(row.storage_key, cacheKey, config.cacheDir);
 }
 
 function getCacheRow(mediaId: string): MediaCacheRow | undefined {
@@ -721,9 +826,17 @@ export async function deleteMediaRowAndFiles(row: MediaRow): Promise<void> {
 	await fsp
 		.rm(mediaCacheFilePath(row, derivativeCacheKey(config.mediaDerivativeMaxEdge)), { force: true })
 		.catch(() => {});
+	removeDerivativeCacheFiles(row.storage_key, config.cacheDir);
 	const paths = storagePaths(row.storage_key, row.mime);
 	await fsp.rm(paths.full, { force: true }).catch(() => {});
 	await fsp.rm(paths.thumb, { force: true }).catch(() => {});
+	if (isTripStorageKey(row.storage_key)) {
+		try {
+			pruneEmptyDirs(path.dirname(paths.full), config.tripsDir);
+		} catch {
+			// best effort cleanup of empty trip folders
+		}
+	}
 	db().prepare('DELETE FROM media WHERE id = ?').run(row.id);
 }
 
@@ -759,10 +872,10 @@ export async function cleanupOrphanMedia(now = Date.now()): Promise<number> {
 	return rows.length;
 }
 
-/** Best-effort directory size for the owner's Data section. */
+/** Best-effort directory size for the owner's Data section (regular + trip uploads). */
 export function uploadsDiskUsage(): number {
 	let total = 0;
-	const stack = [config.uploadsDir];
+	const stack = [config.uploadsDir, config.tripsDir];
 	while (stack.length) {
 		const dir = stack.pop()!;
 		let entries: fs.Dirent[];
