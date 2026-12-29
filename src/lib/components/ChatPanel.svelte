@@ -28,6 +28,8 @@
 		applyChatMutation,
 		buildChatNotifyLine,
 		buildChatReplyRef,
+		buildChatTypingPayload,
+		parseChatTypingPayload,
 		chatLocalBlobKeys,
 		chatLocalMediaFromWire,
 		chatReplyFallback,
@@ -182,6 +184,15 @@
 		mode: MessageDialogMode;
 	}
 	let messageDialog = $state<MessageDialogState | null>(null);
+
+	// ---- typing indicator (ephemeral encrypted signals over SSE; see ChatPanel typing section) ---
+	let partnerTyping = $state(false);
+	let partnerTypingTimer: number | undefined;
+	let typingSource: EventSource | null = null;
+	let localTypingIdleTimer: number | undefined;
+	let typingPostInFlight = false;
+	let lastTypingPostAt = 0;
+
 	// ---- sticker box + cropper (own library, cached per person; see client/stickers.svelte.ts) ----
 	let stickerPanelOpen = $state(false);
 	let stickerCropFile = $state<File | null>(null);
@@ -565,11 +576,13 @@
 				? 'Loading messages on this device…'
 				: sliding && hasOlder
 					? 'Loading older messages…'
-					: loaded && messages.length > 0 && !hasOlder
-						? 'Start of the conversation'
-						: hasOlder && nearTop
-							? 'Scroll up for older messages'
-							: 'End-to-end encrypted · stored on this device'
+					: partnerTyping
+						? 'typing…'
+						: loaded && messages.length > 0 && !hasOlder
+							? 'Start of the conversation'
+							: hasOlder && nearTop
+								? 'Scroll up for older messages'
+								: 'End-to-end encrypted · stored on this device'
 	);
 	$effect(() => {
 		onstatus?.(bannerStatus);
@@ -732,6 +745,8 @@
 								...(payload.albumId ? { albumId: payload.albumId } : {})
 							};
 							await chatPutMessage(local);
+							// Their message arrived: they're no longer just typing.
+							if (env.sender !== myRole) clearPartnerTyping();
 							added += 1;
 							ackIds.push(env.id);
 						} else if (payload.type === 'reaction') {
@@ -820,6 +835,123 @@
 		}
 	}
 
+	// ---- typing indicator (ephemeral, E2E-encrypted, SSE) ---------------------------------
+
+	/** Hide the incoming typing indicator and cancel its 1-second expiry timer. */
+	function clearPartnerTyping(): void {
+		if (partnerTypingTimer !== undefined) {
+			window.clearTimeout(partnerTypingTimer);
+			partnerTypingTimer = undefined;
+		}
+		if (partnerTyping) partnerTyping = false;
+	}
+
+	/** Show the incoming typing indicator and (re)start the 1s "no more typing" hide timer. */
+	function markPartnerTyping(): void {
+		if (disposed) return;
+		partnerTyping = true;
+		if (partnerTypingTimer !== undefined) window.clearTimeout(partnerTypingTimer);
+		partnerTypingTimer = window.setTimeout(() => {
+			partnerTypingTimer = undefined;
+			partnerTyping = false;
+		}, LIMITS.chatTypingHideMs);
+		if (pinnedToBottom && loaded && !hasNewer) {
+			void tick().then(() => {
+				if (!disposed && partnerTyping && pinnedToBottom && !hasNewer) scrollToBottom();
+			});
+		}
+	}
+
+	/** Decrypt one opaque typing ciphertext from the SSE stream and show the indicator if valid. */
+	async function onTypingCiphertext(ciphertext: string): Promise<void> {
+		const key = spicy.chatKey;
+		if (!key || disposed) return;
+		try {
+			const plain = await decryptString(key, base64ToBytes(ciphertext));
+			const payload = parseChatTypingPayload(JSON.parse(plain));
+			if (!payload || disposed) return;
+			markPartnerTyping();
+		} catch {
+			// Wrong key or malformed signal: ignore silently; the indicator simply isn't shown.
+		}
+	}
+
+	function stopTypingStream(): void {
+		if (typingSource) {
+			typingSource.close();
+			typingSource = null;
+		}
+		clearPartnerTyping();
+	}
+
+	/**
+	 * Open the live typing stream (visible Chat only). SSE delivers the other person's encrypted
+	 * typing signals immediately (the regular 2.5 s envelope poll is far too slow for this); the
+	 * browser reconnects automatically if the stream drops.
+	 */
+	function startTypingStream(): void {
+		if (typingSource || disposed || !spicy.chatReady || document.visibilityState !== 'visible') return;
+		if (typeof EventSource === 'undefined') return;
+		const source = new EventSource('/api/v1/chat/typing');
+		typingSource = source;
+		source.addEventListener('typing', (event) => {
+			if (typingSource !== source) return;
+			try {
+				const data = JSON.parse((event as MessageEvent<string>).data) as { ciphertext?: unknown };
+				if (typeof data.ciphertext === 'string') void onTypingCiphertext(data.ciphertext);
+			} catch {
+				// ignore malformed SSE data
+			}
+		});
+		source.onerror = () => {
+			// EventSource retries automatically while CONNECTING; if it closed for good, the next
+			// visibility/foreground event reopens it.
+			if (typingSource === source && source.readyState === EventSource.CLOSED) {
+				typingSource = null;
+				clearPartnerTyping();
+			}
+		};
+	}
+
+	/** Stop signalling after sending a message (there is nothing left to report). */
+	function stopLocalTyping(): void {
+		if (localTypingIdleTimer !== undefined) {
+			window.clearTimeout(localTypingIdleTimer);
+			localTypingIdleTimer = undefined;
+		}
+		lastTypingPostAt = 0;
+	}
+
+	/**
+	 * Called on every composer input. While input keeps changing, encrypts and posts a typing
+	 * signal at most every 450 ms; after 1 s without input the throttle resets and signalling
+	 * stops. The receiver hides its indicator 1 s after the last signal. Best-effort only.
+	 */
+	function noteLocalTyping(): void {
+		if (disposed || !spicy.chatReady) return;
+		const key = spicy.chatKey;
+		if (!key) return;
+		if (localTypingIdleTimer !== undefined) window.clearTimeout(localTypingIdleTimer);
+		localTypingIdleTimer = window.setTimeout(() => {
+			localTypingIdleTimer = undefined;
+			lastTypingPostAt = 0;
+		}, LIMITS.chatTypingIdleMs);
+		const now = performance.now();
+		if (typingPostInFlight || now - lastTypingPostAt < LIMITS.chatTypingThrottleMs) return;
+		lastTypingPostAt = now;
+		typingPostInFlight = true;
+		void (async () => {
+			try {
+				const cipher = await encryptString(key, JSON.stringify(buildChatTypingPayload()));
+				await api.post('/api/v1/chat/typing', { ciphertext: bytesToBase64(cipher) });
+			} catch {
+				// Best effort: a missed signal only delays/hides the indicator.
+			} finally {
+				typingPostInFlight = false;
+			}
+		})();
+	}
+
 	// ---- composer: draft, attachments, voice recording ------------------------------------
 
 	let draft = $state('');
@@ -895,6 +1027,7 @@
 	function onDraftInput(event: Event & { currentTarget: HTMLTextAreaElement }): void {
 		draft = event.currentTarget.value;
 		composerError = null;
+		noteLocalTyping();
 		void autoGrow();
 	}
 
@@ -1238,6 +1371,7 @@
 	 * fail independently and failed files return to the composer tray for retry.
 	 */
 	async function sendAttachmentBatch(key: CryptoKey, items: PendingAttachment[], text: string): Promise<void> {
+		stopLocalTyping();
 		sending = true;
 		composerError = null;
 		sendStage = 'preparing';
@@ -1393,6 +1527,7 @@
 			await sendAttachmentBatch(key, atts, text);
 			return;
 		}
+		stopLocalTyping();
 		sending = true;
 		composerError = null;
 		const id = crypto.randomUUID();
@@ -1602,6 +1737,7 @@
 			composerError = "You're offline — reconnect to send.";
 			return;
 		}
+		stopLocalTyping();
 		sending = true;
 		composerError = null;
 		const id = crypto.randomUUID();
@@ -2288,12 +2424,15 @@
 	}
 
 	function onPageHide(): void {
+		stopTypingStream();
+		stopLocalTyping();
 		sendChatPresence(false);
 	}
 
 	/** Notification opened while Chat is already mounted: jump to the newest messages. */
 	function onChatOpenRequest(): void {
 		if (disposed) return;
+		startTypingStream();
 		void jumpToLatest()
 			.then(() => {
 				if (!disposed && spicy.chatReady) return syncEnvelopes();
@@ -2313,11 +2452,14 @@
 		if (document.visibilityState === 'visible') {
 			if (spicy.chatReady) {
 				sendChatPresence(true);
+				startTypingStream();
 				void dismissChatNotifications();
 				void syncEnvelopes();
 				void sendReadReceiptsForVisible();
 			}
 		} else {
+			stopTypingStream();
+			stopLocalTyping();
 			sendChatPresence(false);
 		}
 	}
@@ -2355,6 +2497,7 @@
 		}
 		if (document.visibilityState === 'visible') {
 			sendChatPresence(true);
+			startTypingStream();
 			void dismissChatNotifications();
 		}
 		presenceTimer = window.setInterval(() => {
@@ -2391,6 +2534,8 @@
 
 	onDestroy(() => {
 		disposed = true;
+		stopTypingStream();
+		stopLocalTyping();
 		sendChatPresence(false);
 		document.documentElement.classList.remove('chat-scroll-lock');
 		document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -2868,6 +3013,29 @@
 						{/if}
 					</div>
 				{/each}
+			</div>
+		{/if}
+		{#if partnerTyping && loaded && !loadError}
+			<!-- Incoming typing indicator: a small bubble with bouncing dots; dies 1 s after the last signal. -->
+			<div
+				class="flex shrink-0 justify-start {messages.length === 0 ? 'mt-auto' : 'mt-2'}"
+				data-chat-typing
+				role="status"
+				aria-live="polite"
+			>
+				<div
+					class="flex items-center gap-2 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3 py-2 shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				>
+					<span
+						class="h-2 w-2 shrink-0 rounded-full border border-[var(--pop-border)]"
+						style="background: {otherColor};"
+						aria-hidden="true"
+					></span>
+					<span class="chat-typing-dots" aria-hidden="true">
+						<span></span><span></span><span></span>
+					</span>
+					<span class="sr-only">{otherName} is typing…</span>
+				</div>
 			</div>
 		{/if}
 	</div>

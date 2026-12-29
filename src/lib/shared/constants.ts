@@ -110,6 +110,18 @@ export const LIMITS = {
 	/** Ephemeral "Chat is open" presence: ping interval on the client, expiry on the server. */
 	chatPresencePingMs: 8000,
 	chatPresenceTtlMs: 20_000,
+	/**
+	 * Typing indicator (ephemeral, encrypted, never stored in envelopes): the receiver hides it
+	 * after 1 s without a new typing signal; the sender stops signalling after 1 s without input
+	 * and signals at most every 450 ms while typing. The server keeps only the latest ciphertext
+	 * for a short TTL so a reconnecting device can catch an in-progress typing burst.
+	 */
+	chatTypingHideMs: 1000,
+	chatTypingIdleMs: 1000,
+	chatTypingThrottleMs: 450,
+	chatTypingTtlMs: 1500,
+	chatTypingMaxCipherBytes: 1024,
+	chatTypingPostsPerHour: 7200,
 	chatWindowSize: 60,
 	chatWindowStep: 30,
 	/** Max photos/videos picked at once for one Chat album batch. */

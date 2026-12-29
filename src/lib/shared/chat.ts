@@ -119,6 +119,28 @@ export interface ChatDeletePayload {
 
 export type ChatMessageMutation = ChatEditPayload | ChatDeletePayload;
 
+/**
+ * Ephemeral typing signal, encrypted with the Chat key and sent over the live typing endpoint
+ * (never stored as an envelope). The receiver shows "typing…" and hides it after 1 s without a
+ * newer signal.
+ */
+export interface ChatTypingPayload {
+	v: 1;
+	type: 'typing';
+	createdAt: number;
+}
+
+export function buildChatTypingPayload(now = Date.now()): ChatTypingPayload {
+	return { v: 1, type: 'typing', createdAt: now };
+}
+
+export function parseChatTypingPayload(raw: unknown): ChatTypingPayload | null {
+	if (!isRecord(raw) || raw.v !== 1 || raw.type !== 'typing') return null;
+	const createdAt = finiteNumber(raw.createdAt);
+	if (createdAt === null || createdAt <= 0) return null;
+	return { v: 1, type: 'typing', createdAt };
+}
+
 /** Media descriptor encrypted inside a message payload (uses server relay blob ids). */
 export interface ChatWireMedia {
 	kind: ChatMediaKind;
