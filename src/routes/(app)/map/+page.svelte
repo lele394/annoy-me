@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api.ts';
+	import { cache } from '#lib/client/cache-manager.ts';
+	import { cacheResources } from '#lib/client/cache-resources.ts';
+	import { online } from '#lib/client/online.svelte.ts';
 	import { formatCoords, presenceLabel, timeAgo } from '#lib/client/format.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import { formatDistance, haversineMeters } from '#lib/shared/distance.ts';
@@ -29,6 +32,9 @@
 	let nowMs = $state(Date.now());
 	let loading = $state(true);
 	let loadError = $state<string | null>(null);
+	let offlineMode = $state(false);
+	let offline = $derived(online.offline || session.readOnly || offlineMode);
+	let showOffline = $derived(online.uiOffline || session.uiOffline);
 	let mapRef = $state<{ recenter: () => void } | null>(null);
 
 	let requesting = $state(false);
@@ -71,8 +77,22 @@
 		}
 	});
 
+	async function loadCachedMap(initial: boolean): Promise<void> {
+		const cached = await cache.get(cacheResources.homeStatus);
+		if (cached) {
+			self = cached.value.self;
+			other = cached.value.other;
+			nowMs = Date.now();
+			loadError = null;
+		} else if (initial) {
+			loadError = "Live map needs a connection — reconnect to load your last spots.";
+		}
+	}
+
 	async function refresh(initial = false) {
-		if (!navigator.onLine || session.readOnly) {
+		if (online.offline || session.readOnly) {
+			offlineMode = true;
+			await loadCachedMap(initial);
 			loading = false;
 			return;
 		}
@@ -86,9 +106,21 @@
 			session.setMe(fresh);
 			telemetry.applyExternalSharing(s.self.sharing);
 			nowMs = Date.now();
+			offlineMode = false;
 			loadError = null;
+			void cache.set(cacheResources.homeStatus, {
+				self: s.self,
+				other: s.other,
+				selfLocation: s.self.location,
+				serverTime: s.serverTime,
+				savedAt: nowMs
+			});
 		} catch (err) {
-			if (initial) loadError = errorMessage(err, "Couldn't load the map.");
+			if (online.offline) offlineMode = true;
+			if (initial || !self) {
+				await loadCachedMap(initial);
+				if (!self && !online.offline) loadError = errorMessage(err, "Couldn't load the map.");
+			}
 		} finally {
 			loading = false;
 		}
@@ -105,6 +137,10 @@
 
 	async function requestUpdate() {
 		if (requesting || requested) return;
+		if (offline) {
+			toasts.show("You're offline — location requests need a connection.", 'error');
+			return;
+		}
 		requesting = true;
 		try {
 			const res = await api.post<{ sent: number; failed: number }>('/api/v1/telemetry/request', {});
@@ -125,11 +161,17 @@
 	}
 
 	onMount(() => {
+		const onResumed = () => {
+			offlineMode = false;
+			void refresh(false);
+		};
+		window.addEventListener('am:resumed', onResumed);
 		const poller = createVisiblePoller(() => refresh(false), 30_000);
 		poller.start();
 		const ticker = window.setInterval(() => (nowMs = Date.now()), 15_000);
 		void refresh(true);
 		return () => {
+			window.removeEventListener('am:resumed', onResumed);
 			poller.stop();
 			clearInterval(ticker);
 			clearTimeout(cooldownTimer);
@@ -172,6 +214,19 @@
 		{/if}
 	</p>
 
+	{#if showOffline && (self || other)}
+		<div
+			class="mt-3 flex items-start gap-2.5 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--butter-soft)] px-3.5 py-3 text-sm leading-relaxed"
+			role="status"
+		>
+			<Icon name="wifi-off" size={18} class="mt-0.5 shrink-0" />
+			<span>
+				Offline — showing the last spots saved on this device. Live tiles, location requests and
+				sharing need a connection.
+			</span>
+		</div>
+	{/if}
+
 	<!-- Distance between the two latest spots (adapts m/km or ft/mi to the distance and region) -->
 	{#if distanceLabel}
 		<div
@@ -204,6 +259,14 @@
 			<button type="button" class="btn btn-sm mt-4" onclick={() => refresh(true)}>
 				<Icon name="refresh" size={16} /> Try again
 			</button>
+		</div>
+	{:else if showOffline}
+		<div class="card-pop mt-4 flex flex-col items-center px-5 py-8 text-center" role="status">
+			<Pip size={72} pose="sleepy" soft />
+			<p class="mt-2 font-display text-[18px] leading-tight">The live map needs a connection</p>
+			<p class="mt-1 text-sm leading-relaxed text-[var(--ink-soft)]">
+				Your last saved spots and distance are shown above. The map comes back when you reconnect.
+			</p>
 		</div>
 	{:else}
 		<div class="relative isolate mt-4 h-[48dvh] max-h-[520px] min-h-[300px]">
@@ -259,7 +322,7 @@
 		<button
 			type="button"
 			class="btn btn-sm btn-sky mt-3 w-full"
-			disabled={requesting || requested}
+			disabled={requesting || requested || offline}
 			onclick={requestUpdate}
 		>
 			<Icon name={requested ? 'check' : 'bell'} size={15} />
@@ -277,7 +340,7 @@
 								Updates every {me?.config.locationIntervalMinutes ?? 5} min while the app is open.
 							</p>
 						</div>
-						<button type="button" class="btn btn-sm btn-sky shrink-0" onclick={shareNow}>
+						<button type="button" class="btn btn-sm btn-sky shrink-0" disabled={offline} onclick={shareNow}>
 							<Icon name="map-pin" size={16} /> Share now
 						</button>
 					</div>

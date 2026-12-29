@@ -4,12 +4,14 @@
 // Trips use only the image's own metadata (GPS tags + date), never the device.
 
 import type { PhotoLocation } from '#lib/shared/types.ts';
+import { LIMITS } from '#lib/shared/constants.ts';
 import {
 	buildApp1ExifSegment,
 	findJpegExifSegment,
 	insertJpegExifSegment,
 	patchExifOrientationAndSize
 } from '#lib/shared/exif.ts';
+import { fitCompactPhoto } from '#lib/shared/photo-compress.ts';
 import { parseMp4CreationTime } from '#lib/shared/video-meta.ts';
 
 export interface ExifGps {
@@ -389,6 +391,47 @@ interface DownscaledJpeg {
 	blob: Blob;
 	width: number;
 	height: number;
+	sourceWidth: number;
+	sourceHeight: number;
+}
+
+interface DecodedImageSource {
+	source: CanvasImageSource;
+	width: number;
+	height: number;
+	release: () => void;
+}
+
+/** Decode a chosen image file into a drawable source (EXIF orientation applied), with cleanup. */
+async function decodeImageSource(file: File): Promise<DecodedImageSource> {
+	try {
+		const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+		if (bitmap.width > 0 && bitmap.height > 0) {
+			return {
+				source: bitmap,
+				width: bitmap.width,
+				height: bitmap.height,
+				release: () => bitmap.close?.()
+			};
+		}
+		bitmap.close?.();
+	} catch {
+		// Fall through to the <img> decoder (e.g. older Safari without createImageBitmap options).
+	}
+	const objectUrl = URL.createObjectURL(file);
+	try {
+		const img = await loadImageElement(objectUrl);
+		if (!img.naturalWidth || !img.naturalHeight) throw new Error('empty image');
+		return {
+			source: img,
+			width: img.naturalWidth,
+			height: img.naturalHeight,
+			release: () => URL.revokeObjectURL(objectUrl)
+		};
+	} catch (err) {
+		URL.revokeObjectURL(objectUrl);
+		throw err;
+	}
 }
 
 /** Downscale a chosen photo to an upright JPEG (long edge <= maxEdge); canvas strips metadata. */
@@ -397,43 +440,27 @@ async function downscaleToJpeg(
 	opts: { maxEdge?: number; maxBytes?: number } = {}
 ): Promise<DownscaledJpeg> {
 	const maxEdge = opts.maxEdge ?? DEFAULT_MAX_EDGE;
-	let width = 0;
-	let height = 0;
-	let source: CanvasImageSource | null = null;
-	let bitmap: ImageBitmap | null = null;
+	const decoded = await decodeImageSource(file);
 	try {
-		bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-		width = bitmap.width;
-		height = bitmap.height;
-		source = bitmap;
-	} catch {
-		const objectUrl = URL.createObjectURL(file);
-		try {
-			const img = await loadImageElement(objectUrl);
-			width = img.naturalWidth;
-			height = img.naturalHeight;
-			source = img;
-		} finally {
-			URL.revokeObjectURL(objectUrl);
-		}
+		const { source, width, height } = decoded;
+		const scale = Math.min(1, maxEdge / Math.max(width, height));
+		const w = Math.max(1, Math.round(width * scale));
+		const h = Math.max(1, Math.round(height * scale));
+		const canvas = document.createElement('canvas');
+		canvas.width = w;
+		canvas.height = h;
+		const ctx = canvas.getContext('2d');
+		if (!ctx) throw new Error('canvas unavailable');
+		ctx.fillStyle = '#ffffff';
+		ctx.fillRect(0, 0, w, h);
+		ctx.drawImage(source, 0, 0, w, h);
+		const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
+		if (!blob) throw new Error('encode failed');
+		if (opts.maxBytes && blob.size > opts.maxBytes) throw new Error('too large');
+		return { blob, width: w, height: h, sourceWidth: width, sourceHeight: height };
+	} finally {
+		decoded.release();
 	}
-	if (!source || !width || !height) throw new Error('empty image');
-	const scale = Math.min(1, maxEdge / Math.max(width, height));
-	const w = Math.max(1, Math.round(width * scale));
-	const h = Math.max(1, Math.round(height * scale));
-	const canvas = document.createElement('canvas');
-	canvas.width = w;
-	canvas.height = h;
-	const ctx = canvas.getContext('2d');
-	if (!ctx) throw new Error('canvas unavailable');
-	ctx.fillStyle = '#ffffff';
-	ctx.fillRect(0, 0, w, h);
-	ctx.drawImage(source, 0, 0, w, h);
-	bitmap?.close?.();
-	const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
-	if (!blob) throw new Error('encode failed');
-	if (opts.maxBytes && blob.size > opts.maxBytes) throw new Error('too large');
-	return { blob, width: w, height: h };
 }
 
 /** Downscale a chosen photo to a JPEG (long edge <= maxEdge). The canvas itself strips metadata. */
@@ -641,8 +668,14 @@ async function attachExifToJpeg(
 }
 
 export interface PreparedImage {
-	/** Upright JPEG (≤ maxEdge) carrying the original file's EXIF again. */
+	/** Upright JPEG carrying the original file's EXIF again (≤ maxEdge, or compact 1080p/512 KB). */
 	blob: Blob;
+	/** Pixel dimensions of `blob` (upright). */
+	width: number;
+	height: number;
+	/** Pixel dimensions of the original file before resizing (upright). */
+	sourceWidth: number;
+	sourceHeight: number;
 	/**
 	 * Phone-extracted metadata (GPS + capture date, read from the original file before the canvas
 	 * re-encode) — sent to the server separately from the uploaded image bytes.
@@ -682,8 +715,136 @@ export async function prepareImage(
 	);
 	return {
 		blob,
+		width: downscaled.width,
+		height: downscaled.height,
+		sourceWidth: downscaled.sourceWidth,
+		sourceHeight: downscaled.sourceHeight,
 		meta: { gps: parsed.gps, takenAt: parsed.takenAt, hasExif: parsed.hasExif }
 	};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compact Send photos (on-device compression: 1080p class, ≤ 512 KB)
+// ---------------------------------------------------------------------------------------------
+
+/** JPEG quality steps tried at each size before shrinking the pixel box a little more. */
+const COMPACT_JPEG_QUALITIES = [0.82, 0.74, 0.66, 0.58, 0.5, 0.44] as const;
+const COMPACT_SHRINK = 0.82;
+/** Never shrink the long edge below this; the lowest-quality step is already tiny by then. */
+const COMPACT_MIN_LONG_EDGE = 480;
+
+function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob> {
+	return new Promise((resolve, reject) => {
+		canvas.toBlob(
+			(blob) => (blob ? resolve(blob) : reject(new Error('encode failed'))),
+			'image/jpeg',
+			quality
+		);
+	});
+}
+
+interface CompactJpeg {
+	blob: Blob;
+	width: number;
+	height: number;
+}
+
+/**
+ * Encode the decoded photo as a JPEG inside the compact 1080p box, starting at high quality and
+ * stepping down until it fits `maxBytes`; if even the lowest quality step is too big (very
+ * detailed/noisy photos), shrink the pixel box and try the ladder again.
+ */
+async function encodeCompactJpeg(decoded: DecodedImageSource, maxBytes: number): Promise<CompactJpeg> {
+	const fitted = fitCompactPhoto(decoded.width, decoded.height);
+	let width = fitted.width;
+	let height = fitted.height;
+	let best: CompactJpeg | null = null;
+	for (let pass = 0; pass < 5; pass += 1) {
+		const canvas = document.createElement('canvas');
+		canvas.width = width;
+		canvas.height = height;
+		const ctx = canvas.getContext('2d');
+		if (!ctx) throw new Error('canvas unavailable');
+		ctx.fillStyle = '#ffffff';
+		ctx.fillRect(0, 0, width, height);
+		ctx.imageSmoothingEnabled = true;
+		ctx.imageSmoothingQuality = 'high';
+		ctx.drawImage(decoded.source, 0, 0, width, height);
+		for (const quality of COMPACT_JPEG_QUALITIES) {
+			const blob = await canvasToJpegBlob(canvas, quality);
+			best = { blob, width, height };
+			if (blob.size <= maxBytes) return best;
+		}
+		const nextWidth = Math.round(width * COMPACT_SHRINK);
+		const nextHeight = Math.round(height * COMPACT_SHRINK);
+		if (Math.max(nextWidth, nextHeight) < COMPACT_MIN_LONG_EDGE) break;
+		width = nextWidth;
+		height = nextHeight;
+	}
+	if (!best) throw new Error('encode failed');
+	return best;
+}
+
+export interface CompactImageOptions {
+	/** Whether the uploaded file's EXIF keeps the GPS tags (default true), like `prepareImage`. */
+	keepLocation?: boolean;
+	/** Override the byte budget (defaults to LIMITS.sendPhotoMaxBytes = 512 KB). */
+	maxBytes?: number;
+}
+
+/**
+ * Prepare a Send → Picture photo in compact mode, entirely on the device: fit the 1080p box
+ * (shortest side ≤ 1080 px, longest side ≤ 1920 px) and encode the JPEG at the highest quality
+ * step that stays within the byte budget (default 512 KB), then put the original EXIF back (if
+ * the EXIF block alone would push it over budget the photo is sent metadata-free — GPS and the
+ * capture date were already read from the original and travel separately). Trips never call this:
+ * they use `prepareImage`/`prepareTripImage` and keep the full-size 2560 px pipeline.
+ */
+export async function prepareCompactImage(
+	file: File,
+	opts: CompactImageOptions = {}
+): Promise<PreparedImage> {
+	const maxBytes = opts.maxBytes ?? LIMITS.sendPhotoMaxBytes;
+	const parsed = await readParsedExif(file);
+	const decoded = await decodeImageSource(file);
+	try {
+		let encoded = await encodeCompactJpeg(decoded, maxBytes);
+		let blob = await attachExifToJpeg(
+			encoded.blob,
+			encoded.width,
+			encoded.height,
+			file,
+			parsed,
+			opts.keepLocation !== false
+		);
+		// A big EXIF block can push the file over budget: re-encode with room reserved for it.
+		for (let attempt = 0; attempt < 2 && blob.size > maxBytes; attempt += 1) {
+			const exifBytes = Math.max(0, blob.size - encoded.blob.size);
+			const nextBudget = maxBytes - exifBytes - 1024;
+			if (nextBudget < 48 * 1024) break;
+			encoded = await encodeCompactJpeg(decoded, nextBudget);
+			blob = await attachExifToJpeg(
+				encoded.blob,
+				encoded.width,
+				encoded.height,
+				file,
+				parsed,
+				opts.keepLocation !== false
+			);
+		}
+		// Last resort for very large EXIF blocks: the metadata-free compact JPEG honours the limit.
+		if (blob.size > maxBytes) blob = encoded.blob;
+		return {
+			blob,
+			width: encoded.width,
+			height: encoded.height,
+			sourceWidth: decoded.width,
+			sourceHeight: decoded.height,
+			meta: { gps: parsed.gps, takenAt: parsed.takenAt, hasExif: parsed.hasExif }
+		};
+	} finally {
+		decoded.release();
+	}
 }
 
 /** Trip photos: same as `prepareImage`, plus the file-date fallback for `takenAt`. */

@@ -8,9 +8,11 @@
 		nowMs: number;
 		/** The other person's chosen accent colour. */
 		color?: string;
+		/** Render only the detail (no outer card border/shadow) — used inside the Home status widget. */
+		embedded?: boolean;
 	}
 
-	let { status, nowMs, color = 'var(--sky)' }: Props = $props();
+	let { status, nowMs, color = 'var(--sky)', embedded = false }: Props = $props();
 
 	let presence = $derived(presenceLabel(status.lastSeenAt, status.appState, nowMs));
 	let location = $derived(status.location);
@@ -18,9 +20,9 @@
 	let paused = $derived(!status.sharing.locationEnabled);
 </script>
 
-<article class="card-pop overflow-hidden">
+<article class={embedded ? '' : 'card-pop overflow-hidden'}>
 	<!-- header -->
-	<div class="flex items-start justify-between gap-3 px-5 pt-5">
+	<div class="flex items-start justify-between gap-3 {embedded ? '' : 'px-5 pt-5'}">
 		<div>
 			<h2 class="flex items-center gap-2 text-[26px] leading-none">
 				<span
@@ -47,7 +49,7 @@
 		</span>
 	</div>
 
-	<div class="px-5 pb-5 pt-4">
+	<div class="{embedded ? '' : 'px-5 pb-5 '}pt-4">
 		{#if paused}
 			<div
 				class="flex items-center gap-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] p-4"

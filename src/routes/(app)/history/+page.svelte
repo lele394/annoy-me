@@ -3,7 +3,11 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, errorMessage } from '#lib/client/api.ts';
+	import { cache } from '#lib/client/cache-manager.ts';
+	import { cacheResources } from '#lib/client/cache-resources.ts';
 	import { cachedMessages } from '#lib/client/idb.ts';
+	import { cacheHistoryPhotos } from '#lib/client/offline-cache.ts';
+	import { online } from '#lib/client/online.svelte.ts';
 	import { formatClock, formatCoords, formatDurationMs, timeAgo } from '#lib/client/format.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
@@ -68,7 +72,10 @@
 	let loading = $state(true);
 	let loadingOlder = $state(false);
 	let loadError = $state<string | null>(null);
-	let offlineMode = $state(false);
+	/** Functional offline (guards, older pages): immediate. */
+	let offline = $derived(online.offline || session.readOnly);
+	/** Visible offline notice/copy: delayed ~1 s so startup does not flash offline UI. */
+	let showOffline = $derived(online.uiOffline || session.uiOffline);
 	let view = $state<HistoryView>(initialView());
 	let selectedSeq = $state<number | null>(null);
 	let detail = $state<Message | null>(null);
@@ -141,7 +148,7 @@
 	}
 
 	async function loadTrips(initial = true) {
-		if (!navigator.onLine || session.readOnly) {
+		if (online.offline || session.readOnly) {
 			if (initial) tripsError = "You're offline — trips need a connection.";
 			tripsLoading = false;
 			return;
@@ -422,7 +429,7 @@
 
 	/** Load one more page (step tiles) from each active stream that still has older items. */
 	async function fetchOlderForActive(): Promise<void> {
-		if (offlineMode || !navigator.onLine || session.readOnly) return;
+		if (offline) return;
 		const limit = Math.max(1, timelineStep);
 		const jobs: Array<Promise<void>> = [];
 		const filter = activeLikeFilter;
@@ -508,17 +515,38 @@
 		await Promise.all(jobs);
 	}
 
-	async function load(initial = true) {
-		if (!navigator.onLine || session.readOnly) {
-			offlineMode = true;
-			photos = (await cachedMessages()).filter(
-				(message) => message.kind === 'picture' || message.kind === 'drawing' || message.kind === 'voice'
-			);
+	/**
+	 * Render cached memories immediately: the saved History snapshot (newest window) or the wider
+	 * local message cache as fallback. Returns true when something was available to show.
+	 */
+	async function hydrateFromCache(): Promise<boolean> {
+		const snapshot = await cache.get(cacheResources.historyPhotos);
+		if (snapshot && snapshot.value.photos.length > 0) {
+			photos = snapshot.value.photos.slice(0, timelineWindow);
+			hasMore = snapshot.value.hasMore;
+			return true;
+		}
+		const fallback = (await cachedMessages())
+			.filter(
+				(message) =>
+					message.kind === 'picture' || message.kind === 'drawing' || message.kind === 'voice'
+			)
+			.slice(0, timelineWindow);
+		if (fallback.length > 0) {
+			photos = fallback;
+			hasMore = false;
+			return true;
+		}
+		return false;
+	}
+
+	/** Fetch the newest server window + trips + profile, merging new items over cached ones. */
+	async function refreshFromServer(initial: boolean): Promise<void> {
+		if (offline) {
 			loading = false;
 			return;
 		}
 		try {
-			// First window: at most `timelineWindow` items (default 50) from each stream.
 			const limit = timelineWindow;
 			const [msgRes, tripRes, freshMe] = await Promise.all([
 				api.get<PhotoHistoryResponse>(`/api/v1/history/photos?limit=${limit}`),
@@ -529,22 +557,38 @@
 			]);
 			// Pick up the other person's name / accent colour (and keep our own config in sync).
 			session.setMe(freshMe);
-			photos = msgRes.photos;
-			hasMore = msgRes.hasMore;
+			// Merge fresh newest items over the cached window so older cached tiles stay until the
+			// person scrolls/fetches older; metadata (likes, read state) comes fresh from the server.
+			const merged = mergeNewestMessages(photos, msgRes.photos);
+			photos = merged.list;
+			hasMore = merged.keptOlder > 0 ? hasMore : msgRes.hasMore;
+			// Trip items are network-only (not cached): replace on initial load, refresh on sync.
 			if (tripRes) {
-				tripItems = tripRes.items;
-				tripHasMore = tripRes.hasMore;
-				tripCursor =
-					tripHasMore && tripItems.length > 0
-						? (tripRes.nextCursor ?? tripCursorFor(tripItems[tripItems.length - 1]))
-						: null;
+				if (initial) {
+					tripItems = tripRes.items;
+					tripHasMore = tripRes.hasMore;
+					tripCursor =
+						tripHasMore && tripItems.length > 0
+							? (tripRes.nextCursor ?? tripCursorFor(tripItems[tripItems.length - 1]))
+							: null;
+				} else {
+					const mergedTrips = mergeNewestTrips(tripItems, tripRes.items);
+					tripItems = mergedTrips.list;
+					tripHasMore = mergedTrips.keptOlder > 0 ? tripHasMore : tripRes.hasMore;
+					tripCursor =
+						tripHasMore && tripItems.length > 0
+							? (tripRes.nextCursor ?? tripCursorFor(tripItems[tripItems.length - 1]))
+							: null;
+				}
 			}
-			windowStart = 0;
+			if (initial) windowStart = 0;
 			nowMs = Date.now();
 			loadError = null;
+			// Save the newest window + the last N sent images locally for offline viewing.
+			void cacheHistoryPhotos(photos.slice(0, limit), hasMore, limit);
 			if (view === 'map') void ensureMapPhotos();
 		} catch (err) {
-			if (initial && photos.length === 0) {
+			if (initial && photos.length === 0 && !online.offline) {
 				loadError = errorMessage(err, "Couldn't load the picture history.");
 			}
 		} finally {
@@ -552,9 +596,22 @@
 		}
 	}
 
+	/**
+	 * Cache-first History: show the saved window immediately (no network wait), then refresh the
+	 * newest window in the background and let new/updated items appear when the response arrives.
+	 */
+	async function load(initial = true) {
+		if (initial) {
+			const hadCache = await hydrateFromCache();
+			loading = !hadCache;
+			if (hadCache) loadError = null;
+		}
+		await refreshFromServer(initial);
+	}
+
 	/** When the Map tab is opened: top up the message list to the newest 100 (like before). */
 	async function ensureMapPhotos() {
-		if (offlineMode || !navigator.onLine || session.readOnly || mapLoadingMore) return;
+		if (offline || mapLoadingMore) return;
 		if (photos.length >= 100 || !hasMore) return;
 		mapLoadingMore = true;
 		try {
@@ -573,7 +630,7 @@
 
 	/** Refresh the newest pages while visible: picks up new pictures, trip items and likes. */
 	async function sync() {
-		if (!navigator.onLine || session.readOnly || offlineMode) return;
+		if (online.offline || session.readOnly) return;
 		const anchorKey = windowStart > 0 ? (allTiles[win.start]?.key ?? null) : null;
 		const limit = timelineWindow;
 		const filter = activeLikeFilter;
@@ -583,6 +640,8 @@
 		if (includeTripItems) jobs.push(refreshTripItemsNewest(filter, limit));
 		await Promise.allSettled(jobs);
 		nowMs = Date.now();
+		// Refresh the offline snapshot + last-N image cache with the newest window.
+		if (!filter) void cacheHistoryPhotos(photos, hasMore, limit);
 		// Keep the same first visible tile in view when new items arrived above an older window.
 		if (anchorKey) {
 			const idx = allTiles.findIndex((tile) => tile.key === anchorKey);
@@ -630,7 +689,7 @@
 	async function applyLikeFilterChange(previous: LikeFilterState) {
 		const filter = activeLikeFilter;
 		if (!filter) return;
-		if (offlineMode || !navigator.onLine || session.readOnly) {
+		if (offline) {
 			filteredPhotos = filterByLikes(photos, myRole, likeFilterState);
 			filteredHasMore = false;
 			filteredTripItems = includeTripItems ? filterByLikes(tripItems, myRole, likeFilterState) : [];
@@ -690,7 +749,7 @@
 
 	/** Like / unlike a picture or drawing as the signed-in person; keeps lists + open sheet in sync. */
 	async function favoriteDetail(message: Message, favorite: boolean) {
-		if (!navigator.onLine || session.readOnly) {
+		if (online.offline || session.readOnly) {
 			toasts.show("You're offline — likes need a connection.", 'error');
 			return;
 		}
@@ -716,7 +775,7 @@
 	/** Like / unlike a trip photo or video from the timeline's trip sheet (own like only). */
 	async function favoriteTripItem(item: TripHistoryItem) {
 		if (tripFavoriting) return;
-		if (!navigator.onLine || session.readOnly) {
+		if (online.offline || session.readOnly) {
 			toasts.show("You're offline — likes need a connection.", 'error');
 			return;
 		}
@@ -856,7 +915,7 @@
 			photos = markRead(photos);
 			filteredPhotos = markRead(filteredPhotos);
 			detail = { ...photo, readAt: stamp };
-			if (!session.readOnly && !offlineMode) {
+			if (!session.readOnly && !offline) {
 				try {
 					const res = await api.post<{ unreadCount: number }>('/api/v1/messages/read', {
 						upTo: photo.seq
@@ -872,6 +931,10 @@
 	async function deleteDetail() {
 		const message = detail;
 		if (!message || deleting) return;
+		if (online.offline || session.readOnly) {
+			toasts.show("You're offline — deleting needs a connection.", 'error');
+			return;
+		}
 		const noun =
 			message.kind === 'voice'
 				? 'voice message'
@@ -887,6 +950,7 @@
 			photos = photos.filter((photo) => photo.seq !== message.seq);
 			filteredPhotos = filteredPhotos.filter((photo) => photo.seq !== message.seq);
 			if (selectedSeq === message.seq) selectedSeq = null;
+			void cacheHistoryPhotos(photos, hasMore, timelineWindow);
 			toasts.show('Deleted');
 			detail = null;
 			clampTimelineWindow();
@@ -898,12 +962,12 @@
 	}
 
 	onMount(() => {
-		const onOnline = () => {
-			offlineMode = false;
+		const onResumed = () => {
 			void sync();
 			if (view === 'trips') void loadTrips(false);
+			if (view === 'map') void ensureMapPhotos();
 		};
-		window.addEventListener('online', onOnline);
+		window.addEventListener('am:resumed', onResumed);
 		window.addEventListener('scroll', onTimelineScroll, { passive: true });
 		lastScrollY = window.scrollY;
 		const poller = createVisiblePoller(() => {
@@ -921,7 +985,7 @@
 			poller.stop();
 			clearInterval(ticker);
 			if (rafId) cancelAnimationFrame(rafId);
-			window.removeEventListener('online', onOnline);
+			window.removeEventListener('am:resumed', onResumed);
 			window.removeEventListener('scroll', onTimelineScroll);
 		};
 	});
@@ -940,12 +1004,21 @@
 			{#if view === 'trips'}
 				{trips.length} trip{trips.length === 1 ? '' : 's'}
 			{:else if view === 'timeline'}
-				{timelineCount}{activeHasMore ? '+' : ''} {timelineCount === 1 ? 'memory' : 'memories'}
+				{timelineCount}{activeHasMore && !offline ? '+' : ''} {timelineCount === 1 ? 'memory' : 'memories'}
 			{:else}
-				{photos.length}{hasMore ? '+' : ''} {photos.length === 1 ? 'memory' : 'memories'}
+				{photos.length}{hasMore && !offline ? '+' : ''} {photos.length === 1 ? 'memory' : 'memories'}
 			{/if}
 		</span>
 	</header>
+	{#if showOffline && view !== 'trips'}
+		<p
+			class="mt-3 rounded-[16px] border-2 border-[var(--hairline)] bg-[var(--butter-soft)] px-3.5 py-2.5 text-xs leading-relaxed"
+			role="status"
+		>
+			Offline — showing the memories saved on this device (with up to the newest {timelineWindow}
+			images). Trips and older memories come back when you reconnect.
+		</p>
+	{/if}
 	<!-- view switch -->
 	<div class="mt-4 grid grid-cols-3 gap-2" role="tablist" aria-label="History view">
 		<button
@@ -1292,7 +1365,7 @@
 						</div>
 					</section>
 				{/each}
-				{#if (win.end < allTiles.length || (activeHasMore && !offlineMode)) && !offlineMode}
+				{#if (win.end < allTiles.length || (activeHasMore && !offline)) && !offline}
 					<button
 						type="button"
 						class="btn btn-sm btn-block mt-5"

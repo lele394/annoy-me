@@ -1,7 +1,16 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api.ts';
+	import { formatBytes } from '#lib/client/format.ts';
+	import { isOfflineNow } from '#lib/client/offline.ts';
+	import { online } from '#lib/client/online.svelte.ts';
+	import {
+		isQueueableSendError,
+		queueSend,
+		type SendQueuePayload
+	} from '#lib/client/send-outbox.ts';
 	import { noteSent } from '#lib/client/send-state.svelte.ts';
+	import { shortQueueSummary } from '#lib/shared/offline.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { newUuid } from '#lib/client/uuid.ts';
@@ -9,6 +18,7 @@
 	import type { Message, Role } from '#lib/shared/types.ts';
 	import DrawingCanvas from '#lib/components/DrawingCanvas.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import OfflineNotice from '#lib/components/OfflineNotice.svelte';
 	import SendSuccess from '#lib/components/SendSuccess.svelte';
 	import Switch from '#lib/components/Switch.svelte';
 
@@ -36,12 +46,26 @@
 	let pendingClientId = $state<string | null>(null);
 	let uploadedMediaId = $state<string | null>(null);
 	let sent = $state(false);
+	let sentQueued = $state(false);
 	let canvasRef = $state<CanvasApi | null>(null);
 
+	let offline = $derived(online.uiOffline || session.uiOffline);
 	let busy = $derived(stage !== 'idle');
 	let trimmedCaption = $derived(caption.trim());
 	let valid = $derived(drawHasInk && trimmedCaption.length <= maxCaptionLength);
-	let sendLabel = $derived(stage === 'uploading' ? 'Uploading…' : 'Sending…');
+	let sendLabel = $derived(
+		stage === 'uploading'
+			? offline
+				? 'Queueing…'
+				: 'Uploading…'
+			: stage === 'sending'
+				? offline
+					? 'Queueing…'
+					: 'Sending…'
+				: offline
+					? 'Queue drawing'
+					: 'Send drawing'
+	);
 
 	function onDrawChange(hasInk: boolean): void {
 		drawHasInk = hasInk;
@@ -58,15 +82,68 @@
 		error = null;
 	}
 
+	function drawingQueuePayload(
+		imageBlob: Blob | null,
+		mediaId: string | null
+	): SendQueuePayload {
+		return {
+			kind: 'drawing',
+			title: 'Drawing',
+			summary: shortQueueSummary(trimmedCaption, 'Doodle'),
+			detail: imageBlob ? `PNG · ${formatBytes(imageBlob.size)}` : 'Ready to send',
+			body: trimmedCaption || undefined,
+			preview,
+			...(mediaId
+				? { mediaId }
+				: imageBlob
+					? {
+							file: imageBlob,
+							fileName: 'drawing.png',
+							fileType: 'image/png',
+							sizeBytes: imageBlob.size
+						}
+					: {})
+		};
+	}
+
+	async function queueAndFinish(clientId: string, imageBlob: Blob | null): Promise<void> {
+		if (!uploadedMediaId && !imageBlob) throw new Error('missing drawing');
+		await queueSend(clientId, drawingQueuePayload(imageBlob, uploadedMediaId));
+		stage = 'idle';
+		pendingClientId = null;
+		uploadedMediaId = null;
+		sentQueued = true;
+		noteSent('Doodle queued', true);
+		toasts.show("Queued — sends when you're back online", 'success');
+		sent = true;
+	}
+
 	async function send(): Promise<void> {
 		if (busy || !valid) return;
 		error = null;
 		if (!pendingClientId) pendingClientId = newUuid();
 		const clientId = pendingClientId;
+		if (isOfflineNow()) {
+			stage = 'uploading';
+			try {
+				const imageBlob = (await canvasRef?.exportPng()) ?? null;
+				if (!imageBlob) {
+					stage = 'idle';
+					error = 'Draw something first.';
+					return;
+				}
+				await queueAndFinish(clientId, imageBlob);
+			} catch {
+				stage = 'idle';
+				error = "Couldn't save that drawing to the queue. Try again.";
+			}
+			return;
+		}
+		let imageBlob: Blob | null = null;
 		try {
 			stage = 'uploading';
 			if (!uploadedMediaId) {
-				const imageBlob = (await canvasRef?.exportPng()) ?? null;
+				imageBlob = (await canvasRef?.exportPng()) ?? null;
 				if (!imageBlob) {
 					stage = 'idle';
 					error = 'Draw something first.';
@@ -88,10 +165,22 @@
 			await api.post<{ message: Message }>('/api/v1/messages', payload);
 			stage = 'idle';
 			pendingClientId = null;
+			uploadedMediaId = null;
+			sentQueued = false;
 			noteSent('Doodle sent');
 			toasts.show('Doodle sent ✏️', 'success');
 			sent = true;
 		} catch (err) {
+			if (isQueueableSendError(err)) {
+				try {
+					await queueAndFinish(clientId, imageBlob);
+					return;
+				} catch {
+					stage = 'idle';
+					error = "Couldn't save that drawing to the queue. Try again.";
+					return;
+				}
+			}
 			stage = 'idle';
 			error = errorMessage(err, 'Could not send that. Try again.');
 		}
@@ -99,6 +188,7 @@
 
 	function sendAnother(): void {
 		sent = false;
+		sentQueued = false;
 		caption = '';
 		preview = true;
 		error = null;
@@ -243,7 +333,11 @@
 
 	{#if sent}
 		<div class="flex min-h-0 flex-1 flex-col justify-center overflow-y-auto py-2">
-			<SendSuccess label="Doodle sent" onanother={sendAnother} />
+			<SendSuccess
+				label={sentQueued ? 'Doodle queued' : 'Doodle sent'}
+				queued={sentQueued}
+				onanother={sendAnother}
+			/>
 		</div>
 	{:else if config && !config.drawingEnabled}
 		<div class="flex min-h-0 flex-1 flex-col justify-center overflow-y-auto py-2">
@@ -256,6 +350,9 @@
 			</div>
 		</div>
 	{:else}
+		<div class="shrink-0 pb-2">
+			<OfflineNotice />
+		</div>
 		<DrawingCanvas bind:this={canvasRef} bind:bg onchange={onDrawChange} disabled={busy} />
 
 		{#if error}
@@ -291,7 +388,7 @@
 				type="submit"
 				class="btn btn-primary !min-h-[46px] shrink-0 !rounded-[16px] !px-3.5"
 				disabled={!valid || busy}
-				aria-label={busy ? sendLabel : 'Send drawing'}
+				aria-label={busy ? sendLabel : offline ? 'Queue drawing' : 'Send drawing'}
 			>
 				{#if busy}
 					<span
@@ -301,7 +398,7 @@
 				{:else}
 					<Icon name="send" size={18} />
 				{/if}
-				<span>{busy ? sendLabel : 'Send'}</span>
+				<span>{busy ? sendLabel : offline ? 'Queue' : 'Send'}</span>
 			</button>
 		</form>
 

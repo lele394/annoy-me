@@ -1,7 +1,16 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import type { Message, PhotoLocation } from '#lib/shared/types.ts';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
+	import { kvGet, kvSet } from '#lib/client/idb.ts';
+	import { isOfflineNow } from '#lib/client/offline.ts';
+	import { online } from '#lib/client/online.svelte.ts';
+	import {
+		isQueueableSendError,
+		queueSend,
+		type SendQueuePayload
+	} from '#lib/client/send-outbox.ts';
+	import { shortQueueSummary } from '#lib/shared/offline.ts';
 	import {
 		duplicateHeadline,
 		duplicateUploaderNames,
@@ -9,11 +18,12 @@
 		parseDuplicateDetails
 	} from '#lib/shared/duplicates.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
-	import { formatCoords, formatDateTime } from '#lib/client/format.ts';
+	import { formatBytes, formatCoords, formatDateTime } from '#lib/client/format.ts';
 	import {
 		createVideoPoster,
 		currentDeviceLocation,
 		isVideoFile,
+		prepareCompactImage,
 		prepareImage
 	} from '#lib/client/images.ts';
 	import { noteSent } from '#lib/client/send-state.svelte.ts';
@@ -45,6 +55,21 @@
 	let exifTakenAt = $state<number | null>(null);
 	/** Picture location toggle: on = keep/attach location, off = strip all location data (photos only). */
 	let keepLocation = $state(true);
+	/**
+	 * On-device compression for Send photos (photos only, remembered on this device): on = resize to
+	 * the 1080p box and re-encode to ≤ 512 KB before upload; off = full-size 2560 px pipeline.
+	 * Trips never use this switch and always upload the full-size photo.
+	 */
+	let compressPhoto = $state(true);
+	let compressTouched = false;
+	const COMPRESS_PREF_KEY = 'sendPhotoCompress';
+	/** What the compact encoder produced for the chosen photo (shown next to the switch). */
+	let preparedInfo = $state<{
+		width: number;
+		height: number;
+		bytes: number;
+		originalBytes: number;
+	} | null>(null);
 
 	let stage = $state<'idle' | 'preparing' | 'locating' | 'uploading' | 'sending'>('idle');
 	let error = $state<string | null>(null);
@@ -53,6 +78,9 @@
 	/** Inline card shown when the chosen picture was already uploaded (by either person). */
 	let duplicate = $state<{ headline: string; sentence: string } | null>(null);
 	let sentLabel = $state<string | null>(null);
+	let sentQueued = $state(false);
+
+	let offline = $derived(online.uiOffline || session.uiOffline);
 
 	let fileInput = $state<HTMLInputElement | undefined>(undefined);
 	let cameraInput = $state<HTMLInputElement | undefined>(undefined);
@@ -76,18 +104,26 @@
 
 	let sendLabel = $derived(
 		stage === 'uploading'
-			? 'Uploading…'
+			? offline
+				? 'Queueing…'
+				: 'Uploading…'
 			: stage === 'sending'
-				? 'Sending…'
+				? offline
+					? 'Queueing…'
+					: 'Sending…'
 				: stage === 'locating'
 					? 'Finding location…'
 					: preparing
 						? selectedIsVideo
 							? 'Preparing video…'
 							: 'Preparing photo…'
-						: selectedIsVideo
-							? 'Send video'
-							: 'Send picture'
+						: offline
+							? selectedIsVideo
+								? 'Queue video'
+								: 'Queue picture'
+							: selectedIsVideo
+								? 'Send video'
+								: 'Send picture'
 	);
 
 	/** Human-readable explanation of what the location toggle will do for the chosen photo. */
@@ -129,6 +165,30 @@
 		}
 	}
 
+	function toggleCompress(next: boolean): void {
+		compressPhoto = next;
+		compressTouched = true;
+		void kvSet(COMPRESS_PREF_KEY, next);
+		pendingClientId = null;
+		error = null;
+		// Re-prepare the chosen photo with the new size/quality setting.
+		if (selectedFile && !selectedIsVideo) {
+			const token = ++fileToken;
+			preparing = true;
+			stage = 'preparing';
+			void prepareChosen(selectedFile, token, false);
+		}
+	}
+
+	/** What the "Compress photo for sending" switch will do / just did. */
+	let compressHint = $derived.by(() => {
+		if (!compressPhoto) return 'Sending the full size (up to 2560 px). Trip photos are never compressed.';
+		if (preparedInfo && !preparing) {
+			return `Ready: ${preparedInfo.width}×${preparedInfo.height} · ${formatBytes(preparedInfo.bytes)} (from ${formatBytes(preparedInfo.originalBytes)}) — resized on this phone.`;
+		}
+		return 'Resized on this phone to fit 1080p and 512 KB max before upload. Trip photos are never compressed.';
+	});
+
 	let fileToken = 0;
 
 	/**
@@ -148,16 +208,29 @@
 				if (token !== fileToken) return;
 				videoPoster = poster.blob;
 				preparedBlob = null;
+				preparedInfo = null;
 				exifGps = null;
 				exifTakenAt = null;
 				uploadedMediaId = null;
 			} else {
-				const prepared = await prepareImage(file, {
-					maxBytes: config?.maxUploadBytes ?? LIMITS.maxUploadBytes,
-					keepLocation
-				});
+				// Send photos default to the compact on-device pipeline (1080p box, ≤ 512 KB); with
+				// the switch off they take the full-size 2560 px path (same as trip photos).
+				const prepared = compressPhoto
+					? await prepareCompactImage(file, { keepLocation })
+					: await prepareImage(file, {
+							maxBytes: config?.maxUploadBytes ?? LIMITS.maxUploadBytes,
+							keepLocation
+						});
 				if (token !== fileToken) return;
 				preparedBlob = prepared.blob;
+				preparedInfo = compressPhoto
+					? {
+							width: prepared.width,
+							height: prepared.height,
+							bytes: prepared.blob.size,
+							originalBytes: file.size
+						}
+					: null;
 				videoPoster = null;
 				exifGps = prepared.meta.gps;
 				exifTakenAt = prepared.meta.takenAt;
@@ -175,6 +248,7 @@
 				} else {
 					error = "Couldn't read that image — try another one.";
 					preparedBlob = null;
+					preparedInfo = null;
 					exifGps = null;
 					exifTakenAt = null;
 				}
@@ -200,6 +274,7 @@
 		selectedFile = file;
 		selectedIsVideo = video;
 		preparedBlob = null;
+		preparedInfo = null;
 		videoPoster = null;
 		exifGps = null;
 		exifTakenAt = null;
@@ -216,6 +291,7 @@
 		selectedFile = null;
 		selectedIsVideo = false;
 		preparedBlob = null;
+		preparedInfo = null;
 		videoPoster = null;
 		exifGps = null;
 		exifTakenAt = null;
@@ -231,6 +307,7 @@
 		error = null;
 		duplicate = null;
 		pendingClientId = null;
+		sentQueued = false;
 		resetDraft();
 		noteSent(label);
 		toasts.show(sentVideo ? 'Video sent 🎥' : 'Picture sent 📸', 'success');
@@ -239,10 +316,94 @@
 
 	function sendAnother(): void {
 		sentLabel = null;
+		sentQueued = false;
 		error = null;
 		duplicate = null;
 		pendingClientId = null;
 	}
+
+	/** Everything needed to send this prepared photo/video later (or now, after a network drop). */
+	function pictureQueuePayload(
+		photoLocation: PhotoLocation | null,
+		mediaId: string | null
+	): SendQueuePayload {
+		const video = selectedIsVideo;
+		const title = video ? 'Video' : 'Photo';
+		const detail = video
+			? selectedFile
+				? `Video · ${formatBytes(selectedFile.size)}`
+				: 'Video'
+			: preparedInfo
+				? `${preparedInfo.width}×${preparedInfo.height} · ${formatBytes(preparedInfo.bytes)}`
+				: preparedBlob
+					? formatBytes(preparedBlob.size)
+					: 'Ready to send';
+		const base = {
+			kind: 'picture' as const,
+			title,
+			summary: shortQueueSummary(trimmedCaption, title),
+			detail,
+			body: trimmedCaption || undefined,
+			preview: picturePreview,
+			location: photoLocation ? { ...photoLocation } : null
+		};
+		if (mediaId) return { ...base, mediaId };
+		if (video) {
+			return {
+				...base,
+				isVideo: true,
+				...(selectedFile
+					? {
+							file: selectedFile,
+							fileName: selectedFile.name || 'video.mp4',
+							fileType: selectedFile.type || 'video/mp4',
+							sizeBytes: selectedFile.size
+						}
+					: {}),
+				poster: videoPoster,
+				posterName: 'poster.jpg'
+			};
+		}
+		return {
+			...base,
+			isVideo: false,
+			...(preparedBlob
+				? {
+						file: preparedBlob,
+						fileName: 'upload.jpg',
+						fileType: 'image/jpeg',
+						sizeBytes: preparedBlob.size,
+						preset: compressPhoto ? ('compact' as const) : null
+					}
+				: {})
+		};
+	}
+
+	/** Prepare local photo/video bytes → queue them; used offline and when an online send drops. */
+	async function queueAndFinish(
+		clientId: string,
+		photoLocation: PhotoLocation | null
+	): Promise<void> {
+		await queueSend(clientId, pictureQueuePayload(photoLocation, uploadedMediaId));
+		const label = selectedIsVideo ? 'Video queued' : 'Picture queued';
+		stage = 'idle';
+		error = null;
+		duplicate = null;
+		pendingClientId = null;
+		uploadedMediaId = null;
+		sentQueued = true;
+		sentLabel = label;
+		resetDraft();
+		noteSent(label, true);
+		toasts.show("Queued — sends when you're back online", 'success');
+	}
+
+	onMount(() => {
+		// Remember the compression choice on this device (default ON).
+		void kvGet<boolean>(COMPRESS_PREF_KEY).then((stored) => {
+			if (!compressTouched && typeof stored === 'boolean') compressPhoto = stored;
+		});
+	});
 
 	onDestroy(() => {
 		fileToken += 1;
@@ -255,33 +416,45 @@
 		duplicate = null;
 		if (!pendingClientId) pendingClientId = newUuid();
 		const clientId = pendingClientId;
-		try {
-			// Photo location: EXIF GPS first, then the device's current location (if the toggle is
-			// on). Videos have no GPS tags, so they are always sent without a location.
-			let photoLocation: PhotoLocation | null = null;
-			if (!selectedIsVideo && keepLocation) {
-				if (exifGps) {
-					photoLocation = { lat: exifGps.lat, lon: exifGps.lon, accuracyM: null, source: 'exif' };
-				} else {
-					stage = 'locating';
-					photoLocation = await currentDeviceLocation();
-					if (!photoLocation) {
-						toasts.show("Couldn't get your location — sending the photo without it.", 'default');
-					}
+		// Photo location: EXIF GPS first, then the device's current location (if the toggle is on).
+		// Videos have no GPS tags, so they are always sent without a location. Resolve it while
+		// queueing too so the queued photo carries the same location it would have sent online.
+		let photoLocation: PhotoLocation | null = null;
+		if (!selectedIsVideo && keepLocation) {
+			if (exifGps) {
+				photoLocation = { lat: exifGps.lat, lon: exifGps.lon, accuracyM: null, source: 'exif' };
+			} else {
+				stage = 'locating';
+				photoLocation = await currentDeviceLocation();
+				if (!photoLocation) {
+					toasts.show("Couldn't get your location — sending the photo without it.", 'default');
 				}
 			}
-			stage = 'uploading';
-			if (selectedIsVideo) {
-				if (!selectedFile || !videoPoster) {
-					stage = 'idle';
-					error = 'Pick a video first.';
-					return;
-				}
-			} else if (!preparedBlob) {
+		}
+		// Validate the prepared draft before touching the network or the queue.
+		if (selectedIsVideo) {
+			if (!selectedFile || !videoPoster) {
 				stage = 'idle';
-				error = 'Pick a photo or video first.';
+				error = 'Pick a video first.';
 				return;
 			}
+		} else if (!preparedBlob) {
+			stage = 'idle';
+			error = 'Pick a photo or video first.';
+			return;
+		}
+		if (isOfflineNow()) {
+			stage = 'uploading';
+			try {
+				await queueAndFinish(clientId, photoLocation);
+			} catch {
+				stage = 'idle';
+				error = "Couldn't save that to the send queue. Try again.";
+			}
+			return;
+		}
+		try {
+			stage = 'uploading';
 			if (!uploadedMediaId) {
 				const form = new FormData();
 				if (selectedIsVideo && selectedFile && videoPoster) {
@@ -295,6 +468,8 @@
 					form.append('poster', new File([videoPoster], 'poster.jpg', { type: 'image/jpeg' }));
 				} else if (preparedBlob) {
 					form.append('file', new File([preparedBlob], 'upload.jpg', { type: 'image/jpeg' }));
+					// Tell the server to keep the stored master compact too (1080p box, ≤ 512 KB).
+					if (compressPhoto) form.append('preset', 'compact');
 				}
 				const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
 				uploadedMediaId = uploaded.media.id;
@@ -311,9 +486,9 @@
 			await api.post<{ message: Message }>('/api/v1/messages', payload);
 			finish();
 		} catch (err) {
-			stage = 'idle';
 			if (err instanceof ApiError && err.code === 'duplicate_media') {
 				// Already uploaded (by either person): the server skipped it — show who uploaded it.
+				stage = 'idle';
 				const details = parseDuplicateDetails(err.details);
 				const names = details
 					? duplicateUploaderNames(details, session.me?.user.role ?? 'owner')
@@ -326,13 +501,24 @@
 				};
 				return;
 			}
+			if (isQueueableSendError(err)) {
+				try {
+					await queueAndFinish(clientId, photoLocation);
+					return;
+				} catch {
+					stage = 'idle';
+					error = "Couldn't save that to the send queue. Try again.";
+					return;
+				}
+			}
+			stage = 'idle';
 			error = errorMessage(err, 'Could not send that. Try again.');
 		}
 	}
 </script>
 
 {#if sentLabel}
-	<SendSuccess label={sentLabel} onanother={sendAnother} />
+	<SendSuccess label={sentLabel} queued={sentQueued} onanother={sendAnother} />
 {:else}
 	<div class="mt-4">
 		<!-- Library picker: photos and videos. Separate capture inputs so phones offer the camera
@@ -507,6 +693,23 @@
 					checked={keepLocation}
 					onchange={toggleLocation}
 					label="Save location with this photo"
+					tone="sky"
+					disabled={busy}
+				/>
+			</div>
+			<div
+				class="mt-3 flex items-start justify-between gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3.5 py-3"
+			>
+				<div class="min-w-0">
+					<p class="font-display text-[15px] leading-tight">Compress photo for sending</p>
+					<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]" aria-live="polite">
+						{compressHint}
+					</p>
+				</div>
+				<Switch
+					checked={compressPhoto}
+					onchange={toggleCompress}
+					label="Compress photo for sending"
 					tone="sky"
 					disabled={busy}
 				/>

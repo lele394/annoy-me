@@ -449,10 +449,13 @@ export interface FirstAccountResponse {
  */
 export interface StorageUsage {
 	totalBytes: number;
+	/** Regular uploads (`DATA_DIR/uploads`) + trip folders (`DATA_DIR/trips`). */
 	uploadsBytes: number;
 	spicyBytes: number;
 	/** Temporary encrypted Chat relay blobs (`DATA_DIR/chat`). */
 	chatBytes: number;
+	/** Per-person sticker images (`DATA_DIR/stickers`). */
+	stickersBytes: number;
 	cacheBytes: number;
 	databaseBytes: number;
 	otherBytes: number;
@@ -462,6 +465,34 @@ export interface StorageUsage {
 export interface StorageUsageResponse {
 	usage: StorageUsage;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Stickers: static images stored on the server per person (not shared between users), cached on
+// every device of that person. `url` is the authenticated image endpoint (`/api/v1/stickers/<id>`).
+// ---------------------------------------------------------------------------------------------
+
+export interface Sticker {
+	id: string;
+	width: number;
+	height: number;
+	mime: string;
+	sizeBytes: number;
+	createdAt: string;
+	lastUsedAt: string;
+	/** Set while the sticker is pinned (favorite): pinned stickers sort above the recent ones. */
+	pinnedAt: string | null;
+	url: string;
+}
+
+export interface StickerListResponse {
+	stickers: Sticker[];
+}
+
+export interface StickerResponse {
+	sticker: Sticker;
+}
+
+export type StickerAction = 'use' | 'pin' | 'unpin';
 
 // ---------------------------------------------------------------------------------------------
 // Chat relay (E2E encrypted; history lives on the devices). These shapes are only envelope

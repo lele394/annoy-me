@@ -135,6 +135,17 @@ export const ChatPresenceSchema = z.object({
 	active: z.boolean()
 });
 
+/**
+ * Ephemeral encrypted Chat typing signal (AES-GCM ciphertext under the Chat key, base64). Never
+ * stored in envelopes or queued for push; the server relays it live and forgets it within seconds.
+ */
+export const ChatTypingSendSchema = z.object({
+	ciphertext: z.string().refine(
+		(value) => value.length >= 40 && isValidBase64Within(value, LIMITS.chatTypingMaxCipherBytes),
+		`ciphertext must be base64 of at most ${LIMITS.chatTypingMaxCipherBytes} bytes.`
+	)
+});
+
 /** Acknowledge that this device has stored (and decrypted) the listed envelopes. */
 export const ChatAckSchema = z.object({
 	ids: z.array(z.string().regex(CHAT_ID_RE)).min(1).max(200)
@@ -283,6 +294,11 @@ export const MessagesQuerySchema = z.object({
 
 export const ReadSchema = z.object({
 	upTo: z.number().int().min(0)
+});
+
+/** Sticker actions: `use` bumps latest-use order; `pin` / `unpin` toggle the favorite pin. */
+export const StickerPatchSchema = z.object({
+	action: z.enum(['use', 'pin', 'unpin'])
 });
 
 export const SharingPatchSchema = z
