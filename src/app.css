@@ -673,6 +673,13 @@
 	.chat-list::-webkit-scrollbar {
 		display: none;
 	}
+	/* Long-press on a bubble opens the Edit/Delete sheet on our own messages: suppress native text
+	   selection / iOS callout menus while holding so the press is not stolen by the OS. */
+	.chat-bubble {
+		-webkit-user-select: none;
+		user-select: none;
+		-webkit-touch-callout: none;
+	}
 
 	/* Mobile keyboard open on Chat: hide the dock and drop the shell's bottom padding. The shell
 	   itself already tracks the visible viewport (--chat-vv-height/--chat-vv-top), so the composer
@@ -723,9 +730,11 @@
 		background: var(--paper);
 		overscroll-behavior: contain;
 	}
-	/* The fixed studio shell is a stacking context; lift it above the dock while any Sheet (e.g. the
-	   custom colour picker) is open so the sheet backdrop and panel are never covered by the dock. */
-	html.sheet-open .draw-page {
+	/* The fixed Draw/Chat shells are stacking contexts; lift them above the dock while any Sheet is
+	   open (Draw's custom colour picker, Chat's long-press edit/delete dialog) so the sheet backdrop
+	   and panel are never covered by the dock. */
+	html.sheet-open .draw-page,
+	html.sheet-open .chat-page {
 		z-index: 80;
 	}
 	/* Mobile keyboard open while typing a caption: hide the dock, drop the dock padding and tuck

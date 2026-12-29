@@ -21,8 +21,10 @@
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import {
+		CHAT_DELETED_TEXT,
 		CHAT_NOTIFY_TAG,
 		CHAT_REACTIONS,
+		applyChatMutation,
 		buildChatNotifyLine,
 		buildChatReplyRef,
 		chatLocalBlobKeys,
@@ -30,6 +32,8 @@
 		chatReplyFallback,
 		normalizeChatAudioMime,
 		parseChatPayload,
+		type ChatDeletePayload,
+		type ChatEditPayload,
 		type ChatLocalMedia,
 		type ChatLocalMessage,
 		type ChatMessageStatus,
@@ -53,6 +57,7 @@
 	import Icon from './Icon.svelte';
 	import MediaViewer from './MediaViewer.svelte';
 	import Pip from './Pip.svelte';
+	import Sheet from './Sheet.svelte';
 
 	// E2E Chat panel: messages are encrypted/decrypted on this device with the dedicated Chat key
 	// (derived one-way from the E2E vault CEK, stored locally and auto-unlocked until manually
@@ -111,6 +116,9 @@
 	/** Swipe-right-to-reply: drag distance that engages reply, and the maximum bubble offset. */
 	const SWIPE_REPLY_THRESHOLD = 56;
 	const SWIPE_REPLY_MAX = 84;
+	/** Own-message long-press: opens the edit/delete sheet after this hold (movement cancels it). */
+	const LONG_PRESS_MS = 520;
+	const LONG_PRESS_MOVE_PX = 10;
 
 	let me = $derived(session.me);
 	let myRole = $derived<Role>(me?.user.role ?? 'owner');
@@ -153,8 +161,40 @@
 		startX: number;
 		startY: number;
 		swiping: boolean;
+		/** Pending own-message long-press timer (null when not scheduled / already fired). */
+		longPressTimer: number | null;
+		/** True once the long press opened the action sheet; the release must not react/reply. */
+		longPressFired: boolean;
+		/** Pressed on a button inside the bubble (photo/album tile): only long-press, never swipe. */
+		noSwipe: boolean;
 	}
 	let swipeGesture: SwipeGesture | null = null;
+	/** While in the future, swallow the click a long-press would otherwise trigger (e.g. open a photo). */
+	let suppressBubbleClickUntil = 0;
+
+	// ---- own-message action sheet (long-press / right-click → Edit / Delete) -------------------
+	type MessageDialogMode = 'actions' | 'edit';
+	interface MessageDialogState {
+		id: string;
+		mode: MessageDialogMode;
+	}
+	let messageDialog = $state<MessageDialogState | null>(null);
+	let dialogEditText = $state('');
+	let dialogBusy = $state<'edit' | 'delete' | null>(null);
+	let dialogError = $state<string | null>(null);
+	let dialogInputEl = $state<HTMLTextAreaElement | undefined>(undefined);
+	let dialogMessage = $derived(
+		messageDialog ? (messages.find((m) => m.id === messageDialog?.id) ?? null) : null
+	);
+	let dialogTitle = $derived(messageDialog?.mode === 'edit' ? 'Edit message' : 'Message');
+	let dialogCanSave = $derived.by(() => {
+		const target = dialogMessage;
+		if (!target || target.deletedAt !== undefined || dialogBusy !== null) return false;
+		const text = dialogEditText.trim();
+		if (text === target.text) return false;
+		if (!text && !target.media) return false;
+		return true;
+	});
 
 	let listEl = $state<HTMLDivElement | undefined>(undefined);
 	let contentEl = $state<HTMLDivElement | undefined>(undefined);
@@ -611,6 +651,9 @@
 		if (!key) return;
 		syncing = true;
 		let failed = false;
+		// Message envelopes whose processing failed in this pass: an edit/delete for one of them
+		// stays unacknowledged so it is retried once the original message lands.
+		const failedMessageIds = new Set<string>();
 		try {
 			for (let round = 0; round < 5; round += 1) {
 				if (disposed || !spicy.chatReady) return;
@@ -620,11 +663,13 @@
 				const ackIds: string[] = [];
 				let added = 0;
 				for (const env of res.envelopes) {
+					let envelopeTargetId: string | null = null;
 					try {
 						const plain = await decryptString(key, base64ToBytes(env.ciphertext));
 						const payload = parseChatPayload(JSON.parse(plain));
 						if (!payload) throw new Error('unsupported payload');
 						if (payload.type === 'message') {
+							envelopeTargetId = payload.id;
 							if (payload.id !== env.id) throw new Error('id mismatch');
 							const existing = await chatGetMessage(env.id);
 							if (existing) {
@@ -670,8 +715,9 @@
 							ackIds.push(env.id);
 						} else if (payload.type === 'reaction') {
 							// Reaction (emoji or null) by the envelope's sender on an existing local message.
+							// Tombstoned messages keep no reactions, so late reactions are acknowledged + dropped.
 							const target = await chatGetMessage(payload.targetId);
-							if (target) {
+							if (target && target.deletedAt === undefined) {
 								if (target.reactions[env.sender] !== payload.emoji) {
 									const updated: ChatLocalMessage = {
 										...target,
@@ -686,6 +732,42 @@
 								}
 							}
 							ackIds.push(env.id);
+						} else if (payload.type === 'edit' || payload.type === 'delete') {
+							// Sender-only mutation for a local message: edit text/caption or soft-delete
+							// (tombstone). Only the original sender's devices may change it.
+							const target = await chatGetMessage(payload.targetId);
+							if (!target) {
+								// Unknown message on this device (e.g. linked after the original envelope was
+								// cleaned up): acknowledge + ignore. But if its message envelope failed earlier in
+								// this same pass, retry so the edit/delete is not lost to ordering.
+								if (failedMessageIds.has(payload.targetId)) throw new Error('original message pending');
+								ackIds.push(env.id);
+							} else if (target.sender !== env.sender) {
+								ackIds.push(env.id);
+							} else {
+								const result = applyChatMutation(target, payload, env.id);
+								if (result.changed) {
+									const updated = result.message;
+									await chatPutMessage(updated);
+									if (payload.type === 'delete') {
+										await removeMessageMedia(target);
+										if (!disposed) {
+											if (viewer?.items.some((item) => item.id === target.id)) closeViewer();
+											if (replyTarget?.id === target.id) replyTarget = null;
+											if (reactingId === target.id) reactingId = null;
+										}
+									}
+									if (!disposed) {
+										messages = messages.map((m) => (m.id === updated.id ? updated : m));
+										if (messageDialog?.id === updated.id && updated.deletedAt !== undefined) {
+											messageDialog = null;
+											dialogEditText = '';
+											dialogError = null;
+										}
+									}
+								}
+								ackIds.push(env.id);
+							}
 						} else {
 							// Encrypted read receipt: mark our own messages as read on this device.
 							for (const targetId of payload.targetIds) {
@@ -695,6 +777,7 @@
 						}
 					} catch {
 						failed = true;
+						if (envelopeTargetId) failedMessageIds.add(envelopeTargetId);
 						// Leave this envelope unacknowledged so it is retried on the next poll.
 					}
 				}
@@ -1430,7 +1513,9 @@
 	let lastHeartTrigger: { id: string; at: number } = { id: '', at: 0 };
 
 	function toggleReactionPicker(id: string): void {
-		if (sendingReactionId) return;
+		if (sendingReactionId || messageDialog !== null) return;
+		const current = messages.find((m) => m.id === id);
+		if (!current || current.deletedAt !== undefined) return;
 		reactingId = reactingId === id ? null : id;
 	}
 
@@ -1446,6 +1531,18 @@
 	function onBubblePointerUp(event: PointerEvent, message: ChatLocalMessage): void {
 		const g = swipeGesture;
 		if (g && g.id === message.id && g.pointerId === event.pointerId) {
+			clearLongPressTimer(g);
+			if (g.longPressFired) {
+				swipeGesture = null;
+				swipeView = null;
+				lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
+				return;
+			}
+			if (g.noSwipe) {
+				// Pressed on a button inside the bubble: let its normal click/double-tap behavior run.
+				swipeGesture = null;
+				return;
+			}
 			if (g.swiping) {
 				swipeGesture = null;
 				const offset = swipeOffset(message.id);
@@ -1457,6 +1554,7 @@
 			// A simple tap/click without a horizontal drag: clear the gesture and continue.
 			swipeGesture = null;
 		}
+		if (message.deletedAt !== undefined || messageDialog !== null) return;
 		if (event.pointerType !== 'touch' || !event.isPrimary) return;
 		if (isInteractiveTarget(event.target)) return;
 		const now = performance.now();
@@ -1474,11 +1572,12 @@
 
 	/** Desktop double-click on a bubble → ❤️ reaction. */
 	function onBubbleDoubleClick(event: MouseEvent, message: ChatLocalMessage): void {
-		if (isInteractiveTarget(event.target)) return;
+		if (message.deletedAt !== undefined || messageDialog !== null || isInteractiveTarget(event.target)) return;
 		reactWithHeart(message);
 	}
 
 	function reactWithHeart(message: ChatLocalMessage): void {
+		if (message.deletedAt !== undefined || messageDialog !== null) return;
 		const now = performance.now();
 		// A touch double-tap can also emit a synthetic dblclick; trigger only once per gesture.
 		if (lastHeartTrigger.id === message.id && now - lastHeartTrigger.at < 600) return;
@@ -1491,19 +1590,20 @@
 		if (sendingReactionId) return;
 		// Look up the latest in-memory copy — the event's message may predate an optimistic update.
 		const current = messages.find((m) => m.id === messageId);
-		if (!current) return;
+		if (!current || current.deletedAt !== undefined) return;
 		const previous = current.reactions[myRole] ?? null;
 		if (previous === HEART_REACTION) return; // already hearted; removing is done from the picker
 		await setReaction(current, HEART_REACTION);
 	}
 
 	async function toggleReaction(message: ChatLocalMessage, emoji: string): Promise<void> {
+		if (message.deletedAt !== undefined) return;
 		const previous = message.reactions[myRole] ?? null;
 		await setReaction(message, previous === emoji ? null : emoji);
 	}
 
 	async function setReaction(message: ChatLocalMessage, next: string | null): Promise<void> {
-		if (sendingReactionId) return;
+		if (sendingReactionId || message.deletedAt !== undefined) return;
 		const key = spicy.chatKey;
 		if (!key) return;
 		if (navigator.onLine === false) {
@@ -1555,6 +1655,219 @@
 		}
 	}
 
+	// ---- edit + soft delete (long-press own message) ----------------------------------------
+
+	/** Remove the decrypted media blobs + object URLs belonging to a deleted message. */
+	async function removeMessageMedia(message: ChatLocalMessage): Promise<void> {
+		if (!message.media) return;
+		const keys = chatLocalBlobKeys(message.id);
+		if (!disposed) revokeMessageMedia(message.id);
+		await Promise.all([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
+	}
+
+	function focusDialogInput(): void {
+		void tick().then(() => {
+			if (disposed || !dialogInputEl || messageDialog?.mode !== 'edit') return;
+			dialogInputEl.focus({ preventScroll: true });
+			const end = dialogInputEl.value.length;
+			try {
+				dialogInputEl.setSelectionRange(end, end);
+			} catch {
+				// ignore
+			}
+		});
+	}
+
+	/** Long-press / right-click on one of our own bubbles opens the Edit / Delete sheet. */
+	function openMessageDialog(message: ChatLocalMessage, mode: MessageDialogMode = 'actions'): void {
+		if (
+			message.sender !== myRole ||
+			message.deletedAt !== undefined ||
+			message.status === 'sending' ||
+			dialogBusy !== null
+		) {
+			return;
+		}
+		if (messageDialog?.id === message.id) return;
+		reactingId = null;
+		attachMenuOpen = false;
+		dialogError = null;
+		dialogEditText = '';
+		messageDialog = { id: message.id, mode };
+	}
+
+	function openEditDialog(target: ChatLocalMessage): void {
+		if (dialogBusy !== null || target.sender !== myRole || target.deletedAt !== undefined) return;
+		dialogError = null;
+		dialogEditText = target.text;
+		messageDialog = { id: target.id, mode: 'edit' };
+		focusDialogInput();
+	}
+
+	function backToMessageActions(): void {
+		if (dialogBusy !== null || !messageDialog) return;
+		dialogError = null;
+		messageDialog = { id: messageDialog.id, mode: 'actions' };
+	}
+
+	function closeMessageDialog(): void {
+		if (dialogBusy !== null) return;
+		messageDialog = null;
+		dialogEditText = '';
+		dialogError = null;
+	}
+
+	function onDialogEditKeydown(event: KeyboardEvent): void {
+		if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+			event.preventDefault();
+			void saveMessageEdit();
+		}
+	}
+
+	/** Save an edit locally first (optimistic), then relay it encrypted to the other devices. */
+	async function saveMessageEdit(): Promise<void> {
+		const dialog = messageDialog;
+		const target = dialogMessage;
+		if (!dialog || dialog.mode !== 'edit' || !target || dialogBusy !== null) return;
+		const key = spicy.chatKey;
+		if (!key) {
+			dialogError = 'Unlock Chat to edit messages.';
+			return;
+		}
+		if (target.sender !== myRole || target.deletedAt !== undefined) {
+			dialogError = 'This message can no longer be edited.';
+			return;
+		}
+		const text = dialogEditText.trim();
+		if (!text && !target.media) {
+			dialogError = "A message can't be empty.";
+			return;
+		}
+		if (text === target.text) return;
+		if (navigator.onLine === false) {
+			dialogError = "You're offline — edits need a connection.";
+			return;
+		}
+		const before = $state.snapshot(target) as ChatLocalMessage;
+		const envelopeId = crypto.randomUUID();
+		const payload: ChatEditPayload = {
+			v: 1,
+			type: 'edit',
+			targetId: target.id,
+			text,
+			createdAt: Date.now()
+		};
+		const applied = applyChatMutation(before, payload, envelopeId);
+		if (!applied.changed) {
+			dialogError = "Couldn't apply that edit.";
+			return;
+		}
+		const optimistic = applied.message;
+		dialogBusy = 'edit';
+		dialogError = null;
+		messages = messages.map((m) => (m.id === target.id ? optimistic : m));
+		try {
+			await chatPutMessage(optimistic);
+			const cipher = await encryptString(key, JSON.stringify(payload));
+			await api.post('/api/v1/chat/envelopes', {
+				id: envelopeId,
+				ciphertext: bytesToBase64(cipher),
+				blobIds: []
+			});
+			messageDialog = null;
+			dialogEditText = '';
+		} catch (err) {
+			// Roll back only if no newer mutation replaced our optimistic copy while the relay call ran.
+			const current = (await chatGetMessage(target.id)) ?? optimistic;
+			const stillOurs =
+				current.deletedAt === undefined &&
+				current.editedAt === optimistic.editedAt &&
+				current.editId === optimistic.editId;
+			if (stillOurs) {
+				const reverted: ChatLocalMessage = {
+					...current,
+					text: before.text,
+					editedAt: before.editedAt,
+					editId: before.editId
+				};
+				await chatPutMessage(reverted).catch(() => {});
+				if (!disposed) messages = messages.map((m) => (m.id === target.id ? reverted : m));
+			}
+			dialogError = errorMessage(err, "Couldn't send that edit.");
+		} finally {
+			dialogBusy = null;
+		}
+	}
+
+	/** Soft-delete locally (tombstone), relay the encrypted delete, then drop local media blobs. */
+	async function deleteMessageWithDialog(): Promise<void> {
+		const target = dialogMessage;
+		if (!messageDialog || !target || dialogBusy !== null) return;
+		const key = spicy.chatKey;
+		if (!key) {
+			dialogError = 'Unlock Chat to delete messages.';
+			return;
+		}
+		if (target.sender !== myRole || target.deletedAt !== undefined) {
+			dialogError = 'This message can no longer be deleted.';
+			return;
+		}
+		if (navigator.onLine === false) {
+			dialogError = "You're offline — deletions need a connection.";
+			return;
+		}
+		const before = $state.snapshot(target) as ChatLocalMessage;
+		const envelopeId = crypto.randomUUID();
+		const payload: ChatDeletePayload = {
+			v: 1,
+			type: 'delete',
+			targetId: target.id,
+			createdAt: Date.now()
+		};
+		const applied = applyChatMutation(before, payload, envelopeId);
+		if (!applied.changed) {
+			dialogError = "Couldn't delete that message.";
+			return;
+		}
+		const optimistic = applied.message;
+		dialogBusy = 'delete';
+		dialogError = null;
+		messages = messages.map((m) => (m.id === target.id ? optimistic : m));
+		try {
+			await chatPutMessage(optimistic);
+			const cipher = await encryptString(key, JSON.stringify(payload));
+			await api.post('/api/v1/chat/envelopes', {
+				id: envelopeId,
+				ciphertext: bytesToBase64(cipher),
+				blobIds: []
+			});
+			if (replyTarget?.id === target.id) replyTarget = null;
+			if (reactingId === target.id) reactingId = null;
+			messageDialog = null;
+			dialogEditText = '';
+			await removeMessageMedia(before);
+		} catch (err) {
+			// Keep media blobs until the relay accepted the delete, so a failed delete can roll back.
+			const current = (await chatGetMessage(target.id)) ?? optimistic;
+			const stillOurs = current.deletedAt === optimistic.deletedAt;
+			if (stillOurs) {
+				const reverted: ChatLocalMessage = {
+					...before,
+					status: current.status ?? before.status,
+					readReceiptSent: current.readReceiptSent ?? before.readReceiptSent
+				};
+				await chatPutMessage(reverted).catch(() => {});
+				if (!disposed) {
+					messages = messages.map((m) => (m.id === target.id ? reverted : m));
+					ensureMediaLoaded([reverted]);
+				}
+			}
+			dialogError = errorMessage(err, "Couldn't delete that message.");
+		} finally {
+			dialogBusy = null;
+		}
+	}
+
 	// ---- swipe-to-reply + reply composer ---------------------------------------------------
 
 	function replySnippet(reply: ChatReplyRef): string {
@@ -1567,6 +1880,7 @@
 
 	/** Engage "replying to": show the quote above the composer and focus the input. */
 	function beginReply(message: ChatLocalMessage): void {
+		if (message.deletedAt !== undefined) return;
 		replyTarget = buildChatReplyRef({
 			id: message.id,
 			sender: message.sender,
@@ -1599,24 +1913,84 @@
 		return swipeOffset(id) >= SWIPE_REPLY_THRESHOLD;
 	}
 
+	function clearLongPressTimer(g: SwipeGesture | null): void {
+		if (g && g.longPressTimer !== null) {
+			window.clearTimeout(g.longPressTimer);
+			g.longPressTimer = null;
+		}
+	}
+
+	/** Cancel any in-progress bubble press (pending long-press timer + swipe visual). */
+	function cancelBubbleGesture(): void {
+		clearLongPressTimer(swipeGesture);
+		swipeGesture = null;
+		swipeView = null;
+	}
+
+	/** Capture-phase click guard: a long-press release must not also activate a photo tile/button. */
+	function onBubbleClickCapture(event: MouseEvent): void {
+		if (suppressBubbleClickUntil === 0) return;
+		if (performance.now() <= suppressBubbleClickUntil) {
+			event.preventDefault();
+			event.stopPropagation();
+		}
+		suppressBubbleClickUntil = 0;
+	}
+
+	/** Own-message long press: after LONG_PRESS_MS without movement open the Edit / Delete sheet. */
+	function scheduleLongPress(gesture: SwipeGesture, message: ChatLocalMessage): void {
+		// Wait until the initial send is accepted (a tombstone/edit before the message envelope
+		// exists would be overwritten when the send finishes and marks it 'sent').
+		if (message.sender !== myRole || message.deletedAt !== undefined || message.status === 'sending') return;
+		gesture.longPressTimer = window.setTimeout(() => {
+			gesture.longPressTimer = null;
+			if (swipeGesture !== gesture || gesture.swiping || gesture.longPressFired) return;
+			if (messageDialog !== null) return;
+			gesture.longPressFired = true;
+			swipeGesture = null;
+			swipeView = null;
+			suppressBubbleClickUntil = performance.now() + 700;
+			lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
+			try {
+				navigator.vibrate?.(8);
+			} catch {
+				// haptics are best-effort
+			}
+			openMessageDialog(message, 'actions');
+		}, LONG_PRESS_MS);
+	}
+
 	/**
 	 * Swipe-to-reply gesture: press on a bubble, drag right past SWIPE_REPLY_THRESHOLD and release.
 	 * Vertical/diagonal drags are ignored (normal scrolling). Works with touch, pen and mouse; the
 	 * bubble follows the finger with the reply arrow fading/scaling in on the left of the row.
+	 * Holding our own bubble still for LONG_PRESS_MS instead opens the Edit / Delete sheet, and a
+	 * right-click / context-menu key on it does the same.
 	 */
 	function onBubblePointerDown(event: PointerEvent, message: ChatLocalMessage): void {
+		if (message.deletedAt !== undefined || messageDialog !== null) return;
 		if (!event.isPrimary) return;
 		if (event.pointerType === 'mouse' && event.button !== 0) return;
-		if (isInteractiveTarget(event.target)) return;
+		// Own photo/album/expand buttons still support long-press (click is swallowed if it fires),
+		// but never start a swipe there. Native audio/video controls keep their own press behavior.
+		const interactive = isInteractiveTarget(event.target);
+		const nativeMedia =
+			event.target instanceof Element && Boolean(event.target.closest('audio, video'));
+		if (interactive && (message.sender !== myRole || nativeMedia)) return;
 		if (swipeGesture) return;
-		swipeGesture = {
+		const gesture: SwipeGesture = {
 			id: message.id,
 			pointerId: event.pointerId,
 			pointerType: event.pointerType,
 			startX: event.clientX,
 			startY: event.clientY,
-			swiping: false
+			swiping: false,
+			longPressTimer: null,
+			longPressFired: false,
+			noSwipe: interactive
 		};
+		swipeGesture = gesture;
+		scheduleLongPress(gesture, message);
 	}
 
 	function onBubblePointerMove(event: PointerEvent, message: ChatLocalMessage): void {
@@ -1624,18 +1998,30 @@
 		if (!g || g.id !== message.id || g.pointerId !== event.pointerId) return;
 		const dx = event.clientX - g.startX;
 		const dy = event.clientY - g.startY;
+		if (g.noSwipe) {
+			if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_PX) {
+				clearLongPressTimer(g);
+				swipeGesture = null;
+			}
+			return;
+		}
 		if (!g.swiping) {
+			// Any real movement before the hold completes cancels the long-press timer.
+			if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_PX) clearLongPressTimer(g);
 			// A vertical (or leftward) drag is not a swipe-to-reply: let scrolling/taps continue.
 			if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+				clearLongPressTimer(g);
 				swipeGesture = null;
 				return;
 			}
 			if (dx < -8 && Math.abs(dx) > Math.abs(dy)) {
+				clearLongPressTimer(g);
 				swipeGesture = null;
 				return;
 			}
 			if (dx < 8 || dx < Math.abs(dy) * 1.15) return;
 			g.swiping = true;
+			clearLongPressTimer(g);
 			try {
 				(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
 			} catch {
@@ -1648,9 +2034,21 @@
 	}
 
 	function onBubblePointerCancel(event: PointerEvent): void {
-		if (!swipeGesture || swipeGesture.pointerId !== event.pointerId) return;
+		const g = swipeGesture;
+		if (!g || g.pointerId !== event.pointerId) return;
+		clearLongPressTimer(g);
 		swipeGesture = null;
 		swipeView = null;
+	}
+
+	/** Right-click / long-press context menu on our own bubble → Edit / Delete sheet. */
+	function onBubbleContextMenu(event: MouseEvent, message: ChatLocalMessage): void {
+		if (message.sender !== myRole || message.deletedAt !== undefined) return;
+		event.preventDefault();
+		cancelBubbleGesture();
+		suppressBubbleClickUntil = performance.now() + 700;
+		lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
+		openMessageDialog(message, 'actions');
 	}
 
 	// ---- lifecycle -------------------------------------------------------------------------
@@ -1815,6 +2213,7 @@
 		if (presenceTimer) clearInterval(presenceTimer);
 		if (ticker) clearInterval(ticker);
 		stopPoller?.();
+		cancelBubbleGesture();
 		cancelActiveRecording();
 		clearRecordedVoice();
 		clearAttachment();
@@ -1859,19 +2258,24 @@
 					{const primary = $derived(entry.primary)}
 					{const lastMessage = $derived(entry.messages[entry.messages.length - 1])}
 					{const mine = $derived(entry.sender === myRole)}
+					{const deleted = $derived(primary.deletedAt !== undefined)}
 					{const day = $derived(dayOf(primary.createdAt))}
 					{const prev = $derived(index > 0 ? entries[index - 1] : null)}
 					{const next = $derived(index < entries.length - 1 ? entries[index + 1] : null)}
 					{const prevDay = $derived(prev ? dayOf(prev.messages[prev.messages.length - 1].createdAt) : '')}
 					{const nextDay = $derived(next ? dayOf(next.messages[0].createdAt) : '')}
 					{const showDay = $derived(!prev || prevDay !== day)}
-					{const groupedPrev = $derived(Boolean(prev && prev.sender === entry.sender && prevDay === day))}
-					{const groupedNext = $derived(Boolean(next && next.sender === entry.sender && nextDay === day))}
+					{const groupedPrev = $derived(
+						Boolean(prev && !deleted && prev.primary.deletedAt === undefined && prev.sender === entry.sender && prevDay === day)
+					)}
+					{const groupedNext = $derived(
+						Boolean(next && !deleted && next.primary.deletedAt === undefined && next.sender === entry.sender && nextDay === day)
+					)}
 					{const media = $derived(primary.media)}
 					{const urls = $derived(mediaUrls[primary.id])}
 					{const caption = $derived(entryCaption(entry))}
 					{const replyTo = $derived(entryReplyTo(entry))}
-					{const hasReactions = $derived(Boolean(primary.reactions.owner || primary.reactions.partner))}
+					{const hasReactions = $derived(!deleted && Boolean(primary.reactions.owner || primary.reactions.partner))}
 					{const status = $derived(entryStatus(entry))}
 					{const reactionOpen = $derived(reactingId === primary.id)}
 					{const showAlbum = $derived(entry.album && entry.messages.length > 1)}
@@ -1892,6 +2296,7 @@
 						data-chat-sender={entry.sender}
 						data-chat-status={mine ? status : undefined}
 						data-chat-album={showAlbum ? entry.messages.length : undefined}
+						data-chat-deleted={deleted ? 'true' : undefined}
 					>
 						<!-- Sender label once per incoming group (no name/time repeated on follow-ups). -->
 						{#if !mine && !groupedPrev}
@@ -1938,23 +2343,35 @@
 								<!-- Thin sender-colour rim around the bubble; inner card holds the content.
 								     Double-click/tap adds ❤️; swipe right (or picker → reply) engages reply. -->
 								<div
-									class="rounded-[20px] p-[2.5px] shadow-[2px_2px_0_0_var(--pop-shadow)] {mine
+									class="chat-bubble rounded-[20px] p-[2.5px] shadow-[2px_2px_0_0_var(--pop-shadow)] {mine
 										? 'rounded-br-[8px]'
 										: 'rounded-bl-[8px]'}"
 									style="background: {colorFor(entry.sender)}; touch-action: pan-y pinch-zoom;"
 									role="group"
-									aria-label={`Message from ${mine ? 'you' : otherName} at ${clockOf(primary.createdAt)}`}
+									onclickcapture={onBubbleClickCapture}
+									aria-label={deleted
+										? `Deleted message from ${mine ? 'you' : otherName} at ${clockOf(primary.createdAt)}`
+										: `Message from ${mine ? 'you' : otherName} at ${clockOf(primary.createdAt)}`}
 									onpointerdown={(event) => onBubblePointerDown(event, primary)}
 									onpointermove={(event) => onBubblePointerMove(event, primary)}
 									onpointerup={(event) => onBubblePointerUp(event, primary)}
 									onpointercancel={onBubblePointerCancel}
 									ondblclick={(event) => onBubbleDoubleClick(event, primary)}
+									oncontextmenu={(event) => onBubbleContextMenu(event, primary)}
 								>
 								<div
 									class="rounded-[16.5px] bg-[var(--card)] px-3 pb-2 pt-2 {mine
 										? 'rounded-br-[6px]'
 										: 'rounded-bl-[6px]'}"
 								>
+									{#if deleted}
+										<p
+											class="whitespace-pre-wrap break-words text-[15px] italic leading-relaxed text-[var(--ink-soft)]"
+											data-chat-deleted-text
+										>
+											{CHAT_DELETED_TEXT}
+										</p>
+									{:else}
 									{#if replyTo}
 										<!-- Quoted snapshot of the message this one replies to (WhatsApp-style). -->
 										<div
@@ -2125,12 +2542,16 @@
 											{caption}
 										</p>
 									{/if}
+									{/if}
 
 									<!-- Footer only on the last bubble of a same-sender group: time + status icon.
 									     Grouped follow-ups repeat neither the sender name nor the timestamp. -->
 									{#if !groupedNext}
 										<div class="mt-1 flex items-center justify-end gap-1 text-[10px] leading-none text-[var(--ink-soft)]">
 											<span>{clockOf(lastMessage.createdAt)}</span>
+											{#if primary.editedAt !== undefined && !deleted}
+												<span title={`Edited ${clockOf(primary.editedAt)}`}>· edited</span>
+											{/if}
 											{#if mine}
 												<span
 													class="inline-flex items-center"
@@ -2157,7 +2578,9 @@
 							</div>
 
 							<!-- Reaction control: at the bubble's bottom corner facing the centre of the screen
-							     — left for own (right-side) bubbles, right for the other person's (left-side) bubbles. -->
+							     — left for own (right-side) bubbles, right for the other person's (left-side) bubbles.
+							     Soft-deleted tombstones keep no reaction control. -->
+							{#if !deleted}
 							<div
 								class="absolute bottom-0.5 z-10 flex items-center gap-0.5 {mine ? '-left-3' : '-right-3'}"
 							>
@@ -2197,10 +2620,11 @@
 									</button>
 								{/if}
 							</div>
+							{/if}
 							</div>
 						</div>
 
-						{#if reactionOpen}
+						{#if reactionOpen && !deleted}
 							<div
 								class="mt-2.5 flex items-center gap-0.5 rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)] px-1 py-1 shadow-[2px_2px_0_0_var(--pop-shadow)]"
 								role="group"
@@ -2581,6 +3005,137 @@
 		aria-hidden="true"
 		onchange={onAttachmentPicked}
 	/>
+
+	<!-- Own-message action sheet: long-press / right-click a bubble → Edit / Delete. -->
+	<Sheet open={messageDialog !== null} title={dialogTitle} onclose={closeMessageDialog}>
+		{#if messageDialog && dialogMessage}
+			{#if messageDialog.mode === 'actions'}
+				<div data-chat-message-dialog="actions">
+					<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
+						Edit the text or delete it for both of you. Deleted messages stay in the chat as
+						<span class="italic">“{CHAT_DELETED_TEXT}”</span>.
+					</p>
+					{#if dialogError}
+						<p
+							class="mt-3 rounded-[16px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-2.5 text-sm font-medium"
+							role="alert"
+						>
+							{dialogError}
+						</p>
+					{/if}
+					<div class="mt-4 grid gap-2">
+						<button
+							type="button"
+							class="btn btn-block !justify-start"
+							data-chat-action="edit"
+							disabled={dialogBusy !== null}
+							onclick={() => openEditDialog(dialogMessage)}
+						>
+							<Icon name="pencil" size={18} /> Edit message
+						</button>
+						<button
+							type="button"
+							class="btn btn-danger btn-block !justify-start"
+							data-chat-action="delete"
+							disabled={dialogBusy !== null}
+							onclick={() => void deleteMessageWithDialog()}
+						>
+							{#if dialogBusy === 'delete'}
+								<span
+									class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+									aria-hidden="true"
+								></span>
+								Deleting…
+							{:else}
+								<Icon name="trash" size={18} /> Delete message
+							{/if}
+						</button>
+					</div>
+				</div>
+			{:else}
+				<form
+					class="mt-1"
+					data-chat-message-dialog="edit"
+					onsubmit={(event) => {
+						event.preventDefault();
+						void saveMessageEdit();
+					}}
+				>
+					<label class="field-label" for="chat-edit-text">
+						{dialogMessage.media ? 'Caption' : 'Message'}
+					</label>
+					<textarea
+						bind:this={dialogInputEl}
+						id="chat-edit-text"
+						rows="4"
+						class="input min-h-[120px] resize-y"
+						maxlength={MAX_TEXT}
+						placeholder={dialogMessage.media ? 'Add a caption…' : 'Message…'}
+						value={dialogEditText}
+						oninput={(event) => {
+							dialogEditText = event.currentTarget.value;
+							dialogError = null;
+						}}
+						onkeydown={onDialogEditKeydown}
+						disabled={dialogBusy !== null}
+						aria-describedby="chat-edit-hint"
+					></textarea>
+					<div
+						id="chat-edit-hint"
+						class="mt-1.5 flex items-start justify-between gap-2 text-[11px] leading-snug text-[var(--ink-soft)]"
+					>
+						<span>
+							{dialogMessage.media
+								? 'Caption is optional for photos, videos and voice notes.'
+								: 'Ctrl + Enter saves.'}
+						</span>
+						<span class="shrink-0 tabular-nums">{dialogEditText.length}/{MAX_TEXT}</span>
+					</div>
+					{#if dialogError}
+						<p
+							class="mt-3 rounded-[16px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-2.5 text-sm font-medium"
+							role="alert"
+						>
+							{dialogError}
+						</p>
+					{/if}
+					<div class="mt-4 flex gap-2">
+						<button
+							type="button"
+							class="btn flex-1"
+							disabled={dialogBusy !== null}
+							onclick={backToMessageActions}
+						>
+							Back
+						</button>
+						<button
+							type="submit"
+							class="btn btn-primary flex-1"
+							data-chat-action="save-edit"
+							disabled={!dialogCanSave}
+						>
+							{#if dialogBusy === 'edit'}
+								<span
+									class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+									aria-hidden="true"
+								></span>
+								Saving…
+							{:else}
+								<Icon name="check" size={17} /> Save
+							{/if}
+						</button>
+					</div>
+				</form>
+			{/if}
+		{:else if messageDialog}
+			<div data-chat-message-dialog="unavailable">
+				<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
+					This message is no longer available on this device.
+				</p>
+				<button type="button" class="btn btn-block mt-4" onclick={closeMessageDialog}>Close</button>
+			</div>
+		{/if}
+	</Sheet>
 
 	{#if viewer}
 		<MediaViewer items={viewer.items} index={viewer.index} onclose={closeViewer} />

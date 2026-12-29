@@ -15,6 +15,8 @@ export type ChatMediaKind = 'image' | 'video' | 'voice';
 
 /** Max characters kept in an embedded reply snippet (the quoted preview carried with a reply). */
 export const CHAT_REPLY_PREVIEW_MAX = 240;
+/** Placeholder shown in place of a soft-deleted message (rendered italic in the bubble). */
+export const CHAT_DELETED_TEXT = 'Message deleted';
 
 /**
  * Snapshot of the message being replied to (stored locally + encrypted inside the reply). The
@@ -87,7 +89,34 @@ export interface ChatLocalMessage {
 	replyTo?: ChatReplyRef | null;
 	/** Shared by the image/video messages of one multi-attachment send (absent for single messages). */
 	albumId?: string;
+	/**
+	 * Sender-only soft delete: when set, the text/media/reactions are stripped and the bubble renders
+	 * the italic "Message deleted" placeholder. Kept as a tombstone so both devices converge.
+	 */
+	deletedAt?: number;
+	/** Sender-only edit metadata: when the text/caption was last changed (absent if never edited). */
+	editedAt?: number;
+	/** Envelope id of the accepted edit — deterministic tie-breaker for equal `editedAt` values. */
+	editId?: string;
 }
+
+/** Encrypted edit/delete commands relayed to the other devices (sender-only mutations). */
+export interface ChatEditPayload {
+	v: 1;
+	type: 'edit';
+	targetId: string;
+	text: string;
+	createdAt: number;
+}
+
+export interface ChatDeletePayload {
+	v: 1;
+	type: 'delete';
+	targetId: string;
+	createdAt: number;
+}
+
+export type ChatMessageMutation = ChatEditPayload | ChatDeletePayload;
 
 /** Media descriptor encrypted inside a message payload (uses server relay blob ids). */
 export interface ChatWireMedia {
@@ -122,6 +151,8 @@ export type ChatWirePayload =
 			emoji: string | null;
 			createdAt: number;
 	  }
+	| ChatEditPayload
+	| ChatDeletePayload
 	| {
 			v: 1;
 			/** Encrypted read receipt: the sender's device displayed these messages from the other person. */
@@ -229,6 +260,14 @@ export function parseChatPayload(raw: unknown): ChatWirePayload | null {
 		}
 		return { v: 1, type: 'receipt', targetIds, createdAt };
 	}
+	if (raw.type === 'edit' || raw.type === 'delete') {
+		if (typeof raw.targetId !== 'string' || !CHAT_ENVELOPE_ID_RE.test(raw.targetId)) return null;
+		if (raw.type === 'delete') return { v: 1, type: 'delete', targetId: raw.targetId, createdAt };
+		if (typeof raw.text !== 'string' || raw.text.length > LIMITS.chatMaxTextLength) return null;
+		// Empty text is allowed here only so a caption can be cleared from a media message; the
+		// target-aware apply helper rejects it for text-only messages.
+		return { v: 1, type: 'edit', targetId: raw.targetId, text: raw.text, createdAt };
+	}
 	if (raw.type === 'message') {
 		if (typeof raw.id !== 'string' || !CHAT_ENVELOPE_ID_RE.test(raw.id)) return null;
 		if (typeof raw.text !== 'string' || raw.text.length > LIMITS.chatMaxTextLength) return null;
@@ -260,6 +299,60 @@ export function parseChatPayload(raw: unknown): ChatWirePayload | null {
 		};
 	}
 	return null;
+}
+
+export interface ChatMutationResult {
+	message: ChatLocalMessage;
+	/** True when the stored message changed (the caller should persist it + clean up removed media). */
+	changed: boolean;
+}
+
+/**
+ * Apply one encrypted edit/delete command to a local message (pure; IDB persistence/rendering are
+ * the caller's job). Both the editing device and every other device run this same function so they
+ * converge regardless of envelope arrival order:
+ *  - delete is terminal: it strips text, media, reactions, reply quote and album info and sets
+ *    `deletedAt`; once deleted a message can never be edited or revived;
+ *  - edits use last-write-wins on `createdAt`, with the envelope id (`mutationId`) as a stable
+ *    tie-breaker for equal timestamps;
+ *  - an empty edit is ignored for text-only messages, but allowed to clear a media caption.
+ */
+export function applyChatMutation(
+	message: ChatLocalMessage,
+	mutation: ChatMessageMutation,
+	mutationId = ''
+): ChatMutationResult {
+	if (mutation.targetId !== message.id) return { message, changed: false };
+	const at = Math.round(mutation.createdAt);
+	if (mutation.type === 'delete') {
+		if (message.deletedAt !== undefined && message.deletedAt >= at) return { message, changed: false };
+		const next: ChatLocalMessage = {
+			...message,
+			text: '',
+			media: null,
+			reactions: { owner: null, partner: null },
+			replyTo: null,
+			deletedAt: at
+		};
+		delete next.albumId;
+		delete next.editedAt;
+		delete next.editId;
+		return { message: next, changed: true };
+	}
+	if (message.deletedAt !== undefined) return { message, changed: false };
+	if (typeof mutation.text !== 'string' || mutation.text.length > LIMITS.chatMaxTextLength) {
+		return { message, changed: false };
+	}
+	if (!message.media && !mutation.text.trim()) return { message, changed: false };
+	const previousAt = message.editedAt ?? 0;
+	const previousId = message.editId ?? '';
+	if (at < previousAt || (at === previousAt && mutationId <= previousId)) {
+		return { message, changed: false };
+	}
+	return {
+		message: { ...message, text: mutation.text, editedAt: at, editId: mutationId || undefined },
+		changed: true
+	};
 }
 
 /** Local media metadata from a validated wire descriptor (blob ids are not stored locally). */

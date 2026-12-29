@@ -5,9 +5,11 @@ import { db } from '../src/lib/server/db/index.ts';
 import { ApiError } from '../src/lib/server/http.ts';
 import { LIMITS } from '../src/lib/shared/constants.ts';
 import {
+	CHAT_DELETED_TEXT,
 	CHAT_NOTIFY_TAG,
 	CHAT_REACTIONS,
 	CHAT_REPLY_PREVIEW_MAX,
+	applyChatMutation,
 	buildChatNotifyLine,
 	buildChatReplyRef,
 	chatReplyFallback,
@@ -15,7 +17,9 @@ import {
 	normalizeChatAudioMime,
 	parseChatPayload,
 	chatLocalBlobKeys,
-	chatLocalMediaFromWire
+	chatLocalMediaFromWire,
+	type ChatLocalMessage,
+	type ChatMessageMutation
 } from '../src/lib/shared/chat.ts';
 import { ChatAckSchema, ChatEnvelopeCreateSchema, ChatPresenceSchema } from '../src/lib/shared/schemas.ts';
 import {
@@ -476,6 +480,189 @@ describe('chat wire payload validation + schemas', () => {
 				albumId: 'album_12345678'
 			})
 		).toBeNull();
+	});
+
+	it('accepts edit/delete mutation payloads and rejects malformed ones', () => {
+		const edit = { v: 1, type: 'edit', targetId: 'msg_12345678', text: 'fixed text', createdAt: 99 };
+		expect(parseChatPayload(edit)).toEqual(edit);
+		// Empty text is allowed at the wire level so a media caption can be cleared (the apply helper
+		// rejects it for text-only messages, where the target is known).
+		expect(parseChatPayload({ ...edit, text: '' })).toEqual({ ...edit, text: '' });
+		expect(parseChatPayload({ ...edit, extra: 'ignored' })).toEqual(edit);
+		const del = { v: 1, type: 'delete', targetId: 'msg_12345678', createdAt: 99 };
+		expect(parseChatPayload(del)).toEqual(del);
+		expect(parseChatPayload({ ...del, extra: 'ignored' })).toEqual(del);
+
+		expect(parseChatPayload({ ...edit, targetId: 'bad id!' })).toBeNull();
+		expect(parseChatPayload({ ...edit, targetId: 42 })).toBeNull();
+		expect(parseChatPayload({ ...edit, text: 42 })).toBeNull();
+		expect(parseChatPayload({ ...edit, text: undefined })).toBeNull();
+		expect(parseChatPayload({ ...edit, text: 'x'.repeat(LIMITS.chatMaxTextLength + 1) })).toBeNull();
+		expect(parseChatPayload({ ...edit, createdAt: 0 })).toBeNull();
+		expect(parseChatPayload({ ...del, targetId: 'bad id!' })).toBeNull();
+		expect(parseChatPayload({ ...del, createdAt: -5 })).toBeNull();
+		expect(parseChatPayload({ v: 2, type: 'delete', targetId: 'msg_12345678', createdAt: 99 })).toBeNull();
+	});
+
+	it('applies edits with last-write-wins + stable tie-breaking and allows clearing a caption', () => {
+		const base: ChatLocalMessage = {
+			id: 'msg_12345678',
+			createdAt: 1000,
+			sender: 'owner',
+			text: 'hello',
+			media: null,
+			reactions: { owner: '❤️', partner: '😂' },
+			status: 'sent'
+		};
+		const edit = (text: string, createdAt: number, targetId = base.id): ChatMessageMutation => ({
+			v: 1,
+			type: 'edit',
+			targetId,
+			text,
+			createdAt
+		});
+
+		const first = applyChatMutation(base, edit('fixed', 2000), 'edit-a');
+		expect(first.changed).toBe(true);
+		expect(first.message).toMatchObject({ text: 'fixed', editedAt: 2000, editId: 'edit-a' });
+		expect(first.message.deletedAt).toBeUndefined();
+		// The original record is not mutated.
+		expect(base.text).toBe('hello');
+		expect(base.editedAt).toBeUndefined();
+
+		// Stale edit (older timestamp) is ignored.
+		const stale = applyChatMutation(first.message, edit('older', 1500), 'edit-z');
+		expect(stale.changed).toBe(false);
+		expect(stale.message).toBe(first.message);
+		// Newer timestamp wins.
+		const newer = applyChatMutation(first.message, edit('newer', 3000), 'edit-b');
+		expect(newer.message).toMatchObject({ text: 'newer', editedAt: 3000, editId: 'edit-b' });
+		// Equal timestamp: envelope id breaks the tie, so arrival order does not matter.
+		const forward = applyChatMutation(
+			applyChatMutation(base, edit('from A', 3000), 'edit-a').message,
+			edit('from B', 3000),
+			'edit-b'
+		);
+		const backward = applyChatMutation(
+			applyChatMutation(base, edit('from B', 3000), 'edit-b').message,
+			edit('from A', 3000),
+			'edit-a'
+		);
+		expect(forward.changed).toBe(true);
+		expect(backward.changed).toBe(false);
+		expect(forward.message.text).toBe('from B');
+		expect(backward.message.text).toBe('from B');
+		expect(forward.message.editId).toBe(backward.message.editId);
+
+		// Empty text cannot replace a text-only message.
+		for (const blank of ['', '   \n ']) {
+			const rejected = applyChatMutation(first.message, edit(blank, 4000), 'edit-c');
+			expect(rejected.changed).toBe(false);
+			expect(rejected.message.text).toBe('fixed');
+		}
+		// Wrong target id is ignored.
+		expect(applyChatMutation(first.message, edit('nope', 4000, 'msg_abcdefgh'), 'edit-d').changed).toBe(false);
+
+		// Media messages can clear their caption; media/album/reply metadata survives an edit.
+		const media: ChatLocalMessage = {
+			...base,
+			text: 'old caption',
+			media: { kind: 'image', mime: 'image/jpeg', width: 10, height: 20, durationMs: null, posterMime: null },
+			albumId: 'album_12345678',
+			replyTo: { id: 'msg_abcdefgh', sender: 'partner', preview: 'earlier', mediaKind: null }
+		};
+		const cleared = applyChatMutation(media, edit('', 5000), 'edit-e');
+		expect(cleared.changed).toBe(true);
+		expect(cleared.message).toMatchObject({
+			text: '',
+			editedAt: 5000,
+			albumId: 'album_12345678',
+			media: { kind: 'image', mime: 'image/jpeg' },
+			replyTo: { id: 'msg_abcdefgh' }
+		});
+		const recaptioned = applyChatMutation(cleared.message, edit('new caption', 6000), 'edit-f');
+		expect(recaptioned.message.text).toBe('new caption');
+	});
+
+	it('soft-deletes to a tombstone that strips content and is terminal (delete wins over edits)', () => {
+		const base: ChatLocalMessage = {
+			id: 'msg_12345678',
+			createdAt: 1000,
+			sender: 'partner',
+			text: 'to be removed',
+			media: { kind: 'video', mime: 'video/mp4', width: 320, height: 180, durationMs: 1500, posterMime: 'image/jpeg' },
+			reactions: { owner: '❤️', partner: '🔥' },
+			replyTo: { id: 'msg_abcdefgh', sender: 'owner', preview: 'reply quote', mediaKind: 'image' },
+			albumId: 'album_12345678',
+			editedAt: 1100,
+			editId: 'edit-old'
+		};
+		const edited = applyChatMutation(
+			base,
+			{ v: 1, type: 'edit', targetId: base.id, text: 'edited text', createdAt: 2000 },
+			'edit-a'
+		).message;
+		const deleted = applyChatMutation(
+			edited,
+			{ v: 1, type: 'delete', targetId: base.id, createdAt: 3000 },
+			'delete-a'
+		);
+		expect(deleted.changed).toBe(true);
+		expect(deleted.message).toMatchObject({
+			id: base.id,
+			createdAt: 1000,
+			sender: 'partner',
+			text: '',
+			media: null,
+			reactions: { owner: null, partner: null },
+			replyTo: null,
+			deletedAt: 3000
+		});
+		expect(deleted.message.albumId).toBeUndefined();
+		expect(deleted.message.editedAt).toBeUndefined();
+		expect(deleted.message.editId).toBeUndefined();
+		expect(CHAT_DELETED_TEXT).toBe('Message deleted');
+
+		// Tombstones reject late or concurrent edits, even with a newer timestamp.
+		const afterDeleteEdit = applyChatMutation(
+			deleted.message,
+			{ v: 1, type: 'edit', targetId: base.id, text: 'revive?', createdAt: 9999 },
+			'edit-z'
+		);
+		expect(afterDeleteEdit.changed).toBe(false);
+		expect(afterDeleteEdit.message).toBe(deleted.message);
+
+		// A newer delete timestamp updates the tombstone; an older/equal one is ignored.
+		expect(
+			applyChatMutation(deleted.message, { v: 1, type: 'delete', targetId: base.id, createdAt: 2500 }).changed
+		).toBe(false);
+		const laterDelete = applyChatMutation(deleted.message, {
+			v: 1,
+			type: 'delete',
+			targetId: base.id,
+			createdAt: 3500
+		});
+		expect(laterDelete.changed).toBe(true);
+		expect(laterDelete.message.deletedAt).toBe(3500);
+
+		// Delete and a newer edit applied in either order converge on the tombstone.
+		const editPayload: ChatMessageMutation = {
+			v: 1,
+			type: 'edit',
+			targetId: base.id,
+			text: 'concurrent edit',
+			createdAt: 5000
+		};
+		const deletePayload: ChatMessageMutation = { v: 1, type: 'delete', targetId: base.id, createdAt: 4000 };
+		const editThenDelete = applyChatMutation(applyChatMutation(base, editPayload, 'edit-c').message, deletePayload);
+		const deleteThenEdit = applyChatMutation(applyChatMutation(base, deletePayload).message, editPayload, 'edit-c');
+		expect(editThenDelete.message.deletedAt).toBe(4000);
+		expect(deleteThenEdit.message.deletedAt).toBe(4000);
+		expect(editThenDelete.message.text).toBe('');
+		expect(deleteThenEdit.message.text).toBe('');
+		expect(editThenDelete.message.media).toBeNull();
+		expect(deleteThenEdit.message.media).toBeNull();
+		expect(applyChatMutation(base, { ...deletePayload, targetId: 'msg_abcdefgh' }).changed).toBe(false);
 	});
 
 	it('validates envelope creation + ack schemas', () => {
