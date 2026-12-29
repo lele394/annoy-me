@@ -30,8 +30,11 @@
 	let resultStatus = $state<ChatMessageStatus | null>(null);
 	let resultError = $state<string | null>(null);
 	let textareaEl = $state<HTMLTextAreaElement | undefined>(undefined);
+	let composerEl = $state<HTMLDivElement | undefined>(undefined);
 	let focusedForOpen = false;
 	let shownKey = $state<string | null>(null);
+	let revealRaf = 0;
+	let revealTimer: number | undefined;
 
 	let isTrip = $derived(Boolean(trip && image));
 	let sourceKey = $derived(
@@ -90,6 +93,63 @@
 		resultError = null;
 	});
 
+	/**
+	 * The sheet is pinned to the visual viewport, so when the on-screen keyboard opens the panel
+	 * shrinks and the composer can end up below its visible area. Scroll just enough to keep the
+	 * whole composer (textarea + hint + Send) above the keyboard.
+	 */
+	function revealComposer(): void {
+		const el = composerEl;
+		if (!el || !open) return;
+		const scroller = el.closest<HTMLElement>('.sheet-panel');
+		if (!scroller) {
+			el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+			return;
+		}
+		const scrollerRect = scroller.getBoundingClientRect();
+		const top = scrollerRect.top + scroller.clientTop;
+		const bottom = top + scroller.clientHeight;
+		const safeTop = top + 8;
+		const safeBottom = bottom - 8;
+		const rect = el.getBoundingClientRect();
+		const available = Math.max(1, safeBottom - safeTop);
+		if (rect.height >= available) {
+			// Taller than the remaining space (very small viewport): keep the input at the top.
+			if (rect.top < safeTop || rect.bottom > safeBottom) scroller.scrollTop += rect.top - safeTop;
+			return;
+		}
+		if (rect.bottom > safeBottom) {
+			scroller.scrollTop += rect.bottom - safeBottom;
+		} else if (rect.top < safeTop) {
+			scroller.scrollTop -= safeTop - rect.top;
+		}
+	}
+
+	/**
+	 * Re-run the reveal over the next frames and after the keyboard animation settles. Keyboard
+	 * resizes fire several visualViewport events while the sheet's own CSS variables catch up.
+	 */
+	function scheduleRevealComposer(): void {
+		if (typeof window === 'undefined' || !open) return;
+		if (revealRaf) cancelAnimationFrame(revealRaf);
+		revealRaf = requestAnimationFrame(() => {
+			revealRaf = requestAnimationFrame(() => {
+				revealRaf = 0;
+				revealComposer();
+			});
+			revealComposer();
+		});
+		if (revealTimer !== undefined) window.clearTimeout(revealTimer);
+		revealTimer = window.setTimeout(() => {
+			revealTimer = undefined;
+			revealComposer();
+		}, 400);
+	}
+
+	function onComposerViewportChange(): void {
+		scheduleRevealComposer();
+	}
+
 	// Focus the textarea once the form is actually mounted (Chat key may still be loading).
 	$effect(() => {
 		if (!open || !chatReady || resultStatus !== null || !textareaEl) {
@@ -100,6 +160,7 @@
 		focusedForOpen = true;
 		requestAnimationFrame(() => {
 			textareaEl?.focus({ preventScroll: true });
+			scheduleRevealComposer();
 		});
 	});
 
@@ -116,10 +177,22 @@
 		// Chat is ready, locked or not set up yet before showing the composer.
 		void spicy.loadMeta(false);
 		window.addEventListener(CHAT_STATUS_EVENT, onChatStatus);
+		// Keep the open composer above the on-screen keyboard as the visual viewport changes.
+		window.addEventListener('resize', onComposerViewportChange);
+		window.visualViewport?.addEventListener('resize', onComposerViewportChange);
+		window.visualViewport?.addEventListener('scroll', onComposerViewportChange);
 	});
 
 	onDestroy(() => {
-		if (typeof window !== 'undefined') window.removeEventListener(CHAT_STATUS_EVENT, onChatStatus);
+		if (typeof window === 'undefined') return;
+		window.removeEventListener(CHAT_STATUS_EVENT, onChatStatus);
+		window.removeEventListener('resize', onComposerViewportChange);
+		window.visualViewport?.removeEventListener('resize', onComposerViewportChange);
+		window.visualViewport?.removeEventListener('scroll', onComposerViewportChange);
+		if (revealRaf) cancelAnimationFrame(revealRaf);
+		revealRaf = 0;
+		if (revealTimer !== undefined) window.clearTimeout(revealTimer);
+		revealTimer = undefined;
 	});
 
 	function openComposer(): void {
@@ -240,6 +313,7 @@
 		</div>
 	{:else if open}
 		<div
+			bind:this={composerEl}
 			class="rounded-[18px] border-2 border-[var(--pop-border)] bg-[var(--paper)] p-3 shadow-[2px_2px_0_0_var(--pop-shadow)]"
 			data-answer-chat-composer
 		>
