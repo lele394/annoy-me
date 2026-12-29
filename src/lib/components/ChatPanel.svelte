@@ -1,7 +1,18 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
-	import { CHAT_OUTBOX_KIND, CHAT_STATUS_EVENT, queueChatMessage } from '#lib/client/chat-outbox.ts';
+	import {
+		CHAT_ACTION_FAILED_EVENT,
+		CHAT_DELETE_OUTBOX_KIND,
+		CHAT_EDIT_OUTBOX_KIND,
+		CHAT_OUTBOX_KIND,
+		CHAT_STATUS_EVENT,
+		cancelQueuedChatActions,
+		enqueueChatDeleteAction,
+		enqueueChatEditAction,
+		queueChatMessage,
+		withChatMessageLock
+	} from '#lib/client/chat-outbox.ts';
 	import { online } from '#lib/client/online.svelte.ts';
 	import { outbox } from '#lib/client/outbox.svelte.ts';
 	import { formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
@@ -35,7 +46,7 @@
 		chatEntryStatus,
 		chatLocalBlobKeys,
 		chatLocalMediaFromWire,
-		chatMessageIsPending,
+		chatPendingActionLabel,
 		chatReplyFallback,
 		chatStatusLabel,
 		normalizeChatAudioMime,
@@ -45,6 +56,7 @@
 		type ChatLocalMedia,
 		type ChatLocalMessage,
 		type ChatMessageStatus,
+		type ChatPendingAction,
 		type ChatReplyRef,
 		type ChatWirePayload
 	} from '#lib/shared/chat.ts';
@@ -146,6 +158,20 @@
 
 	// ---- local message window
 	let messages = $state<ChatLocalMessage[]>([]);
+	/** Queued edit/delete actions per message id (delete wins when both somehow exist). */
+	let pendingActionsByMessage = $derived.by(() => {
+		const map = new Map<string, ChatPendingAction>();
+		for (const item of outbox.items) {
+			if (item.failedAt) continue;
+			if (item.kind !== CHAT_EDIT_OUTBOX_KIND && item.kind !== CHAT_DELETE_OUTBOX_KIND) continue;
+			const targetId = typeof item.payload?.targetId === 'string' ? item.payload.targetId : '';
+			if (!targetId) continue;
+			const action: ChatPendingAction = item.kind === CHAT_DELETE_OUTBOX_KIND ? 'delete' : 'edit';
+			if (map.get(targetId) === 'delete') continue;
+			map.set(targetId, action);
+		}
+		return map;
+	});
 	let loadingInitial = $state(true);
 	let loaded = $state(false);
 	let loadError = $state<string | null>(null);
@@ -1857,7 +1883,6 @@
 		if (
 			message.sender !== myRole ||
 			message.deletedAt !== undefined ||
-			chatMessageIsPending(message.status) ||
 			dialogBusy !== null
 		) {
 			return;
@@ -1877,7 +1902,6 @@
 			target.sender !== myRole ||
 			target.deletedAt !== undefined ||
 			target.media?.kind === 'sticker' ||
-			chatMessageIsPending(target.status) ||
 			target.status === 'failed'
 		) {
 			return;
@@ -1908,7 +1932,14 @@
 		}
 	}
 
-	/** Save an edit locally first (optimistic), then relay it encrypted to the other devices. */
+	/**
+	 * Save an edit. A still-queued message is edited in place (the send handler reads the updated
+	 * local message when it runs, so no edit envelope is needed). If the message already went out
+	 * (sent/read), or is being sent right now, apply the edit optimistically and queue an encrypted
+	 * edit envelope — i.e. it is treated as sent-then-edited. The per-message lock makes the queued
+	 * path and the send handler's claim/snapshot step atomic, so an edit can never be lost to a send
+	 * that raced it.
+	 */
 	async function saveMessageEdit(): Promise<void> {
 		const dialog = messageDialog;
 		const target = dialogMessage;
@@ -1921,7 +1952,6 @@
 		if (
 			target.sender !== myRole ||
 			target.deletedAt !== undefined ||
-			chatMessageIsPending(target.status) ||
 			target.status === 'failed'
 		) {
 			dialogError = 'This message can no longer be edited.';
@@ -1937,62 +1967,98 @@
 			return;
 		}
 		if (text === target.text) return;
-		if (online.offline) {
-			dialogError = "You're offline — edits need a connection.";
-			return;
-		}
-		const before = $state.snapshot(target) as ChatLocalMessage;
-		const envelopeId = crypto.randomUUID();
-		const payload: ChatEditPayload = {
-			v: 1,
-			type: 'edit',
-			targetId: target.id,
-			text,
-			createdAt: Date.now()
-		};
-		const applied = applyChatMutation(before, payload, envelopeId);
-		if (!applied.changed) {
-			dialogError = "Couldn't apply that edit.";
-			return;
-		}
-		const optimistic = applied.message;
 		dialogBusy = 'edit';
 		dialogError = null;
-		messages = messages.map((m) => (m.id === target.id ? optimistic : m));
 		try {
-			await chatPutMessage(optimistic);
-			const cipher = await encryptString(key, JSON.stringify(payload));
-			await api.post('/api/v1/chat/envelopes', {
-				id: envelopeId,
-				ciphertext: bytesToBase64(cipher),
-				blobIds: []
-			});
+			type EditResult =
+				| { mode: 'noop' }
+				| { mode: 'queued-send'; updated: ChatLocalMessage }
+				| { mode: 'queued-edit'; optimistic: ChatLocalMessage };
+			const result = await withChatMessageLock(
+				target.id,
+				async (): Promise<EditResult> => {
+					const current =
+						(await chatGetMessage(target.id)) ?? ($state.snapshot(target) as ChatLocalMessage);
+					if (
+						current.sender !== myRole ||
+						current.deletedAt !== undefined ||
+						current.status === 'failed'
+					) {
+						throw new Error('This message can no longer be edited.');
+					}
+					if (text === current.text) return { mode: 'noop' };
+					if (current.status === 'queued') {
+						// Edit the queued send itself: the send handler reads the local message when it
+						// runs. Any earlier queued edit envelopes for this message are superseded by this
+						// newer text, so cancel them before the send goes out.
+						const beforeEdit = $state.snapshot(current) as ChatLocalMessage;
+						const updated: ChatLocalMessage = { ...beforeEdit, text };
+						delete updated.editedAt;
+						delete updated.editId;
+						await chatPutMessage(updated);
+						await cancelQueuedChatActions(target.id, { actions: ['edit'] });
+						return { mode: 'queued-send', updated };
+					}
+					// sending (already claimed by the outbox) / sent / read → sent-then-edited.
+					const beforeEdit = $state.snapshot(current) as ChatLocalMessage;
+					const payload: ChatEditPayload = {
+						v: 1,
+						type: 'edit',
+						targetId: target.id,
+						text,
+						createdAt: Math.max(Date.now(), (current.editedAt ?? 0) + 1)
+					};
+					const envelopeId = crypto.randomUUID();
+					const applied = applyChatMutation(beforeEdit, payload, envelopeId);
+					if (!applied.changed) throw new Error("Couldn't apply that edit.");
+					await chatPutMessage(applied.message);
+					try {
+						await enqueueChatEditAction({
+							targetId: target.id,
+							text,
+							createdAt: payload.createdAt,
+							envelopeId
+						});
+					} catch (queueErr) {
+						await chatPutMessage(beforeEdit).catch(() => {});
+						throw queueErr;
+					}
+					return { mode: 'queued-edit', optimistic: applied.message };
+				}
+			);
+
+			if (result.mode === 'noop') {
+				messageDialog = null;
+				dialogEditText = '';
+				return;
+			}
+			if (result.mode === 'queued-send') {
+				messages = messages.map((m) => (m.id === target.id ? result.updated : m));
+				toasts.show('Queued message updated — it will send with your changes.', 'success');
+			} else {
+				messages = messages.map((m) => (m.id === target.id ? result.optimistic : m));
+				if (online.offline) {
+					toasts.show('Edit queued — it will sync when you are back online.', 'success');
+				}
+			}
 			messageDialog = null;
 			dialogEditText = '';
 		} catch (err) {
-			// Roll back only if no newer mutation replaced our optimistic copy while the relay call ran.
-			const current = (await chatGetMessage(target.id)) ?? optimistic;
-			const stillOurs =
-				current.deletedAt === undefined &&
-				current.editedAt === optimistic.editedAt &&
-				current.editId === optimistic.editId;
-			if (stillOurs) {
-				const reverted: ChatLocalMessage = {
-					...current,
-					text: before.text,
-					editedAt: before.editedAt,
-					editId: before.editId
-				};
-				await chatPutMessage(reverted).catch(() => {});
-				if (!disposed) messages = messages.map((m) => (m.id === target.id ? reverted : m));
-			}
-			dialogError = errorMessage(err, "Couldn't send that edit.");
+			dialogError =
+				err instanceof Error && !(err as { status?: number }).status
+					? err.message
+					: errorMessage(err, "Couldn't save that edit.");
 		} finally {
 			dialogBusy = null;
 		}
 	}
 
-	/** Soft-delete locally (tombstone), relay the encrypted delete, then drop local media blobs. */
+	/**
+	 * Delete a message. Queued sends are simply cancelled and removed locally (the other person
+	 * never saw them); failed local sends are removed too. For a message being sent/sent/read, apply
+	 * the tombstone optimistically and queue the encrypted delete envelope (with status shown on the
+	 * bubble until it syncs). Superseded queued edits on the same message are cancelled.
+	 */
 	async function deleteMessageWithDialog(): Promise<void> {
 		const target = dialogMessage;
 		if (!messageDialog || !target || dialogBusy !== null) return;
@@ -2001,70 +2067,94 @@
 			dialogError = 'Unlock Chat to delete messages.';
 			return;
 		}
-		if (
-			target.sender !== myRole ||
-			target.deletedAt !== undefined ||
-			chatMessageIsPending(target.status)
-		) {
+		if (target.sender !== myRole || target.deletedAt !== undefined) {
 			dialogError = 'This message can no longer be deleted.';
 			return;
 		}
-		if (online.offline) {
-			dialogError = "You're offline — deletions need a connection.";
-			return;
-		}
-		const before = $state.snapshot(target) as ChatLocalMessage;
-		const envelopeId = crypto.randomUUID();
-		const payload: ChatDeletePayload = {
-			v: 1,
-			type: 'delete',
-			targetId: target.id,
-			createdAt: Date.now()
-		};
-		const applied = applyChatMutation(before, payload, envelopeId);
-		if (!applied.changed) {
-			dialogError = "Couldn't delete that message.";
-			return;
-		}
-		const optimistic = applied.message;
 		dialogBusy = 'delete';
 		dialogError = null;
-		messages = messages.map((m) => (m.id === target.id ? optimistic : m));
 		try {
-			await chatPutMessage(optimistic);
-			const cipher = await encryptString(key, JSON.stringify(payload));
-			await api.post('/api/v1/chat/envelopes', {
-				id: envelopeId,
-				ciphertext: bytesToBase64(cipher),
-				blobIds: []
-			});
-			if (replyTarget?.id === target.id) replyTarget = null;
-			if (reactingId === target.id) reactingId = null;
+			type DeleteResult =
+				| { mode: 'removed-local' }
+				| { mode: 'queued-delete'; optimistic: ChatLocalMessage; before: ChatLocalMessage };
+			const result = await withChatMessageLock(
+				target.id,
+				async (): Promise<DeleteResult> => {
+					const current =
+						(await chatGetMessage(target.id)) ?? ($state.snapshot(target) as ChatLocalMessage);
+					if (current.sender !== myRole || current.deletedAt !== undefined) {
+						throw new Error('This message can no longer be deleted.');
+					}
+					if (current.status === 'failed') {
+						// Never reached the relay: nothing to delete remotely.
+						await cancelQueuedChatActions(current.id);
+						await chatDeleteMessage(current.id);
+						return { mode: 'removed-local' };
+					}
+					if (current.status === 'queued') {
+						// Still waiting for its send: cancel the queued send and any queued actions for it.
+						// If the outbox already picked the send and is waiting on this lock, deleting the
+						// local message makes that handler stop without sending anything.
+						await cancelQueuedChatActions(current.id);
+						await outbox.cancel(current.id);
+						await chatDeleteMessage(current.id);
+						return { mode: 'removed-local' };
+					}
+					// sending / sent / read: tombstone locally + queue the encrypted delete envelope.
+					const before = $state.snapshot(current) as ChatLocalMessage;
+					const payload: ChatDeletePayload = {
+						v: 1,
+						type: 'delete',
+						targetId: target.id,
+						createdAt: Date.now()
+					};
+					const envelopeId = crypto.randomUUID();
+					const applied = applyChatMutation(before, payload, envelopeId);
+					if (!applied.changed) throw new Error("Couldn't delete that message.");
+					await chatPutMessage(applied.message);
+					try {
+						await enqueueChatDeleteAction({
+							targetId: target.id,
+							createdAt: payload.createdAt,
+							envelopeId
+						});
+					} catch (queueErr) {
+						await chatPutMessage(before).catch(() => {});
+						throw queueErr;
+					}
+					// The delete supersedes any waiting edits on the same message.
+					await cancelQueuedChatActions(target.id, { actions: ['edit'], exceptId: envelopeId });
+					return { mode: 'queued-delete', optimistic: applied.message, before };
+				}
+			);
+
+			if (result.mode === 'removed-local') {
+				const snapshot = $state.snapshot(target) as ChatLocalMessage;
+				revokeMessageMedia(target.id);
+				messages = messages.filter((m) => m.id !== target.id);
+				if (replyTarget?.id === target.id) replyTarget = null;
+				if (reactingId === target.id) reactingId = null;
+				if (viewer?.items.some((item) => item.id === target.id)) closeViewer();
+				await removeMessageMedia(snapshot);
+				toasts.show('Queued message removed');
+			} else {
+				messages = messages.map((m) => (m.id === target.id ? result.optimistic : m));
+				if (replyTarget?.id === target.id) replyTarget = null;
+				if (reactingId === target.id) reactingId = null;
+				if (viewer?.items.some((item) => item.id === target.id)) closeViewer();
+				await removeMessageMedia(result.before);
+			}
 			messageDialog = null;
 			dialogEditText = '';
-			await removeMessageMedia(before);
 		} catch (err) {
-			// Keep media blobs until the relay accepted the delete, so a failed delete can roll back.
-			const current = (await chatGetMessage(target.id)) ?? optimistic;
-			const stillOurs = current.deletedAt === optimistic.deletedAt;
-			if (stillOurs) {
-				const reverted: ChatLocalMessage = {
-					...before,
-					status: current.status ?? before.status,
-					readReceiptSent: current.readReceiptSent ?? before.readReceiptSent
-				};
-				await chatPutMessage(reverted).catch(() => {});
-				if (!disposed) {
-					messages = messages.map((m) => (m.id === target.id ? reverted : m));
-					ensureMediaLoaded([reverted]);
-				}
-			}
-			dialogError = errorMessage(err, "Couldn't delete that message.");
+			dialogError =
+				err instanceof Error && !(err as { status?: number }).status
+					? err.message
+					: errorMessage(err, "Couldn't delete that message.");
 		} finally {
 			dialogBusy = null;
 		}
 	}
-
 	// ---- swipe-to-reply + reply composer ---------------------------------------------------
 
 	function replySnippet(reply: ChatReplyRef): string {
@@ -2137,9 +2227,9 @@
 
 	/** Own-message long press: after LONG_PRESS_MS without movement open the Edit / Delete sheet. */
 	function scheduleLongPress(gesture: SwipeGesture, message: ChatLocalMessage): void {
-		// Wait until the initial send is accepted (a tombstone/edit before the message envelope
-		// exists would be overwritten when the send finishes and marks it 'sent').
-		if (message.sender !== myRole || message.deletedAt !== undefined || chatMessageIsPending(message.status)) return;
+		// Queued/sending own messages can be opened too: editing one edits the queued send (or becomes
+		// a sent-then-edited mutation if it goes out first), and deleting one cancels/queues it.
+		if (message.sender !== myRole || message.deletedAt !== undefined) return;
 		gesture.longPressTimer = window.setTimeout(() => {
 			gesture.longPressTimer = null;
 			if (swipeGesture !== gesture || gesture.swiping || gesture.longPressFired) return;
@@ -2355,6 +2445,18 @@
 		}
 	}
 
+	/** A queued edit/delete was permanently rejected by the relay: tell the person with the error. */
+	function onChatActionFailedEvent(event: Event): void {
+		const detail = (event as CustomEvent<{ action?: ChatPendingAction; error?: string }>).detail;
+		if (disposed || !detail?.action) return;
+		toasts.show(
+			detail.error
+				? `Couldn't sync that queued ${detail.action} — ${detail.error}`
+				: `Couldn't sync that queued ${detail.action}.`,
+			'error'
+		);
+	}
+
 	/** Connectivity is back and the session re-booted: sync envelopes + let the outbox drain. */
 	function onResumed(): void {
 		if (disposed || !spicy.chatReady) return;
@@ -2396,6 +2498,7 @@
 		window.addEventListener('resize', onResize);
 		window.addEventListener('am:chat-open', onChatOpenRequest);
 		window.addEventListener(CHAT_STATUS_EVENT, onChatStatusEvent);
+		window.addEventListener(CHAT_ACTION_FAILED_EVENT, onChatActionFailedEvent);
 		window.addEventListener('am:resumed', onResumed);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
@@ -2462,6 +2565,7 @@
 		window.removeEventListener('resize', onResize);
 		window.removeEventListener('am:chat-open', onChatOpenRequest);
 		window.removeEventListener(CHAT_STATUS_EVENT, onChatStatusEvent);
+		window.removeEventListener(CHAT_ACTION_FAILED_EVENT, onChatActionFailedEvent);
 		window.removeEventListener('am:resumed', onResumed);
 		listEl?.removeEventListener('scroll', onScroll);
 		if ('serviceWorker' in navigator) {
@@ -2537,6 +2641,7 @@
 					{const replyTo = $derived(entryReplyTo(entry))}
 					{const hasReactions = $derived(!deleted && Boolean(primary.reactions.owner || primary.reactions.partner))}
 					{const status = $derived(entryStatus(entry))}
+					{const pendingAction = $derived(pendingActionsByMessage.get(primary.id) ?? null)}
 					{const reactionOpen = $derived(reactingId === primary.id)}
 					{const showAlbum = $derived(entry.album && entry.messages.length > 1)}
 					{const visibleAlbumItems = $derived(showAlbum ? entry.messages.slice(0, 4) : [])}
@@ -2819,15 +2924,26 @@
 									{/if}
 									{/if}
 
-									<!-- Footer only on the last bubble of a same-sender group: time + status icon.
-									     Grouped follow-ups repeat neither the sender name nor the timestamp. -->
-									{#if !groupedNext}
+									<!-- Footer on the last bubble of a same-sender group: time + status icon.
+									     A bubble with a queued offline edit/delete ALWAYS restores its own footer
+									     (even when later messages follow) so that status stays visible. -->
+									{#if !groupedNext || pendingAction}
 										<div class="mt-1 flex items-center justify-end gap-1 text-[10px] leading-none text-[var(--ink-soft)]">
 											<span>{clockOf(lastMessage.createdAt)}</span>
 											{#if primary.editedAt !== undefined && !deleted}
 												<span title={`Edited ${clockOf(primary.editedAt)}`}>· edited</span>
 											{/if}
-											{#if mine}
+											{#if mine && pendingAction}
+												<span
+													class="inline-flex items-center gap-1 rounded-full border-2 border-[var(--pop-border)] bg-[var(--butter)] px-1.5 py-0.5 font-display text-[10px] font-semibold leading-none text-[var(--on-accent)]"
+													role="status"
+													title="Saved on this device — it syncs when you're online"
+													data-chat-pending-action={pendingAction}
+												>
+													<Icon name="clock" size={10} />
+													{chatPendingActionLabel(pendingAction)}
+												</span>
+											{:else if mine}
 												<span
 													class="inline-flex items-center"
 													role="img"
@@ -3372,7 +3488,7 @@
 						</p>
 					{/if}
 					<div class="mt-4 grid gap-2">
-						{#if dialogMessage.media?.kind !== 'sticker'}
+						{#if dialogMessage.media?.kind !== 'sticker' && dialogMessage.status !== 'failed'}
 							<button
 								type="button"
 								class="btn btn-block !justify-start"

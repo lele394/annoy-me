@@ -104,10 +104,18 @@ export function chatEntryStatus(statuses: readonly ChatMessageStatus[], album: b
 	return statuses.every((status) => status === 'read') ? 'read' : 'sent';
 }
 
-/** True while an own message has not been accepted by the relay yet (edit/delete stay disabled). */
+/** True while an own message has not been accepted by the relay yet. */
 export function chatMessageIsPending(status: ChatMessageStatus | undefined): boolean {
 	const value = status ?? 'sent';
 	return value === 'sending' || value === 'queued';
+}
+
+/** Queued offline mutation on one message (edit/delete), shown in that bubble's footer. */
+export type ChatPendingAction = 'edit' | 'delete';
+
+/** Footer label for a queued mutation, e.g. "offline - edit queued" / "offline - delete queued". */
+export function chatPendingActionLabel(action: ChatPendingAction): string {
+	return `offline - ${action} queued`;
 }
 
 /** One decrypted chat message stored on this device. */

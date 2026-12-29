@@ -142,7 +142,7 @@
 			</div>
 			<div>
 				<dt class="font-semibold">Chat and Send both queue offline</dt>
-				<dd class="text-[var(--ink-soft)]">Chat messages, voice notes, photos, videos and stickers you send offline are saved as queued and go out in order when you reconnect. Notify, Picture, Draw and Voice are prepared on this device too: the text, compressed photo or video with its poster, drawing or voice clip (and location, if enabled) waits in the Send queue. The Send tab lists everything queued with its status and a Cancel/Dismiss button; items already being sent can't be cancelled. Read marks made offline sync too — Chat reactions, edits and deletes still need a connection.</dd>
+				<dd class="text-[var(--ink-soft)]">Chat messages, voice notes, photos, videos and stickers you send offline are saved as queued and go out in order when you reconnect. Notify, Picture, Draw and Voice are prepared on this device too: the text, compressed photo or video with its poster, drawing or voice clip (and location, if enabled) waits in the Send queue. The Send tab lists everything queued with its status and a Cancel/Dismiss button; items already being sent can't be cancelled. Read marks made offline sync too. Chat edits and deletes queue as well: editing a still-queued message changes what will be sent, while an offline edit or delete on a sent message shows “offline - edit queued” or “offline - delete queued” on that bubble until it syncs. Chat reactions still need a connection.</dd>
 			</div>
 		</dl>
 	</section>

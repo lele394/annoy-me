@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	chatEntryStatus,
 	chatMessageIsPending,
+	chatPendingActionLabel,
 	chatStatusLabel,
 	type ChatMessageStatus
 } from '../src/lib/shared/chat.ts';
@@ -201,12 +202,17 @@ describe('chat queue statuses', () => {
 		expect(chatEntryStatus([], true)).toBe('sent');
 	});
 
-	it('treats sending/queued as pending (edit/delete locked) and failed as final', () => {
+	it('treats sending/queued as pending (not yet accepted) and failed as final', () => {
 		expect(chatMessageIsPending('sending')).toBe(true);
 		expect(chatMessageIsPending('queued')).toBe(true);
 		expect(chatMessageIsPending(undefined)).toBe(false);
 		expect(chatMessageIsPending('sent')).toBe(false);
 		expect(chatMessageIsPending('read')).toBe(false);
 		expect(chatMessageIsPending('failed')).toBe(false);
+	});
+
+	it('labels queued offline message actions for the restored bubble footer', () => {
+		expect(chatPendingActionLabel('edit')).toBe('offline - edit queued');
+		expect(chatPendingActionLabel('delete')).toBe('offline - delete queued');
 	});
 });

@@ -21,12 +21,16 @@ import { stickerStore } from './stickers.svelte.ts';
 import {
 	buildChatNotifyLine,
 	chatLocalBlobKeys,
+	type ChatDeletePayload,
+	type ChatEditPayload,
 	type ChatLocalMedia,
 	type ChatLocalMessage,
 	type ChatMessageStatus,
+	type ChatPendingAction,
 	type ChatWireMedia,
 	type ChatWirePayload
 } from '#lib/shared/chat.ts';
+import type { OutboxRecord } from './idb.ts';
 import {
 	bytesToBase64,
 	encryptBlob,
@@ -35,8 +39,91 @@ import {
 } from '#lib/shared/spicy-crypto.ts';
 
 export const CHAT_OUTBOX_KIND = 'chat-message';
+/** Queued encrypted edit/delete envelope for one message (payload is applied optimistically). */
+export const CHAT_EDIT_OUTBOX_KIND = 'chat-edit';
+export const CHAT_DELETE_OUTBOX_KIND = 'chat-delete';
 /** Window event carrying `{ id, status, error? }` after a queued message changes state. */
 export const CHAT_STATUS_EVENT = 'am:chat-status';
+/** Window event `{ targetId, action, error? }` when a queued edit/delete is permanently rejected. */
+export const CHAT_ACTION_FAILED_EVENT = 'am:chat-action-failed';
+
+// Per-message async lock shared by the send handler and ChatPanel. It serializes the short
+// read→mark-sending/apply-edit→persist steps so a queued message edit and the outbox picking that
+// message up can never interleave: either the edit lands first (the send uses the new text), or
+// the send claims the message first and the edit becomes a queued "sent then edited" mutation.
+const messageLocks = new Map<string, Promise<void>>();
+
+export function withChatMessageLock<T>(id: string, task: () => Promise<T>): Promise<T> {
+	const previous = messageLocks.get(id) ?? Promise.resolve();
+	const run = previous.catch(() => {}).then(task);
+	const tail = run.then(
+		() => undefined,
+		() => undefined
+	);
+	messageLocks.set(id, tail);
+	void tail.finally(() => {
+		if (messageLocks.get(id) === tail) messageLocks.delete(id);
+	});
+	return run;
+}
+
+/** Queue one encrypted edit envelope for an already-sent (or currently-sending) message. */
+export async function enqueueChatEditAction(
+	input: { targetId: string; text: string; createdAt: number; envelopeId: string },
+	options: { flush?: boolean } = {}
+): Promise<void> {
+	await outbox.enqueue(
+		{
+			id: input.envelopeId,
+			kind: CHAT_EDIT_OUTBOX_KIND,
+			createdAt: input.createdAt,
+			payload: {
+				targetId: input.targetId,
+				envelopeId: input.envelopeId,
+				text: input.text,
+				createdAt: input.createdAt
+			}
+		},
+		{ flush: options.flush }
+	);
+}
+
+/** Queue one encrypted delete envelope for a message. */
+export async function enqueueChatDeleteAction(
+	input: { targetId: string; createdAt: number; envelopeId: string },
+	options: { flush?: boolean } = {}
+): Promise<void> {
+	await outbox.enqueue(
+		{
+			id: input.envelopeId,
+			kind: CHAT_DELETE_OUTBOX_KIND,
+			createdAt: input.createdAt,
+			payload: {
+				targetId: input.targetId,
+				envelopeId: input.envelopeId,
+				createdAt: input.createdAt
+			}
+		},
+		{ flush: options.flush }
+	);
+}
+
+/** Cancel waiting edit/delete actions for one message (active ones cannot be cancelled). */
+export async function cancelQueuedChatActions(
+	targetId: string,
+	options: { actions?: ChatPendingAction[]; exceptId?: string } = {}
+): Promise<void> {
+	const wanted = new Set(options.actions ?? ['edit', 'delete']);
+	const ids = outbox.items
+		.filter((item) => {
+			if (item.id === options.exceptId) return false;
+			if (item.kind !== CHAT_EDIT_OUTBOX_KIND && item.kind !== CHAT_DELETE_OUTBOX_KIND) return false;
+			if (!wanted.has(item.kind === CHAT_EDIT_OUTBOX_KIND ? 'edit' : 'delete')) return false;
+			return item.payload?.targetId === targetId;
+		})
+		.map((item) => item.id);
+	for (const id of ids) await outbox.cancel(id);
+}
 
 export interface QueueChatOptions {
 	/** Extra handler data (e.g. `{ stickerId }` to bump latest-use order after the send lands). */
@@ -186,32 +273,44 @@ async function setMessageStatus(
 	emitChatStatus(id, status, error);
 }
 
-async function handleChatOutboxItem(item: {
-	id: string;
-	payload?: Record<string, unknown>;
-}): Promise<OutboxOutcome> {
-	const local = await chatGetMessage(item.id);
-	if (!local) return { status: 'done' };
-	if (local.status === 'sent' || local.status === 'read') return { status: 'done' };
-
+async function handleChatOutboxItem(item: OutboxRecord): Promise<OutboxOutcome> {
 	const key = await ensureChatKey();
 	if (!key) return { status: 'retry', error: 'Chat is locked.' };
 
-	if (local.status !== 'sending') await setMessageStatus(local.id, 'sending');
+	// Under the per-message lock: verify the message still needs sending, claim it as 'sending',
+	// and take the snapshot the encrypted payload will use. If a queued edit got the lock first,
+	// this snapshot already contains the edited text; if the message was deleted/cancelled while
+	// queued, there is nothing left to send and its queued delete envelope handles the rest.
+	const snapshot = await withChatMessageLock(
+		item.id,
+		async (): Promise<ChatLocalMessage | null> => {
+			const current = await chatGetMessage(item.id);
+			if (!current || current.status === 'sent' || current.status === 'read') return null;
+			if (current.deletedAt !== undefined) {
+				// The other person never received this queued message (its send was cancelled by a
+				// queued delete): drop the send instead of relaying a tombstoned/empty payload.
+				await setMessageStatus(current.id, 'sent');
+				return null;
+			}
+			if (current.status !== 'sending') await setMessageStatus(current.id, 'sending');
+			return (await chatGetMessage(item.id)) ?? { ...current, status: 'sending' };
+		}
+	);
+	if (!snapshot) return { status: 'done' };
 
 	try {
 		let wire: ChatWireMedia | null = null;
 		let blobIds: string[] = [];
-		if (local.media) {
-			const keys = chatLocalBlobKeys(local.id);
+		if (snapshot.media) {
+			const keys = chatLocalBlobKeys(snapshot.id);
 			const fullPlain = await chatGetBlob(keys.full);
 			if (!fullPlain) throw new ChatOutboxPermanentError('The saved attachment is missing on this device.');
 			let thumbPlain: Blob | null = null;
-			if (local.media.kind === 'video') {
+			if (snapshot.media.kind === 'video') {
 				thumbPlain = await chatGetBlob(keys.thumb);
 				if (!thumbPlain) throw new ChatOutboxPermanentError('The saved video poster is missing on this device.');
 			}
-			const uploaded = await encryptAndUploadMedia(key, local.media, fullPlain, thumbPlain);
+			const uploaded = await encryptAndUploadMedia(key, snapshot.media, fullPlain, thumbPlain);
 			wire = uploaded.wire;
 			blobIds = uploaded.blobIds;
 		}
@@ -219,41 +318,87 @@ async function handleChatOutboxItem(item: {
 		const payload: ChatWirePayload = {
 			v: 1,
 			type: 'message',
-			id: local.id,
-			createdAt: local.createdAt,
-			text: local.text,
+			id: snapshot.id,
+			createdAt: snapshot.createdAt,
+			text: snapshot.text,
 			media: wire,
-			...(local.replyTo ? { replyTo: local.replyTo } : {}),
-			...(local.albumId ? { albumId: local.albumId } : {})
+			...(snapshot.replyTo ? { replyTo: snapshot.replyTo } : {}),
+			...(snapshot.albumId ? { albumId: snapshot.albumId } : {})
 		};
 		const cipher = await encryptString(key, JSON.stringify(payload));
-		const preview = await encryptedPreviewLine(key, local.text, local.media?.kind ?? null);
+		const preview = await encryptedPreviewLine(key, snapshot.text, snapshot.media?.kind ?? null);
 		await api.post('/api/v1/chat/envelopes', {
-			id: local.id,
+			id: snapshot.id,
 			ciphertext: bytesToBase64(cipher),
 			blobIds,
 			...(preview ? { preview } : {})
 		});
-		await setMessageStatus(local.id, 'sent');
+		await setMessageStatus(snapshot.id, 'sent');
 		const stickerId = typeof item.payload?.stickerId === 'string' ? item.payload.stickerId : null;
 		if (stickerId) void stickerStore.markUsed(stickerId);
 		return { status: 'done' };
 	} catch (err) {
 		const outcome = classifyChatOutboxError(err);
 		if (outcome.status === 'drop') {
-			await setMessageStatus(local.id, 'failed', outcome.error);
+			await setMessageStatus(snapshot.id, 'failed', outcome.error);
 		} else {
-			await setMessageStatus(local.id, 'queued');
+			// If an edit/delete was queued while this attempt was in flight, keep those optimistic
+			// fields; only the delivery status goes back to 'queued' for the retry.
+			await setMessageStatus(snapshot.id, 'queued');
 		}
+		return outcome;
+	}
+}
+
+function emitChatActionFailed(targetId: string, action: ChatPendingAction, error?: string): void {
+	if (typeof window === 'undefined') return;
+	window.dispatchEvent(
+		new CustomEvent(CHAT_ACTION_FAILED_EVENT, { detail: { targetId, action, error } })
+	);
+}
+
+/** Send one queued encrypted edit/delete envelope. Local optimistic state is already applied. */
+async function handleChatMutationOutboxItem(item: OutboxRecord): Promise<OutboxOutcome> {
+	const key = await ensureChatKey();
+	if (!key) return { status: 'retry', error: 'Chat is locked.' };
+	const targetId = typeof item.payload?.targetId === 'string' ? item.payload.targetId : '';
+	const envelopeId = typeof item.payload?.envelopeId === 'string' ? item.payload.envelopeId : item.id;
+	const createdAt =
+		typeof item.payload?.createdAt === 'number' && Number.isFinite(item.payload.createdAt)
+			? item.payload.createdAt
+			: item.createdAt;
+	const action: ChatPendingAction = item.kind === CHAT_DELETE_OUTBOX_KIND ? 'delete' : 'edit';
+	try {
+		if (!targetId) throw new ChatOutboxPermanentError('Missing message id.');
+		let payload: ChatEditPayload | ChatDeletePayload;
+		if (action === 'edit') {
+			const text = typeof item.payload?.text === 'string' ? item.payload.text : null;
+			if (text === null) throw new ChatOutboxPermanentError('Missing edited text.');
+			payload = { v: 1, type: 'edit', targetId, text, createdAt };
+		} else {
+			payload = { v: 1, type: 'delete', targetId, createdAt };
+		}
+		const cipher = await encryptString(key, JSON.stringify(payload));
+		await api.post('/api/v1/chat/envelopes', {
+			id: envelopeId,
+			ciphertext: bytesToBase64(cipher),
+			blobIds: []
+		});
+		return { status: 'done' };
+	} catch (err) {
+		const outcome = classifyChatOutboxError(err);
+		if (outcome.status === 'drop') emitChatActionFailed(targetId, action, outcome.error);
 		return outcome;
 	}
 }
 
 let registered = false;
 
-/** Register Chat's outbox handler once (called from the root layout on the client). */
+/** Register Chat's outbox handlers once (called from the root layout on the client). */
 export function registerChatOutbox(): void {
 	if (registered) return;
 	registered = true;
 	outbox.register(CHAT_OUTBOX_KIND, handleChatOutboxItem);
+	outbox.register(CHAT_EDIT_OUTBOX_KIND, handleChatMutationOutboxItem);
+	outbox.register(CHAT_DELETE_OUTBOX_KIND, handleChatMutationOutboxItem);
 }
