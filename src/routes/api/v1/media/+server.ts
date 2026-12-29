@@ -14,10 +14,12 @@ import { LIMITS } from '#lib/shared/constants.ts';
  *  - voice messages: field `kind=voice`, field `durationMs` (recording length) + field `file`
  *    (WebM/MP4-M4A/Ogg audio, ≤ 10 MB) → original audio bytes, streamed back with Range support;
  *  - images: field `file` (JPEG/PNG/WebP, ≤ 12 MB) → normalised to a good-quality JPEG (long edge
- *    ≤ 2560, metadata stripped) + WebP thumbnail. Deduplicated by the SHA-256 of the normalised
- *    JPEG: a repeat upload (by either person) is skipped with `409 duplicate_media` and
- *    `details.uploadedBy` saying who already uploaded it. The app receives a smaller WebP
- *    derivative (≤ 1200 px, cached on the server) from `GET /media/{id}`;
+ *    ≤ 2560, EXIF kept) + WebP thumbnail. Send → Picture compressed photos also send field
+ *    `preset=compact`: the stored JPEG is then kept inside the 1080p box (shortest side ≤ 1080,
+ *    longest ≤ 1920) and within 512 KB (quality stepped down as needed). Deduplicated by the
+ *    SHA-256 of the normalised JPEG: a repeat upload (by either person) is skipped with
+ *    `409 duplicate_media` and `details.uploadedBy` saying who already uploaded it. The app
+ *    receives a smaller WebP derivative (≤ 1200 px, cached on the server) from `GET /media/{id}`;
  *  - videos (Trips and Picture messages): field `file` (MP4/MOV/WebM, ≤ 90 MiB) + field `poster`
  *    (a JPEG/PNG/WebP frame generated from the video by the browser) → original video bytes + WebP
  *    poster.
@@ -67,6 +69,10 @@ export const POST = api(async (event) => {
 	if (file.size > LIMITS.maxUploadBytes) {
 		throw new ApiError(413, 'payload_too_large', 'That image is too large.');
 	}
-	const media = await createMediaFromUpload(buffer, auth.user.id);
+	const presetRaw = form.get('preset');
+	if (presetRaw !== null && presetRaw !== '' && presetRaw !== 'compact') {
+		throw new ApiError(400, 'validation_error', 'Unknown upload preset.');
+	}
+	const media = await createMediaFromUpload(buffer, auth.user.id, { compact: presetRaw === 'compact' });
 	return json({ media }, 201);
 });

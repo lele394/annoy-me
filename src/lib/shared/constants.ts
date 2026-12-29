@@ -29,6 +29,16 @@ export const LIMITS = {
 	/** Stored picture long edge (the good-quality JPEG kept on the server) and JPEG quality. */
 	mediaLongEdge: 2560,
 	mediaJpegQuality: 85,
+	/**
+	 * Send → Picture compact photos (on by default): the photo is resized on the device into the
+	 * 1080p box (shortest side ≤ 1080 px, longest side ≤ 1920 px — 1920×1080 for 16:9, 1440×1080
+	 * for 4:3, 1080×1920 portrait) and re-encoded until it is ≤ 512 KB. Uploads marked with the
+	 * `compact` preset are kept inside the same box and byte budget by the server. Trip photos and
+	 * un-compressed Send photos keep the full 2560 px pipeline.
+	 */
+	sendPhotoMaxShortEdge: 1080,
+	sendPhotoMaxLongEdge: 1920,
+	sendPhotoMaxBytes: 512 * 1024,
 	/** WebP thumbnail long edge shown in tiles, pins and rails. */
 	thumbLongEdge: 480,
 	/**

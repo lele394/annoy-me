@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import sharp, { type OutputInfo } from 'sharp';
+import sharp, { type OutputInfo, type Sharp } from 'sharp';
 import { config } from '../config';
 import { db, tx } from '../db';
 import { newId, sha256hexBytes } from '../ids';
 import { ApiError } from '../http';
 import { LIMITS } from '#lib/shared/constants.ts';
 import { stripJpegExifSegments } from '#lib/shared/exif.ts';
+import { fitCompactPhoto } from '#lib/shared/photo-compress.ts';
 import {
 	decideMediaCacheHit,
 	derivativeCacheKey,
@@ -229,9 +230,64 @@ export function findDuplicateImage(sha256: string): DuplicateMediaDetails | null
 
 const WHITE = { r: 255, g: 255, b: 255 };
 
+/** JPEG quality steps tried (best first) before shrinking a compact master a little more. */
+const COMPACT_JPEG_QUALITIES = [82, 76, 70, 64, 58, 52, 46] as const;
+const COMPACT_SHRINK = 0.82;
+const COMPACT_MIN_LONG_EDGE = 480;
+
+export interface CreateMediaOptions {
+	/**
+	 * Send → Picture compact preset: keep the stored master in the 1080p box (shortest side
+	 * ≤ 1080 px, longest side ≤ 1920 px) and within `LIMITS.sendPhotoMaxBytes` (512 KB), still
+	 * normalised to an upright JPEG with EXIF. Trip and un-compressed Send uploads leave this off
+	 * and keep the full 2560 px master.
+	 */
+	compact?: boolean;
+}
+
+/**
+ * Normalise a compact (Send) photo: resize into the 1080p box, then step the JPEG quality down
+ * until the stored bytes fit `LIMITS.sendPhotoMaxBytes`; if even the lowest step is too big,
+ * shrink the pixel box and try again.
+ */
+async function encodeCompactMaster(
+	input: () => Sharp,
+	width: number,
+	height: number
+): Promise<{ data: Buffer; info: OutputInfo }> {
+	let target = fitCompactPhoto(width, height);
+	let last: { data: Buffer; info: OutputInfo } | null = null;
+	for (let pass = 0; pass < 5; pass += 1) {
+		for (const quality of COMPACT_JPEG_QUALITIES) {
+			const encoded = await input()
+				.rotate()
+				.resize({
+					width: target.width,
+					height: target.height,
+					fit: 'inside',
+					withoutEnlargement: true
+				})
+				.flatten({ background: WHITE })
+				.keepExif()
+				.jpeg({ quality, chromaSubsampling: '4:2:0', progressive: true })
+				.toBuffer({ resolveWithObject: true });
+			last = encoded;
+			if (encoded.data.length <= LIMITS.sendPhotoMaxBytes) return encoded;
+		}
+		const nextWidth = Math.round(target.width * COMPACT_SHRINK);
+		const nextHeight = Math.round(target.height * COMPACT_SHRINK);
+		if (Math.max(nextWidth, nextHeight) < COMPACT_MIN_LONG_EDGE) break;
+		target = { width: nextWidth, height: nextHeight };
+	}
+	if (!last) throw new Error('compact encode failed');
+	return last;
+}
+
 /**
  * Validate, normalise to JPEG (good quality, long edge ≤ 2560, EXIF **kept**, transparency
  * flattened onto white), create a WebP thumbnail, store the files and insert the media row.
+ * With `options.compact` (Send → Picture compressed photos) the stored JPEG is kept in the 1080p
+ * box and within 512 KB instead.
  *
  * Deduplication: the SHA-256 of the normalised JPEG **with its APP1 EXIF segment stripped** is
  * checked against existing pictures, so the same pixels uploaded with different metadata still
@@ -240,7 +296,8 @@ const WHITE = { r: 255, g: 255, b: 255 };
  */
 export async function createMediaFromUpload(
 	buffer: Buffer,
-	senderId: string
+	senderId: string,
+	options: CreateMediaOptions = {}
 ): Promise<MessageMedia> {
 	if (buffer.length > LIMITS.maxUploadBytes) {
 		throw new ApiError(413, 'payload_too_large', 'That image is too large.');
@@ -261,22 +318,31 @@ export async function createMediaFromUpload(
 		if (meta.width * meta.height > LIMITS.maxSourcePixels) {
 			throw new ApiError(422, 'image_unprocessable', 'That image has too many pixels.');
 		}
-		// Stored master: normalised JPEG (resized, rotated upright, flattened onto white for
-		// transparency, fixed quality). EXIF is kept — sharp updates Orientation to 1 and the
-		// pixel dimensions after rotate/resize, and all other tags (GPS, capture dates, camera…)
-		// stay in the APP1 segment.
-		full = await input()
-			.rotate()
-			.resize({
-				width: LIMITS.mediaLongEdge,
-				height: LIMITS.mediaLongEdge,
-				fit: 'inside',
-				withoutEnlargement: true
-			})
-			.flatten({ background: WHITE })
-			.keepExif()
-			.jpeg({ quality: LIMITS.mediaJpegQuality, chromaSubsampling: '4:2:0' })
-			.toBuffer({ resolveWithObject: true });
+		if (options.compact) {
+			// Compact Send photo: upright dimensions first (EXIF orientations 5–8 swap width/height),
+			// then fit into the 1080p box and step the JPEG quality down to the 512 KB budget.
+			const rotated = (meta.orientation ?? 1) >= 5;
+			const uprightWidth = rotated ? meta.height : meta.width;
+			const uprightHeight = rotated ? meta.width : meta.height;
+			full = await encodeCompactMaster(input, uprightWidth, uprightHeight);
+		} else {
+			// Stored master: normalised JPEG (resized, rotated upright, flattened onto white for
+			// transparency, fixed quality). EXIF is kept — sharp updates Orientation to 1 and the
+			// pixel dimensions after rotate/resize, and all other tags (GPS, capture dates, camera…)
+			// stay in the APP1 segment.
+			full = await input()
+				.rotate()
+				.resize({
+					width: LIMITS.mediaLongEdge,
+					height: LIMITS.mediaLongEdge,
+					fit: 'inside',
+					withoutEnlargement: true
+				})
+				.flatten({ background: WHITE })
+				.keepExif()
+				.jpeg({ quality: LIMITS.mediaJpegQuality, chromaSubsampling: '4:2:0' })
+				.toBuffer({ resolveWithObject: true });
+		}
 	} catch (err) {
 		if (err instanceof ApiError) throw err;
 		throw new ApiError(422, 'image_unprocessable', "Couldn't process that image — try another one.");

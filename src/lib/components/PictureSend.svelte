@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import type { Message, PhotoLocation } from '#lib/shared/types.ts';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
+	import { kvGet, kvSet } from '#lib/client/idb.ts';
 	import {
 		duplicateHeadline,
 		duplicateUploaderNames,
@@ -9,11 +10,12 @@
 		parseDuplicateDetails
 	} from '#lib/shared/duplicates.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
-	import { formatCoords, formatDateTime } from '#lib/client/format.ts';
+	import { formatBytes, formatCoords, formatDateTime } from '#lib/client/format.ts';
 	import {
 		createVideoPoster,
 		currentDeviceLocation,
 		isVideoFile,
+		prepareCompactImage,
 		prepareImage
 	} from '#lib/client/images.ts';
 	import { noteSent } from '#lib/client/send-state.svelte.ts';
@@ -45,6 +47,21 @@
 	let exifTakenAt = $state<number | null>(null);
 	/** Picture location toggle: on = keep/attach location, off = strip all location data (photos only). */
 	let keepLocation = $state(true);
+	/**
+	 * On-device compression for Send photos (photos only, remembered on this device): on = resize to
+	 * the 1080p box and re-encode to ≤ 512 KB before upload; off = full-size 2560 px pipeline.
+	 * Trips never use this switch and always upload the full-size photo.
+	 */
+	let compressPhoto = $state(true);
+	let compressTouched = false;
+	const COMPRESS_PREF_KEY = 'sendPhotoCompress';
+	/** What the compact encoder produced for the chosen photo (shown next to the switch). */
+	let preparedInfo = $state<{
+		width: number;
+		height: number;
+		bytes: number;
+		originalBytes: number;
+	} | null>(null);
 
 	let stage = $state<'idle' | 'preparing' | 'locating' | 'uploading' | 'sending'>('idle');
 	let error = $state<string | null>(null);
@@ -129,6 +146,30 @@
 		}
 	}
 
+	function toggleCompress(next: boolean): void {
+		compressPhoto = next;
+		compressTouched = true;
+		void kvSet(COMPRESS_PREF_KEY, next);
+		pendingClientId = null;
+		error = null;
+		// Re-prepare the chosen photo with the new size/quality setting.
+		if (selectedFile && !selectedIsVideo) {
+			const token = ++fileToken;
+			preparing = true;
+			stage = 'preparing';
+			void prepareChosen(selectedFile, token, false);
+		}
+	}
+
+	/** What the "Compress photo for sending" switch will do / just did. */
+	let compressHint = $derived.by(() => {
+		if (!compressPhoto) return 'Sending the full size (up to 2560 px). Trip photos are never compressed.';
+		if (preparedInfo && !preparing) {
+			return `Ready: ${preparedInfo.width}×${preparedInfo.height} · ${formatBytes(preparedInfo.bytes)} (from ${formatBytes(preparedInfo.originalBytes)}) — resized on this phone.`;
+		}
+		return 'Resized on this phone to fit 1080p and 512 KB max before upload. Trip photos are never compressed.';
+	});
+
 	let fileToken = 0;
 
 	/**
@@ -148,16 +189,29 @@
 				if (token !== fileToken) return;
 				videoPoster = poster.blob;
 				preparedBlob = null;
+				preparedInfo = null;
 				exifGps = null;
 				exifTakenAt = null;
 				uploadedMediaId = null;
 			} else {
-				const prepared = await prepareImage(file, {
-					maxBytes: config?.maxUploadBytes ?? LIMITS.maxUploadBytes,
-					keepLocation
-				});
+				// Send photos default to the compact on-device pipeline (1080p box, ≤ 512 KB); with
+				// the switch off they take the full-size 2560 px path (same as trip photos).
+				const prepared = compressPhoto
+					? await prepareCompactImage(file, { keepLocation })
+					: await prepareImage(file, {
+							maxBytes: config?.maxUploadBytes ?? LIMITS.maxUploadBytes,
+							keepLocation
+						});
 				if (token !== fileToken) return;
 				preparedBlob = prepared.blob;
+				preparedInfo = compressPhoto
+					? {
+							width: prepared.width,
+							height: prepared.height,
+							bytes: prepared.blob.size,
+							originalBytes: file.size
+						}
+					: null;
 				videoPoster = null;
 				exifGps = prepared.meta.gps;
 				exifTakenAt = prepared.meta.takenAt;
@@ -175,6 +229,7 @@
 				} else {
 					error = "Couldn't read that image — try another one.";
 					preparedBlob = null;
+					preparedInfo = null;
 					exifGps = null;
 					exifTakenAt = null;
 				}
@@ -200,6 +255,7 @@
 		selectedFile = file;
 		selectedIsVideo = video;
 		preparedBlob = null;
+		preparedInfo = null;
 		videoPoster = null;
 		exifGps = null;
 		exifTakenAt = null;
@@ -216,6 +272,7 @@
 		selectedFile = null;
 		selectedIsVideo = false;
 		preparedBlob = null;
+		preparedInfo = null;
 		videoPoster = null;
 		exifGps = null;
 		exifTakenAt = null;
@@ -243,6 +300,13 @@
 		duplicate = null;
 		pendingClientId = null;
 	}
+
+	onMount(() => {
+		// Remember the compression choice on this device (default ON).
+		void kvGet<boolean>(COMPRESS_PREF_KEY).then((stored) => {
+			if (!compressTouched && typeof stored === 'boolean') compressPhoto = stored;
+		});
+	});
 
 	onDestroy(() => {
 		fileToken += 1;
@@ -295,6 +359,8 @@
 					form.append('poster', new File([videoPoster], 'poster.jpg', { type: 'image/jpeg' }));
 				} else if (preparedBlob) {
 					form.append('file', new File([preparedBlob], 'upload.jpg', { type: 'image/jpeg' }));
+					// Tell the server to keep the stored master compact too (1080p box, ≤ 512 KB).
+					if (compressPhoto) form.append('preset', 'compact');
 				}
 				const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
 				uploadedMediaId = uploaded.media.id;
@@ -507,6 +573,23 @@
 					checked={keepLocation}
 					onchange={toggleLocation}
 					label="Save location with this photo"
+					tone="sky"
+					disabled={busy}
+				/>
+			</div>
+			<div
+				class="mt-3 flex items-start justify-between gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3.5 py-3"
+			>
+				<div class="min-w-0">
+					<p class="font-display text-[15px] leading-tight">Compress photo for sending</p>
+					<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]" aria-live="polite">
+						{compressHint}
+					</p>
+				</div>
+				<Switch
+					checked={compressPhoto}
+					onchange={toggleCompress}
+					label="Compress photo for sending"
 					tone="sky"
 					disabled={busy}
 				/>
