@@ -526,9 +526,14 @@
 	}
 
 	/* ---------------------------------------------------------------- sheets */
+	/* Sheets pin to the visual viewport (Sheet.svelte tracks window.visualViewport into these
+	   variables) so the panel and its inputs stay above the on-screen keyboard on phones. */
 	.sheet-backdrop {
 		position: fixed;
-		inset: 0;
+		top: var(--sheet-vv-top, 0px);
+		left: var(--sheet-vv-left, 0px);
+		width: var(--sheet-vv-width, 100%);
+		height: var(--sheet-vv-height, 100dvh);
 		z-index: 60;
 		display: flex;
 		align-items: flex-end;
@@ -541,6 +546,8 @@
 		width: 100%;
 		max-width: 560px;
 		max-height: 92dvh;
+		/* Follow the visible area above the keyboard, not the full layout viewport. */
+		max-height: calc(var(--sheet-vv-height, 100dvh) * 0.92);
 		overflow-y: auto;
 		background: var(--paper);
 		border: 2px solid var(--pop-border);
@@ -549,6 +556,15 @@
 		padding: 10px 20px calc(24px + env(safe-area-inset-bottom));
 		animation: sheet-up 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
 		overscroll-behavior: contain;
+		scroll-padding-bottom: 12px;
+	}
+
+	/* Keyboard open / short viewport: trim chrome so the focused input + actions fit. */
+	html.sheet-keyboard-open .sheet-panel {
+		padding-bottom: calc(10px + env(safe-area-inset-bottom));
+	}
+	html.sheet-keyboard-open .sheet-grip {
+		margin-bottom: 8px;
 	}
 
 	.sheet-grip {

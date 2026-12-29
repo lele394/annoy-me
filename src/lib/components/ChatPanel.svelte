@@ -3325,8 +3325,8 @@
 					<textarea
 						bind:this={dialogInputEl}
 						id="chat-edit-text"
-						rows="4"
-						class="input min-h-[120px] resize-y"
+						rows="3"
+						class="input min-h-[96px] resize-y"
 						maxlength={MAX_TEXT}
 						placeholder={dialogMessage.media ? 'Add a caption…' : 'Message…'}
 						value={dialogEditText}

@@ -22,6 +22,7 @@
 	let lastFocused: HTMLElement | null = null;
 	/** Id of the history entry pushed for this open sheet (null when not open / already popped). */
 	let sheetEntryId: string | null = null;
+	let viewportRaf = 0;
 
 	function onKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape') {
@@ -34,6 +35,72 @@
 	function syncOpenClass(): void {
 		if (typeof document === 'undefined') return;
 		document.documentElement.classList.toggle('sheet-open', openSheetCount > 0);
+	}
+
+	function clearSheetViewportVars(): void {
+		if (typeof document === 'undefined') return;
+		const root = document.documentElement;
+		for (const name of ['--sheet-vv-height', '--sheet-vv-top', '--sheet-vv-left', '--sheet-vv-width']) {
+			root.style.removeProperty(name);
+		}
+		root.classList.remove('sheet-keyboard-open');
+	}
+
+	/**
+	 * Pin the sheet backdrop to the *visual* viewport. On phones the on-screen keyboard (or pinch
+	 * zoom) shrinks `visualViewport` while `position: fixed; inset: 0` stays glued to the layout
+	 * viewport, which used to leave the bottom sheet — e.g. Chat's Edit message prompt — underneath
+	 * the keyboard. Updating `--sheet-vv-*` on every resize/pan keeps the panel just above the
+	 * keyboard; the panel's max-height follows `--sheet-vv-height` so it can scroll inside the
+	 * remaining space instead of overflowing above the screen.
+	 */
+	function syncSheetViewport(): void {
+		if (typeof window === 'undefined') return;
+		const root = document.documentElement;
+		const vv = window.visualViewport;
+		const layoutH = Math.round(window.innerHeight || root.clientHeight || 0);
+		const height = Math.max(1, Math.round(vv?.height ?? layoutH));
+		const top = Math.max(0, Math.round(vv?.offsetTop ?? 0));
+		const width = Math.max(1, Math.round(vv?.width ?? window.innerWidth ?? root.clientWidth));
+		const left = Math.max(0, Math.round(vv?.offsetLeft ?? 0));
+		root.style.setProperty('--sheet-vv-height', `${height}px`);
+		root.style.setProperty('--sheet-vv-top', `${top}px`);
+		root.style.setProperty('--sheet-vv-left', `${left}px`);
+		root.style.setProperty('--sheet-vv-width', `${width}px`);
+		// Keyboard open (a large visual-viewport shrink) or a short/landscape viewport: tighten the
+		// sheet paddings a little so an input plus its action buttons fit above the keyboard.
+		const compact = height < 560 || (layoutH > 0 && layoutH - height > 80);
+		root.classList.toggle('sheet-keyboard-open', compact);
+	}
+
+	function onSheetViewportChange(): void {
+		if (viewportRaf) return;
+		viewportRaf = requestAnimationFrame(() => {
+			viewportRaf = 0;
+			syncSheetViewport();
+		});
+	}
+
+	function startSheetViewportTracking(): void {
+		if (typeof window === 'undefined') return;
+		window.addEventListener('resize', onSheetViewportChange);
+		window.visualViewport?.addEventListener('resize', onSheetViewportChange);
+		window.visualViewport?.addEventListener('scroll', onSheetViewportChange);
+		syncSheetViewport();
+		// The keyboard can still be animating open when the sheet mounts: re-measure next frame too.
+		onSheetViewportChange();
+	}
+
+	function stopSheetViewportTracking(): void {
+		if (typeof window === 'undefined') return;
+		window.removeEventListener('resize', onSheetViewportChange);
+		window.visualViewport?.removeEventListener('resize', onSheetViewportChange);
+		window.visualViewport?.removeEventListener('scroll', onSheetViewportChange);
+		if (viewportRaf) {
+			cancelAnimationFrame(viewportRaf);
+			viewportRaf = 0;
+		}
+		if (openSheetCount === 0) clearSheetViewportVars();
 	}
 
 	/** Push a same-URL history entry (keeping SvelteKit's own state) so Back lands on it. */
@@ -83,6 +150,7 @@
 			document.body.style.overflow = 'hidden';
 			window.addEventListener('keydown', onKeydown);
 			window.addEventListener('popstate', onPopState);
+			startSheetViewportTracking();
 			pushSheetEntry();
 			queueMicrotask(() => panel?.focus());
 		} else if (!open && wasOpen) {
@@ -92,6 +160,7 @@
 			syncOpenClass();
 			window.removeEventListener('keydown', onKeydown);
 			window.removeEventListener('popstate', onPopState);
+			stopSheetViewportTracking();
 			releaseSheetEntry();
 			lastFocused?.focus?.();
 		}
@@ -108,6 +177,7 @@
 				syncOpenClass();
 				window.removeEventListener('keydown', onKeydown);
 				window.removeEventListener('popstate', onPopState);
+				stopSheetViewportTracking();
 				releaseSheetEntry();
 			}
 		};
