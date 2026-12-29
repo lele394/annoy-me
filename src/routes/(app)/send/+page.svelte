@@ -7,6 +7,7 @@
 	import Icon from '#lib/components/Icon.svelte';
 	import OfflineNotice from '#lib/components/OfflineNotice.svelte';
 	import Pip from '#lib/components/Pip.svelte';
+	import SendQueue from '#lib/components/SendQueue.svelte';
 	import type { Role } from '#lib/shared/types.ts';
 
 	let me = $derived(session.me);
@@ -51,6 +52,9 @@
 
 	<OfflineNotice class="mt-4" />
 
+	<!-- queued Send items (prepared offline, or waiting for a retry) with cancel/dismiss -->
+	<SendQueue />
+
 	<!-- interaction cards: each one navigates to its own page -->
 	<section class="mt-5" aria-labelledby="send-options-heading">
 		<h2 id="send-options-heading" class="sr-only">Send interactions</h2>
@@ -77,18 +81,28 @@
 	</section>
 
 	{#if sendState.lastSentLabel}
-		<section class="card-pop-sm mt-4 flex items-center gap-3 p-3.5" aria-live="polite">
+		<section class="card-pop-sm mt-4 flex items-center gap-3 p-3.5" aria-live="polite" data-last-sent>
 			<span
-				class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] bg-[var(--mint)] text-[var(--on-accent)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
+				class="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border-2 border-[var(--pop-border)] {sendState.lastSentQueued
+					? 'bg-[var(--butter)]'
+					: 'bg-[var(--mint)]'} text-[var(--on-accent)] shadow-[1px_1px_0_0_var(--pop-shadow)]"
 				aria-hidden="true"
 			>
-				<Icon name="check" size={18} />
+				<Icon name={sendState.lastSentQueued ? 'clock' : 'check'} size={18} />
 			</span>
 			<div class="min-w-0 flex-1">
 				<p class="font-display text-[15px] leading-tight">{sendState.lastSentLabel}</p>
-				<p class="mt-0.5 truncate text-xs text-[var(--ink-soft)]">It's waiting in your shared thread.</p>
+				<p class="mt-0.5 truncate text-xs text-[var(--ink-soft)]">
+					{sendState.lastSentQueued
+						? 'Saved to the queue — sends when you’re back online.'
+						: "It's waiting in your shared thread."}
+				</p>
 			</div>
-			<a href="/" class="btn btn-sm btn-quiet !min-h-[36px] !px-3">Open Home</a>
+			{#if sendState.lastSentQueued}
+				<a href="#send-queue" class="btn btn-sm btn-quiet !min-h-[36px] !px-3">View queue</a>
+			{:else}
+				<a href="/" class="btn btn-sm btn-quiet !min-h-[36px] !px-3">Open Home</a>
+			{/if}
 		</section>
 	{/if}
 

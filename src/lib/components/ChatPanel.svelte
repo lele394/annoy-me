@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
-	import { CHAT_STATUS_EVENT, queueChatMessage } from '#lib/client/chat-outbox.ts';
+	import { CHAT_OUTBOX_KIND, CHAT_STATUS_EVENT, queueChatMessage } from '#lib/client/chat-outbox.ts';
 	import { online } from '#lib/client/online.svelte.ts';
 	import { outbox } from '#lib/client/outbox.svelte.ts';
 	import { formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
@@ -571,7 +571,7 @@
 	let syncError = $state<string | null>(null);
 
 	/** Number of durable outbox items waiting (queued Chat messages); reactive for the status line. */
-	let queuedCount = $derived(outbox.pendingCount);
+	let queuedCount = $derived(outbox.pendingFor(CHAT_OUTBOX_KIND));
 
 	/** Sticky top-banner status line (always visible, even when scrolled deep into the list). */
 	let bannerStatus = $derived.by(() => {

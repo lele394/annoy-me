@@ -1,10 +1,16 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import type { Message, PhotoLocation } from '#lib/shared/types.ts';
-	import { api, ApiError } from '#lib/client/api.ts';
+	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
 	import { kvGet, kvSet } from '#lib/client/idb.ts';
-	import { isOfflineNow, sendFailureMessage } from '#lib/client/offline.ts';
-	import { OFFLINE_SEND_MESSAGE } from '#lib/shared/offline.ts';
+	import { isOfflineNow } from '#lib/client/offline.ts';
+	import { online } from '#lib/client/online.svelte.ts';
+	import {
+		isQueueableSendError,
+		queueSend,
+		type SendQueuePayload
+	} from '#lib/client/send-outbox.ts';
+	import { shortQueueSummary } from '#lib/shared/offline.ts';
 	import {
 		duplicateHeadline,
 		duplicateUploaderNames,
@@ -72,6 +78,9 @@
 	/** Inline card shown when the chosen picture was already uploaded (by either person). */
 	let duplicate = $state<{ headline: string; sentence: string } | null>(null);
 	let sentLabel = $state<string | null>(null);
+	let sentQueued = $state(false);
+
+	let offline = $derived(online.offline || session.offline || session.readOnly);
 
 	let fileInput = $state<HTMLInputElement | undefined>(undefined);
 	let cameraInput = $state<HTMLInputElement | undefined>(undefined);
@@ -95,18 +104,26 @@
 
 	let sendLabel = $derived(
 		stage === 'uploading'
-			? 'Uploading…'
+			? offline
+				? 'Queueing…'
+				: 'Uploading…'
 			: stage === 'sending'
-				? 'Sending…'
+				? offline
+					? 'Queueing…'
+					: 'Sending…'
 				: stage === 'locating'
 					? 'Finding location…'
 					: preparing
 						? selectedIsVideo
 							? 'Preparing video…'
 							: 'Preparing photo…'
-						: selectedIsVideo
-							? 'Send video'
-							: 'Send picture'
+						: offline
+							? selectedIsVideo
+								? 'Queue video'
+								: 'Queue picture'
+							: selectedIsVideo
+								? 'Send video'
+								: 'Send picture'
 	);
 
 	/** Human-readable explanation of what the location toggle will do for the chosen photo. */
@@ -290,6 +307,7 @@
 		error = null;
 		duplicate = null;
 		pendingClientId = null;
+		sentQueued = false;
 		resetDraft();
 		noteSent(label);
 		toasts.show(sentVideo ? 'Video sent 🎥' : 'Picture sent 📸', 'success');
@@ -298,9 +316,86 @@
 
 	function sendAnother(): void {
 		sentLabel = null;
+		sentQueued = false;
 		error = null;
 		duplicate = null;
 		pendingClientId = null;
+	}
+
+	/** Everything needed to send this prepared photo/video later (or now, after a network drop). */
+	function pictureQueuePayload(
+		photoLocation: PhotoLocation | null,
+		mediaId: string | null
+	): SendQueuePayload {
+		const video = selectedIsVideo;
+		const title = video ? 'Video' : 'Photo';
+		const detail = video
+			? selectedFile
+				? `Video · ${formatBytes(selectedFile.size)}`
+				: 'Video'
+			: preparedInfo
+				? `${preparedInfo.width}×${preparedInfo.height} · ${formatBytes(preparedInfo.bytes)}`
+				: preparedBlob
+					? formatBytes(preparedBlob.size)
+					: 'Ready to send';
+		const base = {
+			kind: 'picture' as const,
+			title,
+			summary: shortQueueSummary(trimmedCaption, title),
+			detail,
+			body: trimmedCaption || undefined,
+			preview: picturePreview,
+			location: photoLocation ? { ...photoLocation } : null
+		};
+		if (mediaId) return { ...base, mediaId };
+		if (video) {
+			return {
+				...base,
+				isVideo: true,
+				...(selectedFile
+					? {
+							file: selectedFile,
+							fileName: selectedFile.name || 'video.mp4',
+							fileType: selectedFile.type || 'video/mp4',
+							sizeBytes: selectedFile.size
+						}
+					: {}),
+				poster: videoPoster,
+				posterName: 'poster.jpg'
+			};
+		}
+		return {
+			...base,
+			isVideo: false,
+			...(preparedBlob
+				? {
+						file: preparedBlob,
+						fileName: 'upload.jpg',
+						fileType: 'image/jpeg',
+						sizeBytes: preparedBlob.size,
+						preset: compressPhoto ? ('compact' as const) : null
+					}
+				: {})
+		};
+	}
+
+	/** Prepare local photo/video bytes → queue them; used offline and when an online send drops. */
+	async function queueAndFinish(
+		clientId: string,
+		photoLocation: PhotoLocation | null
+	): Promise<void> {
+		await queueSend(clientId, pictureQueuePayload(photoLocation, uploadedMediaId));
+		const label = selectedIsVideo ? 'Video queued' : 'Picture queued';
+		stage = 'idle';
+		error = null;
+		duplicate = null;
+		pendingClientId = null;
+		uploadedMediaId = null;
+		sentQueued = true;
+		sentLabel = label;
+		resetDraft();
+		noteSent(label, true);
+		toasts.show("Queued — sends when you're back online", 'success');
 	}
 
 	onMount(() => {
@@ -319,39 +414,47 @@
 		if (busy || !valid) return;
 		error = null;
 		duplicate = null;
-		if (isOfflineNow()) {
-			error = OFFLINE_SEND_MESSAGE;
-			return;
-		}
 		if (!pendingClientId) pendingClientId = newUuid();
 		const clientId = pendingClientId;
-		try {
-			// Photo location: EXIF GPS first, then the device's current location (if the toggle is
-			// on). Videos have no GPS tags, so they are always sent without a location.
-			let photoLocation: PhotoLocation | null = null;
-			if (!selectedIsVideo && keepLocation) {
-				if (exifGps) {
-					photoLocation = { lat: exifGps.lat, lon: exifGps.lon, accuracyM: null, source: 'exif' };
-				} else {
-					stage = 'locating';
-					photoLocation = await currentDeviceLocation();
-					if (!photoLocation) {
-						toasts.show("Couldn't get your location — sending the photo without it.", 'default');
-					}
+		// Photo location: EXIF GPS first, then the device's current location (if the toggle is on).
+		// Videos have no GPS tags, so they are always sent without a location. Resolve it while
+		// queueing too so the queued photo carries the same location it would have sent online.
+		let photoLocation: PhotoLocation | null = null;
+		if (!selectedIsVideo && keepLocation) {
+			if (exifGps) {
+				photoLocation = { lat: exifGps.lat, lon: exifGps.lon, accuracyM: null, source: 'exif' };
+			} else {
+				stage = 'locating';
+				photoLocation = await currentDeviceLocation();
+				if (!photoLocation) {
+					toasts.show("Couldn't get your location — sending the photo without it.", 'default');
 				}
 			}
-			stage = 'uploading';
-			if (selectedIsVideo) {
-				if (!selectedFile || !videoPoster) {
-					stage = 'idle';
-					error = 'Pick a video first.';
-					return;
-				}
-			} else if (!preparedBlob) {
+		}
+		// Validate the prepared draft before touching the network or the queue.
+		if (selectedIsVideo) {
+			if (!selectedFile || !videoPoster) {
 				stage = 'idle';
-				error = 'Pick a photo or video first.';
+				error = 'Pick a video first.';
 				return;
 			}
+		} else if (!preparedBlob) {
+			stage = 'idle';
+			error = 'Pick a photo or video first.';
+			return;
+		}
+		if (isOfflineNow()) {
+			stage = 'uploading';
+			try {
+				await queueAndFinish(clientId, photoLocation);
+			} catch {
+				stage = 'idle';
+				error = "Couldn't save that to the send queue. Try again.";
+			}
+			return;
+		}
+		try {
+			stage = 'uploading';
 			if (!uploadedMediaId) {
 				const form = new FormData();
 				if (selectedIsVideo && selectedFile && videoPoster) {
@@ -383,9 +486,9 @@
 			await api.post<{ message: Message }>('/api/v1/messages', payload);
 			finish();
 		} catch (err) {
-			stage = 'idle';
 			if (err instanceof ApiError && err.code === 'duplicate_media') {
 				// Already uploaded (by either person): the server skipped it — show who uploaded it.
+				stage = 'idle';
 				const details = parseDuplicateDetails(err.details);
 				const names = details
 					? duplicateUploaderNames(details, session.me?.user.role ?? 'owner')
@@ -398,13 +501,24 @@
 				};
 				return;
 			}
-			error = sendFailureMessage(err, 'Could not send that. Try again.');
+			if (isQueueableSendError(err)) {
+				try {
+					await queueAndFinish(clientId, photoLocation);
+					return;
+				} catch {
+					stage = 'idle';
+					error = "Couldn't save that to the send queue. Try again.";
+					return;
+				}
+			}
+			stage = 'idle';
+			error = errorMessage(err, 'Could not send that. Try again.');
 		}
 	}
 </script>
 
 {#if sentLabel}
-	<SendSuccess label={sentLabel} onanother={sendAnother} />
+	<SendSuccess label={sentLabel} queued={sentQueued} onanother={sendAnother} />
 {:else}
 	<div class="mt-4">
 		<!-- Library picker: photos and videos. Separate capture inputs so phones offer the camera

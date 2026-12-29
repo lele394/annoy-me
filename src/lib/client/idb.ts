@@ -40,6 +40,8 @@ export interface OutboxRecord {
 	attempts: number;
 	lastAttemptAt: number | null;
 	lastError: string | null;
+	/** Set when the handler reported a permanent failure; the item stays visible until cancelled. */
+	failedAt?: number | null;
 	payload?: Record<string, unknown>;
 }
 

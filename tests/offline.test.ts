@@ -14,6 +14,8 @@ import {
 import {
 	imageCacheUrls,
 	isCacheableImageMessage,
+	isQueueableSendStatus,
+	shortQueueSummary,
 	timelineWindowLimit
 } from '../src/lib/shared/offline.ts';
 import { LIMITS } from '../src/lib/shared/constants.ts';
@@ -101,6 +103,36 @@ describe('offline cache geometry', () => {
 		// N = 0 keeps only extras.
 		expect(imageCacheUrls(messages, 0, ['/api/v1/media/video9/thumb'])).toEqual(['/api/v1/media/video9/thumb']);
 		expect(imageCacheUrls([], 50)).toEqual([]);
+	});
+});
+
+describe('Send queue helpers', () => {
+	it('classifies transport/throttle/server statuses as retryable and validation errors as failed', () => {
+		expect(isQueueableSendStatus(0)).toBe(true);
+		expect(isQueueableSendStatus(408)).toBe(true);
+		expect(isQueueableSendStatus(425)).toBe(true);
+		expect(isQueueableSendStatus(429)).toBe(true);
+		expect(isQueueableSendStatus(500)).toBe(true);
+		expect(isQueueableSendStatus(503)).toBe(true);
+		expect(isQueueableSendStatus(400)).toBe(false);
+		expect(isQueueableSendStatus(401)).toBe(false);
+		expect(isQueueableSendStatus(403)).toBe(false);
+		expect(isQueueableSendStatus(404)).toBe(false);
+		expect(isQueueableSendStatus(409)).toBe(false);
+		expect(isQueueableSendStatus(413)).toBe(false);
+		expect(isQueueableSendStatus(201)).toBe(false);
+	});
+
+	it('builds a single-line clipped queue summary with a fallback', () => {
+		expect(shortQueueSummary('  hello\n  there  ', 'Fallback')).toBe('hello there');
+		expect(shortQueueSummary('', 'Photo')).toBe('Photo');
+		expect(shortQueueSummary(null, 'Voice message')).toBe('Voice message');
+		expect(shortQueueSummary('   \n\t ', 'Doodle')).toBe('Doodle');
+		const long = 'a'.repeat(200);
+		const clipped = shortQueueSummary(long, 'Fallback', 20);
+		expect(clipped).toHaveLength(20);
+		expect(clipped.endsWith('…')).toBe(true);
+		expect(shortQueueSummary('exactly twenty chars', 'x', 20)).toBe('exactly twenty chars');
 	});
 });
 

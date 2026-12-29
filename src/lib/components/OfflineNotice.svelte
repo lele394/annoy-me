@@ -15,7 +15,7 @@
 	}
 
 	let {
-		title = "You can't send this offline",
+		title = "You're offline — sends are queued",
 		body = OFFLINE_SEND_MESSAGE,
 		chatHint = true,
 		class: className = ''

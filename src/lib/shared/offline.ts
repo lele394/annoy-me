@@ -10,10 +10,31 @@ export const MEDIA_CACHE_NAME = 'annoy-media-v1';
 export const APP_SHELL_URL = '/';
 
 export const OFFLINE_SEND_MESSAGE =
-	"You're offline — you can't send this right now. Reconnect and try again.";
+	"You're offline — anything you send is prepared on this device, queued, and sent automatically when you're back online.";
 export const OFFLINE_SEND_HINT =
-	"Chat is different: messages you write there are saved on this device and sent automatically when you're back online.";
+	"Review or cancel queued sends on the Send tab. Chat messages queue the same way — nothing is lost.";
 export const OFFLINE_ACTION_MESSAGE = "You're offline — this needs a connection.";
+
+/**
+ * HTTP statuses that mean "try again later" for a prepared Send item: transport failures (0),
+ * timeouts/early hints (408/425), throttling (429) and server errors (5xx). Other 4xx are
+ * permanent validation/permission failures and are shown as failed queue items instead.
+ */
+export function isQueueableSendStatus(status: number): boolean {
+	return status === 0 || status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
+/** One-line queue summary: whitespace collapsed and clipped to `max` characters. */
+export function shortQueueSummary(
+	text: string | null | undefined,
+	fallback: string,
+	max = 120
+): string {
+	const flat = (text ?? '').replace(/\s+/g, ' ').trim();
+	if (!flat) return fallback;
+	const cap = Math.max(1, Math.floor(max));
+	return flat.length > cap ? `${flat.slice(0, cap - 1).trimEnd()}…` : flat;
+}
 
 /** The configured "Images loaded at once" amount, clamped to the settings range. */
 export function timelineWindowLimit(value: unknown): number {

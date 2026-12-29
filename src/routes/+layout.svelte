@@ -5,6 +5,7 @@
 	import { install } from '#lib/client/install.svelte.ts';
 	import { online } from '#lib/client/online.svelte.ts';
 	import { registerChatOutbox } from '#lib/client/chat-outbox.ts';
+	import { registerSendOutbox } from '#lib/client/send-outbox.ts';
 	import { startOutboxSync } from '#lib/client/outbox.svelte.ts';
 	import { update } from '#lib/client/update.svelte.ts';
 	import ToastHost from '#lib/components/ToastHost.svelte';
@@ -17,6 +18,7 @@
 	if (typeof window !== 'undefined') {
 		online.init();
 		registerChatOutbox();
+		registerSendOutbox();
 		startOutboxSync();
 	}
 

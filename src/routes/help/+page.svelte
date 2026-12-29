@@ -141,8 +141,8 @@
 				<dd class="text-[var(--ink-soft)]">The newest N sent photos/drawings are kept locally, where N is your "Images loaded at once" setting (Settings → History, 10–200). Videos are streamed originals and are not downloaded offline; the latest video keeps its poster for Home. Changing N takes effect on the next sync.</dd>
 			</div>
 			<div>
-				<dt class="font-semibold">Chat works offline, Send doesn't</dt>
-				<dd class="text-[var(--ink-soft)]">Chat messages, voice notes, photos, videos and stickers you send offline are saved as queued and go out in order when you reconnect. Notify, Picture, Draw and Voice in the Send tab need a connection and will tell you so rather than queueing. Read marks made offline sync too.</dd>
+				<dt class="font-semibold">Chat and Send both queue offline</dt>
+				<dd class="text-[var(--ink-soft)]">Chat messages, voice notes, photos, videos and stickers you send offline are saved as queued and go out in order when you reconnect. Notify, Picture, Draw and Voice are prepared on this device too: the text, compressed photo or video with its poster, drawing or voice clip (and location, if enabled) waits in the Send queue. The Send tab lists everything queued with its status and a Cancel/Dismiss button; items already being sent can't be cancelled. Read marks made offline sync too — Chat reactions, edits and deletes still need a connection.</dd>
 			</div>
 		</dl>
 	</section>

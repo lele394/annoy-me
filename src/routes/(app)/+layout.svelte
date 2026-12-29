@@ -296,7 +296,7 @@
 				class="flex items-center justify-center gap-2 rounded-full border-2 border-[var(--pop-border)] bg-[var(--butter)] px-4 py-1.5 font-display text-[13px] font-semibold text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
 			>
 				<Icon name="wifi-off" size={15} /> Offline — showing saved data{#if outbox.pendingCount > 0}{' · '}{outbox.pendingCount}
-					chat queued{/if}
+					queued{/if}
 			</div>
 		</div>
 	{/if}

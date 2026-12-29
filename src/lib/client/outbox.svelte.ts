@@ -4,22 +4,28 @@
 // Handlers return:
 //   { status: 'done' }                      → remove the item;
 //   { status: 'drop', error? }              → permanent failure: remove + let feature clean up;
-//   { status: 'retry', error? }             → keep it and stop this pass (network still down etc.).
+//   { status: 'retry', error?, payload? }   → keep it and stop this pass (network still down etc.);
+//   { status: 'failed', error, payload? }   → permanent failure kept in the list for the feature's
+//                                             UI (e.g. Send queue) to show + let the person dismiss.
+// A handler may return an updated `payload` with retry/failed (e.g. an already-uploaded media id)
+// so the next attempt does not repeat work.
 //
 // It flushes on launch, on `am:reconnected` (connectivity restored), on `am:resumed` (after the
 // session re-booted), when the tab becomes visible, and every 15 s while online.
+//
+// `items`, `pendingCount`, `failedCount` and `activeId` are reactive so pages can render the
+// queue (Send tab) and badges/banners can count waiting work.
 
 import { online } from './online.svelte.ts';
 import {
 	sendOutboxAll,
-	sendOutboxCount,
 	sendOutboxDelete,
 	sendOutboxPut,
 	type OutboxRecord
 } from './idb.ts';
 
 export interface OutboxEnqueueInput {
-	/** Globally unique id (Chat uses the local message id). */
+	/** Globally unique id (Chat uses the local message id; Send uses the message clientId). */
 	id: string;
 	kind: string;
 	/** Feature-specific data; defaults to {}. */
@@ -31,31 +37,60 @@ export interface OutboxEnqueueInput {
 export type OutboxOutcome =
 	| { status: 'done' }
 	| { status: 'drop'; error?: string }
-	| { status: 'retry'; error?: string };
+	| { status: 'retry'; error?: string; payload?: Record<string, unknown> }
+	| { status: 'failed'; error: string; payload?: Record<string, unknown> };
 
 export type OutboxHandler = (item: OutboxRecord) => Promise<OutboxOutcome>;
+/** Optional feature cleanup when a waiting/failed item is cancelled from the UI. */
+export type OutboxCancelHandler = (item: OutboxRecord) => void | Promise<void>;
 
 const FLUSH_INTERVAL_MS = 15_000;
 
 class OutboxManager {
-	/** Number of queued items (reactive for badges/banners). */
-	pendingCount = $state(0);
+	/**
+	 * All outbox records, oldest first (including failed items awaiting dismissal). Raw state:
+	 * the list is always replaced wholesale from IndexedDB, and record payloads (Blobs, nested
+	 * objects) must never become deep proxies or IDB structured-clone writes would fail.
+	 */
+	items = $state.raw<OutboxRecord[]>([]);
+	/** Id of the record currently being processed by a handler, or null. */
+	activeId = $state<string | null>(null);
+	/** Waiting/sending items (failed items are excluded — they need a decision, not a retry). */
+	pendingCount = $derived(this.items.reduce((count, item) => count + (item.failedAt ? 0 : 1), 0));
+	/** Items a handler marked as permanently failed and are still shown until cancelled. */
+	failedCount = $derived(this.items.reduce((count, item) => count + (item.failedAt ? 1 : 0), 0));
 
 	private handlers = new Map<string, OutboxHandler>();
+	private cancelHandlers = new Map<string, OutboxCancelHandler>();
 	private processing = false;
 	private started = false;
 
-	register(kind: string, handler: OutboxHandler): void {
+	register(kind: string, handler: OutboxHandler, onCancel?: OutboxCancelHandler): void {
 		this.handlers.set(kind, handler);
+		if (onCancel) this.cancelHandlers.set(kind, onCancel);
 	}
 
 	hasHandler(kind: string): boolean {
 		return this.handlers.has(kind);
 	}
 
+	/** Number of waiting/sending items, optionally only one kind (Chat uses this for its banner). */
+	pendingFor(kind?: string): number {
+		return this.items.reduce(
+			(count, item) =>
+				count + (!item.failedAt && (kind === undefined || item.kind === kind) ? 1 : 0),
+			0
+		);
+	}
+
+	/** Reload the reactive item list from IndexedDB. */
+	async refresh(): Promise<void> {
+		this.items = await sendOutboxAll();
+	}
+
+	/** Backwards-compatible alias used by older call sites. */
 	async refreshCount(): Promise<void> {
-		const count = await sendOutboxCount();
-		if (count !== this.pendingCount) this.pendingCount = count;
+		await this.refresh();
 	}
 
 	/** Persist a new outgoing item. Triggers a flush immediately unless `flush: false`. */
@@ -69,50 +104,90 @@ class OutboxManager {
 			attempts: 0,
 			lastAttemptAt: null,
 			lastError: null,
-			payload: input.payload ?? {}
+			failedAt: null,
+			// Snapshot removes any Svelte state proxies so IDB structured clone always succeeds.
+			payload: input.payload ? ($state.snapshot(input.payload) as Record<string, unknown>) : {}
 		};
 		await sendOutboxPut(record);
-		await this.refreshCount();
+		await this.refresh();
 		if (options.flush !== false && !online.offline) void this.flush();
 	}
 
-	/** Process queued items in order. Safe to call often — overlapping calls are ignored. */
+	/** Process waiting items in order (failed items are skipped). Safe to call often. */
 	async flush(): Promise<void> {
 		if (this.processing) return;
 		if (online.offline) {
-			await this.refreshCount();
+			await this.refresh();
 			return;
 		}
 		this.processing = true;
 		try {
 			for (let guard = 0; guard < 500; guard += 1) {
 				if (online.offline) break;
-				const items = await sendOutboxAll();
-				const next = items.find((item) => this.handlers.has(item.kind));
+				await this.refresh();
+				const next = this.items.find((item) => !item.failedAt && this.handlers.has(item.kind));
 				if (!next) break;
 				const handler = this.handlers.get(next.kind)!;
 				let outcome: OutboxOutcome;
+				this.activeId = next.id;
 				try {
 					outcome = await handler(next);
 				} catch (err) {
 					outcome = { status: 'retry', error: err instanceof Error ? err.message : String(err) };
+				} finally {
+					this.activeId = null;
 				}
 				if (outcome.status === 'done' || outcome.status === 'drop') {
 					await sendOutboxDelete(next.id);
+					continue;
+				}
+				const payload = outcome.payload ?? next.payload;
+				if (outcome.status === 'failed') {
+					await sendOutboxPut({
+						...next,
+						attempts: next.attempts + 1,
+						lastAttemptAt: Date.now(),
+						lastError: outcome.error,
+						failedAt: Date.now(),
+						payload
+					});
+					// Keep going: a failed item must not block the rest of the queue.
 					continue;
 				}
 				await sendOutboxPut({
 					...next,
 					attempts: next.attempts + 1,
 					lastAttemptAt: Date.now(),
-					lastError: outcome.error ?? null
+					lastError: outcome.error ?? null,
+					payload
 				});
 				break;
 			}
 		} finally {
+			this.activeId = null;
 			this.processing = false;
-			await this.refreshCount();
+			await this.refresh();
 		}
+	}
+
+	/**
+	 * Cancel one waiting (or failed) item. Returns false when it is already being sent or no longer
+	 * exists. The feature's optional cleanup hook runs after the record is removed.
+	 */
+	async cancel(id: string): Promise<boolean> {
+		const item = this.items.find((entry) => entry.id === id);
+		if (!item || this.activeId === id) return false;
+		await sendOutboxDelete(id);
+		await this.refresh();
+		const cleanup = this.cancelHandlers.get(item.kind);
+		if (cleanup) {
+			try {
+				await cleanup(item);
+			} catch {
+				// cancellation already succeeded locally; cleanup is best-effort
+			}
+		}
+		return true;
 	}
 
 	start(): void {
@@ -125,7 +200,7 @@ class OutboxManager {
 			if (document.visibilityState === 'visible') kick();
 		});
 		window.setInterval(kick, FLUSH_INTERVAL_MS);
-		void this.refreshCount().then(kick);
+		void this.refresh().then(kick);
 	}
 }
 

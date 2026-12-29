@@ -1,10 +1,16 @@
 <script lang="ts">
 	import type { Message } from '#lib/shared/types.ts';
-	import { api } from '#lib/client/api.ts';
-	import { isOfflineNow, sendFailureMessage } from '#lib/client/offline.ts';
+	import { api, errorMessage } from '#lib/client/api.ts';
+	import { isOfflineNow } from '#lib/client/offline.ts';
+	import { online } from '#lib/client/online.svelte.ts';
+	import {
+		isQueueableSendError,
+		queueSend,
+		type SendQueuePayload
+	} from '#lib/client/send-outbox.ts';
 	import { noteSent } from '#lib/client/send-state.svelte.ts';
-	import { OFFLINE_SEND_MESSAGE } from '#lib/shared/offline.ts';
 	import { session } from '#lib/client/session.svelte.ts';
+	import { shortQueueSummary } from '#lib/shared/offline.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { newUuid } from '#lib/client/uuid.ts';
 	import Icon from './Icon.svelte';
@@ -28,7 +34,9 @@
 	let error = $state<string | null>(null);
 	let pendingClientId = $state<string | null>(null);
 	let sentLabel = $state<string | null>(null);
+	let sentQueued = $state(false);
 
+	let offline = $derived(online.offline || session.offline || session.readOnly);
 	let busy = $derived(stage !== 'idle');
 	let trimmedText = $derived(text.trim());
 	let valid = $derived(trimmedText.length >= 1 && trimmedText.length <= maxLength);
@@ -48,15 +56,44 @@
 		error = null;
 	}
 
+	function buildQueuePayload(): SendQueuePayload {
+		return {
+			kind: mode,
+			title: quiet ? 'Quiet note' : 'Notify',
+			summary: shortQueueSummary(trimmedText, quiet ? 'Quiet note' : 'Notification'),
+			detail: quiet ? 'Quiet note' : preview ? 'Shows text' : 'Hidden notification text',
+			body: trimmedText,
+			preview: quiet ? false : preview
+		};
+	}
+
+	/** Prepare local text → queue it; used offline and when an online attempt loses connectivity. */
+	async function queueAndFinish(clientId: string, payload: SendQueuePayload): Promise<void> {
+		await queueSend(clientId, payload);
+		stage = 'idle';
+		pendingClientId = null;
+		sentQueued = true;
+		sentLabel = quiet ? 'Quiet note queued' : 'Notify queued';
+		noteSent(sentLabel, true);
+		toasts.show("Queued — sends when you're back online", 'success');
+	}
+
 	async function send(): Promise<void> {
 		if (busy || !valid) return;
 		error = null;
-		if (isOfflineNow()) {
-			error = OFFLINE_SEND_MESSAGE;
-			return;
-		}
 		if (!pendingClientId) pendingClientId = newUuid();
 		const clientId = pendingClientId;
+		const payload = buildQueuePayload();
+		if (isOfflineNow()) {
+			stage = 'sending';
+			try {
+				await queueAndFinish(clientId, payload);
+			} catch {
+				stage = 'idle';
+				error = "Couldn't save that to the send queue. Try again.";
+			}
+			return;
+		}
 		stage = 'sending';
 		try {
 			await api.post<{ message: Message }>('/api/v1/messages', {
@@ -67,18 +104,30 @@
 			});
 			stage = 'idle';
 			pendingClientId = null;
+			sentQueued = false;
 			const label = quiet ? 'Quiet note sent' : 'Notify sent';
 			noteSent(label);
 			toasts.show(quiet ? 'Sent quietly 🤫' : 'Sent — go annoy them 💥', 'success');
 			sentLabel = label;
 		} catch (err) {
+			if (isQueueableSendError(err)) {
+				try {
+					await queueAndFinish(clientId, payload);
+					return;
+				} catch {
+					stage = 'idle';
+					error = "Couldn't save that to the send queue. Try again.";
+					return;
+				}
+			}
 			stage = 'idle';
-			error = sendFailureMessage(err, 'Could not send that. Try again.');
+			error = errorMessage(err, 'Could not send that. Try again.');
 		}
 	}
 
 	function sendAnother(): void {
 		sentLabel = null;
+		sentQueued = false;
 		text = '';
 		preview = true;
 		error = null;
@@ -87,7 +136,7 @@
 </script>
 
 {#if sentLabel}
-	<SendSuccess label={sentLabel} onanother={sendAnother} />
+	<SendSuccess label={sentLabel} queued={sentQueued} onanother={sendAnother} />
 {:else}
 	<form
 		class="mt-4"
@@ -159,7 +208,17 @@
 			{:else}
 				<Icon name="send" size={19} />
 			{/if}
-			{busy ? 'Sending…' : quiet ? 'Send quietly' : 'Send notification'}
+			{busy
+				? offline
+					? 'Queueing…'
+					: 'Sending…'
+				: offline
+					? quiet
+						? 'Queue quietly'
+						: 'Queue notification'
+					: quiet
+						? 'Send quietly'
+						: 'Send notification'}
 		</button>
 	</form>
 {/if}
