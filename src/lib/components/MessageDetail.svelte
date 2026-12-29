@@ -88,6 +88,30 @@
 			? `https://www.openstreetmap.org/?mlat=${location.lat.toFixed(6)}&mlon=${location.lon.toFixed(6)}#map=16/${location.lat.toFixed(5)}/${location.lon.toFixed(5)}`
 			: ''
 	);
+	let deleteNoun = $derived(
+		message.kind === 'voice'
+			? 'voice message'
+			: message.kind === 'drawing'
+				? 'doodle'
+				: video
+					? 'video'
+					: message.kind === 'picture'
+						? 'picture'
+						: message.kind === 'silent'
+							? 'quiet note'
+							: 'message'
+	);
+	let confirmingDelete = $state(false);
+	let shownSeq = $state<number | null>(null);
+
+	// A different card in the same mounted sheet must never inherit an armed delete confirmation.
+	$effect(() => {
+		const seq = message.seq;
+		if (shownSeq === seq) return;
+		const hadSeq = shownSeq !== null;
+		shownSeq = seq;
+		if (hadSeq) confirmingDelete = false;
+	});
 </script>
 
 <div class="space-y-4">
@@ -218,6 +242,8 @@
 		</p>
 	{/if}
 
+	<AnswerInChat {message} {viewerRole} />
+
 	{#if location}
 		<div class="flex items-center gap-3 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--paper)] px-3.5 py-3">
 			<span
@@ -246,31 +272,72 @@
 		</div>
 	{/if}
 
-	{#if message.media}
-		<div class="flex flex-wrap items-center gap-2">
-			<a
-				class="btn btn-sm"
-				href={message.media.originalUrl}
-				download={`annoy-${message.seq}.${isAudioMime(message.media.mime)
-					? audioExtension(message.media.mime)
-					: video
-						? videoExtension(message.media.mime)
-						: imageExtension(message.media.mime)}`}
-				rel="noopener"
-			>
-				<Icon name="download" size={16} />
-				{isAudioMime(message.media.mime) ? 'Save voice message' : video ? 'Save video' : 'Save image'}
-			</a>
+	{#if message.media || (canDelete && ondelete)}
+		<div class="flex flex-wrap items-center justify-between gap-2" data-message-actions>
+			{#if message.media}
+				<a
+					class="btn btn-sm"
+					href={message.media.originalUrl}
+					download={`annoy-${message.seq}.${isAudioMime(message.media.mime)
+						? audioExtension(message.media.mime)
+						: video
+							? videoExtension(message.media.mime)
+							: imageExtension(message.media.mime)}`}
+					rel="noopener"
+					data-message-download
+				>
+					<Icon name="download" size={16} />
+					{isAudioMime(message.media.mime) ? 'Save voice message' : video ? 'Save video' : 'Save image'}
+				</a>
+			{/if}
+			{#if canDelete && ondelete}
+				<button
+					type="button"
+					class="btn btn-danger btn-sm"
+					disabled={busy}
+					aria-expanded={confirmingDelete}
+					data-message-delete
+					onclick={() => (confirmingDelete = true)}
+				>
+					<Icon name="trash" size={16} /> {busy ? 'Deleting…' : 'Delete'}
+				</button>
+			{/if}
 		</div>
 	{/if}
 
-	<AnswerInChat {message} {viewerRole} />
-
-	{#if canDelete && ondelete}
-		<div class="flex items-center justify-end border-t-2 border-dashed border-[var(--hairline)] pt-4">
-			<button type="button" class="btn btn-danger btn-sm" disabled={busy} onclick={() => ondelete(message)}>
-				<Icon name="trash" size={16} /> {busy ? 'Deleting…' : 'Delete'}
-			</button>
+	{#if confirmingDelete && canDelete && ondelete}
+		<div
+			class="rounded-[18px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] p-3"
+			role="alertdialog"
+			aria-label="Confirm delete"
+			data-delete-confirm
+		>
+			<p class="font-display text-[15px] leading-tight">Delete this {deleteNoun} for good?</p>
+			<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
+				This removes it for both of you. This can't be undone.
+			</p>
+			<div class="mt-2.5 flex flex-wrap items-center gap-2">
+				<button
+					type="button"
+					class="btn btn-sm"
+					disabled={busy}
+					data-delete-cancel
+					onclick={() => (confirmingDelete = false)}
+				>
+					Cancel
+				</button>
+				<button
+					type="button"
+					class="btn btn-danger btn-sm"
+					disabled={busy}
+					data-delete-confirm-button
+					onclick={() => {
+						if (confirmingDelete) void ondelete(message);
+					}}
+				>
+					<Icon name="trash" size={16} /> {busy ? 'Deleting…' : 'Delete for good'}
+				</button>
+			</div>
 		</div>
 	{/if}
 

@@ -588,7 +588,6 @@
 			toasts.show("You're offline — deleting needs a connection.", 'error');
 			return;
 		}
-		if (!window.confirm('Delete this message for good?')) return;
 		deleting = true;
 		try {
 			await api.del(`/api/v1/messages/${message.seq}`);

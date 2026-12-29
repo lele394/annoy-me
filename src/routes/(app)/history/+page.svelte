@@ -943,7 +943,6 @@
 					: isVideoMime(message.media?.mime)
 						? 'video'
 						: 'picture';
-		if (!window.confirm(`Delete this ${noun} for good?`)) return;
 		deleting = true;
 		try {
 			await api.del(`/api/v1/messages/${message.seq}`);
