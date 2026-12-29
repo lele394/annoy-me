@@ -1,7 +1,8 @@
 <script lang="ts">
 	// Home widget (top): the last image or video sent through Send (photo, video or drawing).
-	// Collapsed it is a compact line with a small thumbnail; expanded it shows the media inline
-	// with its caption and buttons to open the full detail sheet or the History timeline.
+	// It starts expanded so the latest photo/video is visible immediately; collapsing it turns it
+	// into a compact line with a small thumbnail. Expanded it shows the media inline with its
+	// caption and buttons to open the full detail sheet or the History timeline.
 	import type { Message, Role } from '#lib/shared/types.ts';
 	import { dayLabel, formatClock, timeAgo } from '#lib/client/format.ts';
 	import { isVideoMime } from '#lib/shared/media.ts';
@@ -23,7 +24,9 @@
 
 	let { message, viewerRole, otherName, nowMs, loading = false, offline = false, onopen }: Props = $props();
 
-	let expanded = $state(false);
+	// The Last media widget is the exception to the collapsed-by-default Home widgets: its photo/
+	// video preview is the primary content, so it starts open and can still be collapsed on tap.
+	let expanded = $state(true);
 
 	let media = $derived(message?.media ?? null);
 	let video = $derived(isVideoMime(media?.mime));
