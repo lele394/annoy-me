@@ -20,6 +20,10 @@ export default defineConfig(({ mode }) => {
 						filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 				},
 				adapter: adapter(),
+				// Root-absolute asset URLs in the SPA shell: the service worker serves the cached
+				// shell for ANY offline navigation (e.g. /send/notify, /chat), and relative
+				// `./_app/...` links would otherwise resolve under that path and miss the cache.
+				paths: { relative: false },
 				// The service worker is only registered in production builds. In dev, Vite's
 				// HMR module graph is not loadable inside a service worker (and caching fights HMR).
 				serviceWorker: { register: isProd },

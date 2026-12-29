@@ -412,6 +412,7 @@
 						const form = new FormData();
 						form.append('file', new File([file], file.name || 'video.mp4', { type: file.type || 'video/mp4' }));
 						form.append('poster', new File([poster.blob], 'poster.jpg', { type: 'image/jpeg' }));
+						form.append('tripId', tripRef);
 						const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
 						const payload: Record<string, unknown> = {
 							mediaId: uploaded.media.id,
@@ -436,6 +437,7 @@
 					}
 					const form = new FormData();
 					form.append('file', new File([blob], 'upload.jpg', { type: 'image/jpeg' }));
+					form.append('tripId', tripRef);
 					const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
 					const payload: Record<string, unknown> = {
 						mediaId: uploaded.media.id,

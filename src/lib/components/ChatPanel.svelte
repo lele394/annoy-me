@@ -1,6 +1,20 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
-	import { api, errorMessage } from '#lib/client/api.ts';
+	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
+	import {
+		CHAT_ACTION_FAILED_EVENT,
+		CHAT_DELETE_OUTBOX_KIND,
+		CHAT_EDIT_OUTBOX_KIND,
+		CHAT_OUTBOX_KIND,
+		CHAT_STATUS_EVENT,
+		cancelQueuedChatActions,
+		enqueueChatDeleteAction,
+		enqueueChatEditAction,
+		queueChatMessage,
+		withChatMessageLock
+	} from '#lib/client/chat-outbox.ts';
+	import { online } from '#lib/client/online.svelte.ts';
+	import { outbox } from '#lib/client/outbox.svelte.ts';
 	import { formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
 	import { isVideoFile } from '#lib/client/images.ts';
 	import {
@@ -20,21 +34,30 @@
 	import { spicy } from '#lib/client/spicy.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
+	import { stickerStore } from '#lib/client/stickers.svelte.ts';
 	import {
+		CHAT_DELETED_TEXT,
 		CHAT_NOTIFY_TAG,
 		CHAT_REACTIONS,
-		buildChatNotifyLine,
+		applyChatMutation,
 		buildChatReplyRef,
+		buildChatTypingPayload,
+		parseChatTypingPayload,
+		chatEntryStatus,
 		chatLocalBlobKeys,
 		chatLocalMediaFromWire,
+		chatPendingActionLabel,
 		chatReplyFallback,
+		chatStatusLabel,
 		normalizeChatAudioMime,
 		parseChatPayload,
+		type ChatDeletePayload,
+		type ChatEditPayload,
 		type ChatLocalMedia,
 		type ChatLocalMessage,
 		type ChatMessageStatus,
+		type ChatPendingAction,
 		type ChatReplyRef,
-		type ChatWireMedia,
 		type ChatWirePayload
 	} from '#lib/shared/chat.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
@@ -45,14 +68,15 @@
 		decryptLargeBlob,
 		decryptRaw,
 		decryptString,
-		encryptBlob,
-		encryptLargeBlob,
 		encryptString
 	} from '#lib/shared/spicy-crypto.ts';
-	import type { ChatBlobInfo, ChatEnvelopeListResponse, Role } from '#lib/shared/types.ts';
+	import type { ChatEnvelopeListResponse, Role, Sticker } from '#lib/shared/types.ts';
 	import Icon from './Icon.svelte';
 	import MediaViewer from './MediaViewer.svelte';
 	import Pip from './Pip.svelte';
+	import Sheet from './Sheet.svelte';
+	import StickerCropper from './StickerCropper.svelte';
+	import StickerPanel from './StickerPanel.svelte';
 
 	// E2E Chat panel: messages are encrypted/decrypted on this device with the dedicated Chat key
 	// (derived one-way from the E2E vault CEK, stored locally and auto-unlocked until manually
@@ -111,6 +135,9 @@
 	/** Swipe-right-to-reply: drag distance that engages reply, and the maximum bubble offset. */
 	const SWIPE_REPLY_THRESHOLD = 56;
 	const SWIPE_REPLY_MAX = 84;
+	/** Own-message long-press: opens the edit/delete sheet after this hold (movement cancels it). */
+	const LONG_PRESS_MS = 520;
+	const LONG_PRESS_MOVE_PX = 10;
 
 	let me = $derived(session.me);
 	let myRole = $derived<Role>(me?.user.role ?? 'owner');
@@ -131,6 +158,20 @@
 
 	// ---- local message window
 	let messages = $state<ChatLocalMessage[]>([]);
+	/** Queued edit/delete actions per message id (delete wins when both somehow exist). */
+	let pendingActionsByMessage = $derived.by(() => {
+		const map = new Map<string, ChatPendingAction>();
+		for (const item of outbox.items) {
+			if (item.failedAt) continue;
+			if (item.kind !== CHAT_EDIT_OUTBOX_KIND && item.kind !== CHAT_DELETE_OUTBOX_KIND) continue;
+			const targetId = typeof item.payload?.targetId === 'string' ? item.payload.targetId : '';
+			if (!targetId) continue;
+			const action: ChatPendingAction = item.kind === CHAT_DELETE_OUTBOX_KIND ? 'delete' : 'edit';
+			if (map.get(targetId) === 'delete') continue;
+			map.set(targetId, action);
+		}
+		return map;
+	});
 	let loadingInitial = $state(true);
 	let loaded = $state(false);
 	let loadError = $state<string | null>(null);
@@ -153,8 +194,67 @@
 		startX: number;
 		startY: number;
 		swiping: boolean;
+		/** Pending own-message long-press timer (null when not scheduled / already fired). */
+		longPressTimer: number | null;
+		/** True once the long press opened the action sheet; the release must not react/reply. */
+		longPressFired: boolean;
+		/** Pressed on a button inside the bubble (photo/album tile): only long-press, never swipe. */
+		noSwipe: boolean;
 	}
 	let swipeGesture: SwipeGesture | null = null;
+	/** While in the future, swallow the click a long-press would otherwise trigger (e.g. open a photo). */
+	let suppressBubbleClickUntil = 0;
+
+	// ---- own-message action sheet (long-press / right-click → Edit / Delete) -------------------
+	type MessageDialogMode = 'actions' | 'edit';
+	interface MessageDialogState {
+		id: string;
+		mode: MessageDialogMode;
+	}
+	let messageDialog = $state<MessageDialogState | null>(null);
+
+	// ---- typing indicator (ephemeral encrypted signals over SSE; see ChatPanel typing section) ---
+	let partnerTyping = $state(false);
+	let partnerTypingTimer: number | undefined;
+	let typingSource: EventSource | null = null;
+	let localTypingIdleTimer: number | undefined;
+	let typingPostInFlight = false;
+	let lastTypingPostAt = 0;
+
+	// ---- sticker box + cropper (own library, cached per person; see client/stickers.svelte.ts) ----
+	let stickerPanelOpen = $state(false);
+	let stickerCropFile = $state<File | null>(null);
+	let stickerInputEl = $state<HTMLInputElement | undefined>(undefined);
+
+	$effect(() => {
+		if (typeof document === 'undefined') return;
+		// Collapse the dock (and drop its reserved bottom padding) while the sticker box is open.
+		document.documentElement.classList.toggle('chat-stickers-open', stickerPanelOpen);
+		return () => document.documentElement.classList.remove('chat-stickers-open');
+	});
+
+	let dialogEditText = $state('');
+	let dialogBusy = $state<'edit' | 'delete' | null>(null);
+	let dialogError = $state<string | null>(null);
+	let dialogInputEl = $state<HTMLTextAreaElement | undefined>(undefined);
+	let dialogMessage = $derived(
+		messageDialog ? (messages.find((m) => m.id === messageDialog?.id) ?? null) : null
+	);
+	let dialogTitle = $derived(
+		messageDialog?.mode === 'edit'
+			? 'Edit message'
+			: dialogMessage?.media?.kind === 'sticker'
+				? 'Sticker'
+				: 'Message'
+	);
+	let dialogCanSave = $derived.by(() => {
+		const target = dialogMessage;
+		if (!target || target.deletedAt !== undefined || dialogBusy !== null) return false;
+		const text = dialogEditText.trim();
+		if (text === target.text) return false;
+		if (!text && !target.media) return false;
+		return true;
+	});
 
 	let listEl = $state<HTMLDivElement | undefined>(undefined);
 	let contentEl = $state<HTMLDivElement | undefined>(undefined);
@@ -496,20 +596,26 @@
 	let syncing = false;
 	let syncError = $state<string | null>(null);
 
+	/** Number of durable outbox items waiting (queued Chat messages); reactive for the status line. */
+	let queuedCount = $derived(outbox.pendingFor(CHAT_OUTBOX_KIND));
+
 	/** Sticky top-banner status line (always visible, even when scrolled deep into the list). */
-	let bannerStatus = $derived(
-		syncError
-			? syncError
-			: loadingInitial
-				? 'Loading messages on this device…'
-				: sliding && hasOlder
-					? 'Loading older messages…'
-					: loaded && messages.length > 0 && !hasOlder
-						? 'Start of the conversation'
-						: hasOlder && nearTop
-							? 'Scroll up for older messages'
-							: 'End-to-end encrypted · stored on this device'
-	);
+	let bannerStatus = $derived.by(() => {
+		if (loadingInitial) return 'Loading messages on this device…';
+		if (sliding && hasOlder) return 'Loading older messages…';
+		if (partnerTyping) return 'typing…';
+		if (queuedCount > 0) {
+			const label = `${queuedCount} ${queuedCount === 1 ? 'message' : 'messages'} queued`;
+			return online.uiOffline
+				? `${label} — sends when you're back online`
+				: `${label} — sending…`;
+		}
+		if (online.uiOffline) return 'Offline — showing saved messages on this device';
+		if (syncError) return syncError;
+		if (loaded && messages.length > 0 && !hasOlder) return 'Start of the conversation';
+		if (hasOlder && nearTop) return 'Scroll up for older messages';
+		return 'End-to-end encrypted · stored on this device';
+	});
 	$effect(() => {
 		onstatus?.(bannerStatus);
 	});
@@ -519,25 +625,6 @@
 		if (res.status === 401) window.dispatchEvent(new CustomEvent('am:unauthorized'));
 		if (!res.ok) throw new Error(`Request failed (${res.status}).`);
 		return new Uint8Array(await res.arrayBuffer());
-	}
-
-	async function uploadChatBlob(blob: Blob): Promise<ChatBlobInfo> {
-		const form = new FormData();
-		form.append('file', blob, 'blob.bin');
-		const res = await api.upload<{ blob: ChatBlobInfo }>('/api/v1/chat/blobs', form);
-		return res.blob;
-	}
-
-	function wireMedia(local: ChatLocalMedia, fullBlobId: string, thumbBlobId: string | null): ChatWireMedia {
-		return {
-			kind: local.kind,
-			mime: local.mime,
-			width: local.width,
-			height: local.height,
-			durationMs: local.durationMs,
-			fullBlobId,
-			thumbBlobId
-		};
 	}
 
 	async function onNewLocalMessages(added: number): Promise<void> {
@@ -565,7 +652,7 @@
 	 * that this device hasn't confirmed yet. Only runs while the tab is visible + unlocked.
 	 */
 	async function sendReadReceiptsForVisible(): Promise<void> {
-		if (disposed || !spicy.chatReady || document.visibilityState !== 'visible') return;
+		if (disposed || !spicy.chatReady || online.offline || document.visibilityState !== 'visible') return;
 		const key = spicy.chatKey;
 		if (!key) return;
 		const eligible = messages
@@ -606,11 +693,14 @@
 	}
 
 	async function syncEnvelopes(): Promise<void> {
-		if (syncing || disposed || !spicy.chatReady) return;
+		if (syncing || disposed || !spicy.chatReady || online.offline) return;
 		const key = spicy.chatKey;
 		if (!key) return;
 		syncing = true;
 		let failed = false;
+		// Message envelopes whose processing failed in this pass: an edit/delete for one of them
+		// stays unacknowledged so it is retried once the original message lands.
+		const failedMessageIds = new Set<string>();
 		try {
 			for (let round = 0; round < 5; round += 1) {
 				if (disposed || !spicy.chatReady) return;
@@ -620,11 +710,13 @@
 				const ackIds: string[] = [];
 				let added = 0;
 				for (const env of res.envelopes) {
+					let envelopeTargetId: string | null = null;
 					try {
 						const plain = await decryptString(key, base64ToBytes(env.ciphertext));
 						const payload = parseChatPayload(JSON.parse(plain));
 						if (!payload) throw new Error('unsupported payload');
 						if (payload.type === 'message') {
+							envelopeTargetId = payload.id;
 							if (payload.id !== env.id) throw new Error('id mismatch');
 							const existing = await chatGetMessage(env.id);
 							if (existing) {
@@ -666,12 +758,15 @@
 								...(payload.albumId ? { albumId: payload.albumId } : {})
 							};
 							await chatPutMessage(local);
+							// Their message arrived: they're no longer just typing.
+							if (env.sender !== myRole) clearPartnerTyping();
 							added += 1;
 							ackIds.push(env.id);
 						} else if (payload.type === 'reaction') {
 							// Reaction (emoji or null) by the envelope's sender on an existing local message.
+							// Tombstoned messages keep no reactions, so late reactions are acknowledged + dropped.
 							const target = await chatGetMessage(payload.targetId);
-							if (target) {
+							if (target && target.deletedAt === undefined) {
 								if (target.reactions[env.sender] !== payload.emoji) {
 									const updated: ChatLocalMessage = {
 										...target,
@@ -686,6 +781,42 @@
 								}
 							}
 							ackIds.push(env.id);
+						} else if (payload.type === 'edit' || payload.type === 'delete') {
+							// Sender-only mutation for a local message: edit text/caption or soft-delete
+							// (tombstone). Only the original sender's devices may change it.
+							const target = await chatGetMessage(payload.targetId);
+							if (!target) {
+								// Unknown message on this device (e.g. linked after the original envelope was
+								// cleaned up): acknowledge + ignore. But if its message envelope failed earlier in
+								// this same pass, retry so the edit/delete is not lost to ordering.
+								if (failedMessageIds.has(payload.targetId)) throw new Error('original message pending');
+								ackIds.push(env.id);
+							} else if (target.sender !== env.sender) {
+								ackIds.push(env.id);
+							} else {
+								const result = applyChatMutation(target, payload, env.id);
+								if (result.changed) {
+									const updated = result.message;
+									await chatPutMessage(updated);
+									if (payload.type === 'delete') {
+										await removeMessageMedia(target);
+										if (!disposed) {
+											if (viewer?.items.some((item) => item.id === target.id)) closeViewer();
+											if (replyTarget?.id === target.id) replyTarget = null;
+											if (reactingId === target.id) reactingId = null;
+										}
+									}
+									if (!disposed) {
+										messages = messages.map((m) => (m.id === updated.id ? updated : m));
+										if (messageDialog?.id === updated.id && updated.deletedAt !== undefined) {
+											messageDialog = null;
+											dialogEditText = '';
+											dialogError = null;
+										}
+									}
+								}
+								ackIds.push(env.id);
+							}
 						} else {
 							// Encrypted read receipt: mark our own messages as read on this device.
 							for (const targetId of payload.targetIds) {
@@ -695,6 +826,7 @@
 						}
 					} catch {
 						failed = true;
+						if (envelopeTargetId) failedMessageIds.add(envelopeTargetId);
 						// Leave this envelope unacknowledged so it is retried on the next poll.
 					}
 				}
@@ -709,11 +841,136 @@
 				if (res.envelopes.length < 50) break;
 			}
 			syncError = failed ? "Some messages couldn't be decrypted yet — retrying." : null;
+			if (!disposed && !online.offline && queuedCount === 0) void sendReadReceiptsForVisible();
 		} catch (err) {
-			if (!disposed) syncError = errorMessage(err, "Couldn't check for new messages.");
+			if (!disposed) {
+				// Offline is a normal state for Chat (saved history stays usable): no error line,
+				// the banner shows the offline/queued status instead.
+				syncError =
+					err instanceof ApiError && err.status === 0
+						? null
+						: errorMessage(err, "Couldn't check for new messages.");
+			}
 		} finally {
 			syncing = false;
 		}
+	}
+
+	// ---- typing indicator (ephemeral, E2E-encrypted, SSE) ---------------------------------
+
+	/** Hide the incoming typing indicator and cancel its 1-second expiry timer. */
+	function clearPartnerTyping(): void {
+		if (partnerTypingTimer !== undefined) {
+			window.clearTimeout(partnerTypingTimer);
+			partnerTypingTimer = undefined;
+		}
+		if (partnerTyping) partnerTyping = false;
+	}
+
+	/** Show the incoming typing indicator and (re)start the 1s "no more typing" hide timer. */
+	function markPartnerTyping(): void {
+		if (disposed) return;
+		partnerTyping = true;
+		if (partnerTypingTimer !== undefined) window.clearTimeout(partnerTypingTimer);
+		partnerTypingTimer = window.setTimeout(() => {
+			partnerTypingTimer = undefined;
+			partnerTyping = false;
+		}, LIMITS.chatTypingHideMs);
+		if (pinnedToBottom && loaded && !hasNewer) {
+			void tick().then(() => {
+				if (!disposed && partnerTyping && pinnedToBottom && !hasNewer) scrollToBottom();
+			});
+		}
+	}
+
+	/** Decrypt one opaque typing ciphertext from the SSE stream and show the indicator if valid. */
+	async function onTypingCiphertext(ciphertext: string): Promise<void> {
+		const key = spicy.chatKey;
+		if (!key || disposed) return;
+		try {
+			const plain = await decryptString(key, base64ToBytes(ciphertext));
+			const payload = parseChatTypingPayload(JSON.parse(plain));
+			if (!payload || disposed) return;
+			markPartnerTyping();
+		} catch {
+			// Wrong key or malformed signal: ignore silently; the indicator simply isn't shown.
+		}
+	}
+
+	function stopTypingStream(): void {
+		if (typingSource) {
+			typingSource.close();
+			typingSource = null;
+		}
+		clearPartnerTyping();
+	}
+
+	/**
+	 * Open the live typing stream (visible Chat only). SSE delivers the other person's encrypted
+	 * typing signals immediately (the regular 2.5 s envelope poll is far too slow for this); the
+	 * browser reconnects automatically if the stream drops.
+	 */
+	function startTypingStream(): void {
+		if (typingSource || disposed || !spicy.chatReady || online.offline || document.visibilityState !== 'visible') return;
+		if (typeof EventSource === 'undefined') return;
+		const source = new EventSource('/api/v1/chat/typing');
+		typingSource = source;
+		source.addEventListener('typing', (event) => {
+			if (typingSource !== source) return;
+			try {
+				const data = JSON.parse((event as MessageEvent<string>).data) as { ciphertext?: unknown };
+				if (typeof data.ciphertext === 'string') void onTypingCiphertext(data.ciphertext);
+			} catch {
+				// ignore malformed SSE data
+			}
+		});
+		source.onerror = () => {
+			// EventSource retries automatically while CONNECTING; if it closed for good, the next
+			// visibility/foreground event reopens it.
+			if (typingSource === source && source.readyState === EventSource.CLOSED) {
+				typingSource = null;
+				clearPartnerTyping();
+			}
+		};
+	}
+
+	/** Stop signalling after sending a message (there is nothing left to report). */
+	function stopLocalTyping(): void {
+		if (localTypingIdleTimer !== undefined) {
+			window.clearTimeout(localTypingIdleTimer);
+			localTypingIdleTimer = undefined;
+		}
+		lastTypingPostAt = 0;
+	}
+
+	/**
+	 * Called on every composer input. While input keeps changing, encrypts and posts a typing
+	 * signal at most every 450 ms; after 1 s without input the throttle resets and signalling
+	 * stops. The receiver hides its indicator 1 s after the last signal. Best-effort only.
+	 */
+	function noteLocalTyping(): void {
+		if (disposed || !spicy.chatReady || online.offline) return;
+		const key = spicy.chatKey;
+		if (!key) return;
+		if (localTypingIdleTimer !== undefined) window.clearTimeout(localTypingIdleTimer);
+		localTypingIdleTimer = window.setTimeout(() => {
+			localTypingIdleTimer = undefined;
+			lastTypingPostAt = 0;
+		}, LIMITS.chatTypingIdleMs);
+		const now = performance.now();
+		if (typingPostInFlight || now - lastTypingPostAt < LIMITS.chatTypingThrottleMs) return;
+		lastTypingPostAt = now;
+		typingPostInFlight = true;
+		void (async () => {
+			try {
+				const cipher = await encryptString(key, JSON.stringify(buildChatTypingPayload()));
+				await api.post('/api/v1/chat/typing', { ciphertext: bytesToBase64(cipher) });
+			} catch {
+				// Best effort: a missed signal only delays/hides the indicator.
+			} finally {
+				typingPostInFlight = false;
+			}
+		})();
 	}
 
 	// ---- composer: draft, attachments, voice recording ------------------------------------
@@ -791,6 +1048,7 @@
 	function onDraftInput(event: Event & { currentTarget: HTMLTextAreaElement }): void {
 		draft = event.currentTarget.value;
 		composerError = null;
+		noteLocalTyping();
 		void autoGrow();
 	}
 
@@ -921,6 +1179,7 @@
 
 	async function startRecording(): Promise<void> {
 		if (recording || voiceStarting || sending) return;
+		closeStickerPanel();
 		voiceError = null;
 		composerError = null;
 		if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -1084,55 +1343,20 @@
 		};
 	}
 
-	async function encryptAndUploadMedia(
-		key: CryptoKey,
-		localMedia: ChatLocalMedia,
-		fullPlain: Blob,
-		thumbPlain: Blob | null
-	): Promise<{ wire: ChatWireMedia; blobIds: string[] }> {
-		sendStage = 'encrypting';
-		if (localMedia.kind === 'video' && thumbPlain) {
-			const [fullCipher, posterCipher] = await Promise.all([
-				encryptLargeBlob(key, fullPlain),
-				encryptBlob(key, thumbPlain)
-			]);
-			sendStage = 'uploading';
-			const [fullUp, posterUp] = await Promise.all([
-				uploadChatBlob(fullCipher),
-				uploadChatBlob(posterCipher)
-			]);
-			return {
-				wire: wireMedia(localMedia, fullUp.id, posterUp.id),
-				blobIds: [fullUp.id, posterUp.id]
-			};
-		}
-		const cipher = await encryptBlob(key, fullPlain);
-		sendStage = 'uploading';
-		const uploaded = await uploadChatBlob(cipher);
-		return { wire: wireMedia(localMedia, uploaded.id, null), blobIds: [uploaded.id] };
-	}
-
-	async function encryptedPreviewLine(
-		key: CryptoKey,
-		text: string,
-		mediaKind: ChatLocalMedia['kind'] | null
-	): Promise<string | undefined> {
-		const notifyKey = spicy.chatNotifyKey;
-		if (!notifyKey) return undefined;
-		try {
-			return bytesToBase64(await encryptString(notifyKey, buildChatNotifyLine(text, mediaKind)));
-		} catch {
-			return undefined;
-		}
+	/** Strictly increasing local timestamp so queued messages keep their send order. */
+	function nextLocalCreatedAt(): number {
+		const last = messages.length > 0 ? messages[messages.length - 1].createdAt : 0;
+		return Math.max(Date.now(), last + 1);
 	}
 
 	/**
-	 * Send several photos/videos picked together: one encrypted message/envelope per file (so a
-	 * failure only affects that file), sharing an `albumId` so every device renders them as one
-	 * grouped album bubble. The caption/reply belong to the first item; each file can succeed or
-	 * fail independently and failed files return to the composer tray for retry.
+	 * Queue several photos/videos picked together: one queued local message per file sharing an
+	 * `albumId`, so every device renders them as one grouped album bubble. All items are prepared
+	 * locally (works offline) and added to the outbox before one flush; preparation failures return
+	 * to the composer tray for retry.
 	 */
-	async function sendAttachmentBatch(key: CryptoKey, items: PendingAttachment[], text: string): Promise<void> {
+	async function sendAttachmentBatch(items: PendingAttachment[], text: string): Promise<void> {
+		stopLocalTyping();
 		sending = true;
 		composerError = null;
 		sendStage = 'preparing';
@@ -1140,14 +1364,14 @@
 		// Plain copies: $state proxies cannot be structured-cloned into IndexedDB.
 		const savedReply: ChatReplyRef | null = replyTarget ? { ...replyTarget } : null;
 		const albumId = crypto.randomUUID();
-		const baseCreatedAt = Date.now();
+		const baseCreatedAt = nextLocalCreatedAt();
 		// Keep preview URLs alive until each item settles (failed items go back into the tray).
 		attachments = [];
 		draft = '';
 		replyTarget = null;
 		await autoGrow();
 		const failed: PendingAttachment[] = [];
-		let sentCount = 0;
+		let localQueued = 0;
 		let firstError: unknown = null;
 		try {
 			for (let i = 0; i < items.length; i += 1) {
@@ -1158,8 +1382,7 @@
 				const keys = chatLocalBlobKeys(id);
 				const caption = i === 0 ? text : '';
 				const reply = i === 0 && savedReply ? savedReply : null;
-				let inserted = false;
-				let relayAccepted = false;
+				let queued = false;
 				try {
 					sendStage = 'preparing';
 					const prepared = await prepareAttachmentMedia(att);
@@ -1172,52 +1395,20 @@
 						text: caption,
 						media: prepared.localMedia,
 						reactions: { owner: null, partner: null },
-						status: 'sending',
+						status: 'queued',
 						albumId,
 						...(reply ? { replyTo: reply } : {})
 					};
-					await chatPutMessage(optimistic);
-					inserted = true;
-					await jumpToLatest();
-					const uploaded = await encryptAndUploadMedia(
-						key,
-						prepared.localMedia,
-						prepared.fullPlain,
-						prepared.thumbPlain
-					);
-					const payload: ChatWirePayload = {
-						v: 1,
-						type: 'message',
-						id,
-						createdAt,
-						text: caption,
-						media: uploaded.wire,
-						albumId,
-						...(reply ? { replyTo: reply } : {})
-					};
-					sendStage = 'encrypting';
-					const cipher = await encryptString(key, JSON.stringify(payload));
-					const preview = await encryptedPreviewLine(key, caption, prepared.localMedia.kind);
-					sendStage = 'uploading';
-					await api.post('/api/v1/chat/envelopes', {
-						id,
-						ciphertext: bytesToBase64(cipher),
-						blobIds: uploaded.blobIds,
-						...(preview ? { preview } : {})
-					});
-					relayAccepted = true;
-					const stored: ChatLocalMessage = { ...optimistic, status: 'sent' };
-					await chatPutMessage(stored);
-					if (!disposed) messages = messages.map((m) => (m.id === id ? { ...m, status: 'sent' } : m));
-					sentCount += 1;
+					await queueChatMessage(optimistic, { deferFlush: true });
+					queued = true;
+					localQueued += 1;
 					try {
 						URL.revokeObjectURL(att.previewUrl);
 					} catch {
 						// ignore
 					}
 				} catch (err) {
-					if (inserted && !relayAccepted) {
-						revokeMessageMedia(id);
+					if (!queued) {
 						await chatDeleteMessage(id).catch(() => {});
 						await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
 					}
@@ -1225,7 +1416,10 @@
 					if (firstError === null) firstError = err;
 				}
 			}
-			if (sentCount > 0) await jumpToLatest().catch(() => {});
+			if (localQueued > 0) {
+				await jumpToLatest().catch(() => {});
+				void outbox.flush();
+			}
 			if (failed.length > 0) {
 				if (!disposed) {
 					attachments = [...attachments, ...failed.map((att) => ({ ...att, key: crypto.randomUUID() }))];
@@ -1239,7 +1433,7 @@
 					}
 				}
 				const captionLost = failed.some((att) => att.key === items[0].key);
-				if (sentCount === 0 || captionLost) {
+				if (localQueued === 0 || captionLost) {
 					if (!draft.trim()) draft = savedDraft;
 					if (!replyTarget) replyTarget = savedReply;
 				}
@@ -1250,7 +1444,7 @@
 				composerError =
 					failed.length === items.length
 						? reason
-						: `${failed.length} of ${items.length} couldn't be sent — ${reason}`;
+						: `${failed.length} of ${items.length} couldn't be queued — ${reason}`;
 			}
 			await autoGrow();
 		} finally {
@@ -1262,8 +1456,7 @@
 
 	async function sendMessage(): Promise<void> {
 		if (sending || voiceBusy) return;
-		const key = spicy.chatKey;
-		if (!key) return;
+		if (!spicy.chatKey) return;
 		const text = draft.trim();
 		const voice = voiceBlob;
 		const atts = attachments.map((item) => ({
@@ -1280,18 +1473,15 @@
 			composerError = `Messages can be up to ${MAX_TEXT} characters.`;
 			return;
 		}
-		if (navigator.onLine === false) {
-			composerError = "You're offline — reconnect to send.";
-			return;
-		}
 		if (!voice && atts.length > 1) {
-			await sendAttachmentBatch(key, atts, text);
+			await sendAttachmentBatch(atts, text);
 			return;
 		}
+		stopLocalTyping();
 		sending = true;
 		composerError = null;
 		const id = crypto.randomUUID();
-		const createdAt = Date.now();
+		const createdAt = nextLocalCreatedAt();
 		const keys = chatLocalBlobKeys(id);
 		const savedDraft = draft;
 		// Plain copy: $state proxies cannot be structured-cloned into IndexedDB.
@@ -1299,14 +1489,13 @@
 		const savedAttachment = att;
 		const savedVoice = voice ? { blob: voice, durationMs: Math.max(1, Math.round(voiceDurationMs)) } : null;
 		let inserted = false;
-		let relayAccepted = false;
 		try {
 			let localMedia: ChatLocalMedia | null = null;
 			let fullPlain: Blob | null = null;
 			let thumbPlain: Blob | null = null;
 
-			// 1) Prepare the plaintext locally first (no network yet) so the optimistic bubble can
-			//    show the right media while the encrypted envelope is uploading.
+			// 1) Prepare the plaintext locally first (no network needed) so the bubble can show the
+			//    right media immediately — online or offline.
 			if (voice) {
 				const mime = normalizeChatAudioMime(voice.type);
 				fullPlain = new Blob([voice], { type: mime });
@@ -1329,7 +1518,9 @@
 				if (thumbPlain) await chatPutBlob(keys.thumb, thumbPlain);
 			}
 
-			// 2) Optimistic local message (status 'sending' → dash), shown immediately at the bottom.
+			// 2) Save the message locally and queue it in the durable outbox. Online it flushes right
+			//    away (encrypt → upload ciphertext → relay); offline it waits as "queued" and sends
+			//    automatically when a connection returns.
 			const optimistic: ChatLocalMessage = {
 				id,
 				createdAt,
@@ -1337,10 +1528,10 @@
 				text,
 				media: localMedia,
 				reactions: { owner: null, partner: null },
-				status: 'sending',
+				status: 'queued',
 				...(savedReply ? { replyTo: savedReply } : {})
 			};
-			await chatPutMessage(optimistic);
+			await queueChatMessage(optimistic);
 			inserted = true;
 			draft = '';
 			replyTarget = null;
@@ -1350,49 +1541,13 @@
 			composerError = null;
 			await autoGrow();
 			await jumpToLatest();
-
-			// 3) Encrypt everything on this device and upload only ciphertext.
-			let wire: ChatWireMedia | null = null;
-			let blobIds: string[] = [];
-			if (localMedia && fullPlain) {
-				const uploaded = await encryptAndUploadMedia(key, localMedia, fullPlain, thumbPlain);
-				wire = uploaded.wire;
-				blobIds = uploaded.blobIds;
-			}
-			const payload: ChatWirePayload = {
-				v: 1,
-				type: 'message',
-				id,
-				createdAt,
-				text,
-				media: wire,
-				...(savedReply ? { replyTo: savedReply } : {})
-			};
-			sendStage = 'encrypting';
-			const cipher = await encryptString(key, JSON.stringify(payload));
-			const preview = await encryptedPreviewLine(key, text, localMedia?.kind ?? null);
-			sendStage = 'uploading';
-			await api.post('/api/v1/chat/envelopes', {
-				id,
-				ciphertext: bytesToBase64(cipher),
-				blobIds,
-				...(preview ? { preview } : {})
-			});
-			relayAccepted = true;
-
-			// 4) Relay accepted the envelope → grey dot ("received" by the relay); read receipts
-			//    from the other person will later flip it to the coloured read dot.
-			const storedMessage: ChatLocalMessage = { ...optimistic, status: 'sent' };
-			await chatPutMessage(storedMessage);
-			if (!disposed) {
-				messages = messages.map((m) => (m.id === id ? { ...m, status: 'sent' } : m));
-			}
 		} catch (err) {
-			if (inserted && !relayAccepted) {
+			// Never leave orphaned local blobs behind if preparation/queueing failed part-way.
+			await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
+			if (inserted) {
 				// Roll back the optimistic bubble + local blobs and put the draft back in the composer.
 				revokeMessageMedia(id);
 				await chatDeleteMessage(id).catch(() => {});
-				await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
 				await jumpToLatest().catch(() => {});
 				// Keep anything typed while the send was in flight instead of overwriting it.
 				if (!draft.trim()) draft = savedDraft;
@@ -1416,7 +1571,135 @@
 			composerError =
 				err instanceof Error && !(err as { status?: number }).status
 					? err.message
-					: errorMessage(err, "Couldn't send that message.");
+					: errorMessage(err, "Couldn't save that message.");
+		} finally {
+			sending = false;
+			sendStage = 'idle';
+		}
+	}
+
+	// ---- sticker box, cropper + sending stickers -------------------------------------------
+
+	function closeStickerPanel(): void {
+		if (stickerPanelOpen) stickerPanelOpen = false;
+	}
+
+	function toggleStickerPanel(): void {
+		if (sending || voiceStarting) return;
+		if (stickerPanelOpen) {
+			stickerPanelOpen = false;
+			return;
+		}
+		attachMenuOpen = false;
+		reactingId = null;
+		stickerPanelOpen = true;
+		void stickerStore.refresh();
+	}
+
+	function toggleAttachMenu(): void {
+		if (sending) return;
+		closeStickerPanel();
+		attachMenuOpen = !attachMenuOpen;
+	}
+
+	/** The "+" tile in the sticker box opens the gallery picker; a chosen image goes to the cropper. */
+	function onStickerFilePicked(event: Event): void {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0] ?? null;
+		input.value = '';
+		if (!file) return;
+		const looksLikeImage =
+			file.type.toLowerCase().startsWith('image/') ||
+			/\.(jpe?g|png|webp|heic|heif|gif|bmp|avif)$/i.test(file.name);
+		if (!looksLikeImage) {
+			toasts.show('Pick an image from your gallery to turn into a sticker.', 'error');
+			return;
+		}
+		if (file.size > LIMITS.stickerMaxSourceBytes) {
+			const mb = Math.round(LIMITS.stickerMaxSourceBytes / (1024 * 1024));
+			toasts.show(`That image is too large — pick one under ${mb} MB.`, 'error');
+			return;
+		}
+		stickerCropFile = file;
+	}
+
+	function closeStickerCropper(): void {
+		stickerCropFile = null;
+	}
+
+	/** Cropper callback: upload the cropped/compressed image, cache it, and refresh the box. */
+	async function saveStickerBlob(blob: Blob): Promise<void> {
+		await stickerStore.addSticker(blob);
+		stickerCropFile = null;
+		if (!disposed) toasts.show('Sticker added', 'success');
+	}
+
+	/**
+	 * Send one sticker as an encrypted Chat message (media kind `sticker`): the cached WebP is
+	 * encrypted/uploaded like any other Chat attachment, so only the other person can decrypt it.
+	 * The sender's sticker library itself is never shared. Any active reply target is attached.
+	 */
+	async function sendSticker(sticker: Sticker): Promise<void> {
+		if (sending || voiceBusy) return;
+		if (!spicy.chatKey) return;
+		const stickerBlob = stickerStore.blobFor(sticker.id);
+		if (!stickerBlob) {
+			toasts.show("Couldn't load that sticker yet — try again in a moment.", 'error');
+			return;
+		}
+		stopLocalTyping();
+		sending = true;
+		composerError = null;
+		const id = crypto.randomUUID();
+		const createdAt = nextLocalCreatedAt();
+		const keys = chatLocalBlobKeys(id);
+		const savedReply: ChatReplyRef | null = replyTarget ? { ...replyTarget } : null;
+		let inserted = false;
+		try {
+			const fullPlain = new Blob([stickerBlob], { type: 'image/webp' });
+			const localMedia: ChatLocalMedia = {
+				kind: 'sticker',
+				mime: 'image/webp',
+				width: Math.max(1, Math.round(sticker.width)),
+				height: Math.max(1, Math.round(sticker.height)),
+				durationMs: null,
+				posterMime: null
+			};
+			await chatPutBlob(keys.full, fullPlain);
+			const optimistic: ChatLocalMessage = {
+				id,
+				createdAt,
+				sender: myRole,
+				text: '',
+				media: localMedia,
+				reactions: { owner: null, partner: null },
+				status: 'queued',
+				...(savedReply ? { replyTo: savedReply } : {})
+			};
+			// Queue it (works offline); the outbox bumps the sticker's latest-use order once the
+			// encrypted message has actually been accepted by the relay.
+			await queueChatMessage(optimistic, { payload: { stickerId: sticker.id } });
+			inserted = true;
+			replyTarget = null;
+			if (!disposed) {
+				// The sticker panel sends directly (no textarea focus); leave it open for more.
+				await jumpToLatest();
+			} else {
+				await autoGrow();
+			}
+		} catch (err) {
+			await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
+			if (inserted) {
+				revokeMessageMedia(id);
+				await chatDeleteMessage(id).catch(() => {});
+				await jumpToLatest().catch(() => {});
+				if (!replyTarget && savedReply && !disposed) replyTarget = savedReply;
+				await autoGrow();
+			}
+			composerError =
+				err instanceof Error && !(err as { status?: number }).status
+					? err.message
+					: errorMessage(err, "Couldn't queue that sticker.");
 		} finally {
 			sending = false;
 			sendStage = 'idle';
@@ -1430,7 +1713,9 @@
 	let lastHeartTrigger: { id: string; at: number } = { id: '', at: 0 };
 
 	function toggleReactionPicker(id: string): void {
-		if (sendingReactionId) return;
+		if (sendingReactionId || messageDialog !== null) return;
+		const current = messages.find((m) => m.id === id);
+		if (!current || current.deletedAt !== undefined) return;
 		reactingId = reactingId === id ? null : id;
 	}
 
@@ -1446,6 +1731,18 @@
 	function onBubblePointerUp(event: PointerEvent, message: ChatLocalMessage): void {
 		const g = swipeGesture;
 		if (g && g.id === message.id && g.pointerId === event.pointerId) {
+			clearLongPressTimer(g);
+			if (g.longPressFired) {
+				swipeGesture = null;
+				swipeView = null;
+				lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
+				return;
+			}
+			if (g.noSwipe) {
+				// Pressed on a button inside the bubble: let its normal click/double-tap behavior run.
+				swipeGesture = null;
+				return;
+			}
 			if (g.swiping) {
 				swipeGesture = null;
 				const offset = swipeOffset(message.id);
@@ -1457,6 +1754,7 @@
 			// A simple tap/click without a horizontal drag: clear the gesture and continue.
 			swipeGesture = null;
 		}
+		if (message.deletedAt !== undefined || messageDialog !== null) return;
 		if (event.pointerType !== 'touch' || !event.isPrimary) return;
 		if (isInteractiveTarget(event.target)) return;
 		const now = performance.now();
@@ -1474,11 +1772,12 @@
 
 	/** Desktop double-click on a bubble → ❤️ reaction. */
 	function onBubbleDoubleClick(event: MouseEvent, message: ChatLocalMessage): void {
-		if (isInteractiveTarget(event.target)) return;
+		if (message.deletedAt !== undefined || messageDialog !== null || isInteractiveTarget(event.target)) return;
 		reactWithHeart(message);
 	}
 
 	function reactWithHeart(message: ChatLocalMessage): void {
+		if (message.deletedAt !== undefined || messageDialog !== null) return;
 		const now = performance.now();
 		// A touch double-tap can also emit a synthetic dblclick; trigger only once per gesture.
 		if (lastHeartTrigger.id === message.id && now - lastHeartTrigger.at < 600) return;
@@ -1491,22 +1790,23 @@
 		if (sendingReactionId) return;
 		// Look up the latest in-memory copy — the event's message may predate an optimistic update.
 		const current = messages.find((m) => m.id === messageId);
-		if (!current) return;
+		if (!current || current.deletedAt !== undefined) return;
 		const previous = current.reactions[myRole] ?? null;
 		if (previous === HEART_REACTION) return; // already hearted; removing is done from the picker
 		await setReaction(current, HEART_REACTION);
 	}
 
 	async function toggleReaction(message: ChatLocalMessage, emoji: string): Promise<void> {
+		if (message.deletedAt !== undefined) return;
 		const previous = message.reactions[myRole] ?? null;
 		await setReaction(message, previous === emoji ? null : emoji);
 	}
 
 	async function setReaction(message: ChatLocalMessage, next: string | null): Promise<void> {
-		if (sendingReactionId) return;
+		if (sendingReactionId || message.deletedAt !== undefined) return;
 		const key = spicy.chatKey;
 		if (!key) return;
-		if (navigator.onLine === false) {
+		if (online.offline) {
 			toasts.show("You're offline — reactions need a connection.", 'error');
 			return;
 		}
@@ -1555,6 +1855,306 @@
 		}
 	}
 
+	// ---- edit + soft delete (long-press own message) ----------------------------------------
+
+	/** Remove the decrypted media blobs + object URLs belonging to a deleted message. */
+	async function removeMessageMedia(message: ChatLocalMessage): Promise<void> {
+		if (!message.media) return;
+		const keys = chatLocalBlobKeys(message.id);
+		if (!disposed) revokeMessageMedia(message.id);
+		await Promise.all([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
+	}
+
+	function focusDialogInput(): void {
+		void tick().then(() => {
+			if (disposed || !dialogInputEl || messageDialog?.mode !== 'edit') return;
+			dialogInputEl.focus({ preventScroll: true });
+			const end = dialogInputEl.value.length;
+			try {
+				dialogInputEl.setSelectionRange(end, end);
+			} catch {
+				// ignore
+			}
+		});
+	}
+
+	/** Long-press / right-click on one of our own bubbles opens the Edit / Delete sheet. */
+	function openMessageDialog(message: ChatLocalMessage, mode: MessageDialogMode = 'actions'): void {
+		if (
+			message.sender !== myRole ||
+			message.deletedAt !== undefined ||
+			dialogBusy !== null
+		) {
+			return;
+		}
+		if (messageDialog?.id === message.id) return;
+		closeStickerPanel();
+		reactingId = null;
+		attachMenuOpen = false;
+		dialogError = null;
+		dialogEditText = '';
+		messageDialog = { id: message.id, mode };
+	}
+
+	function openEditDialog(target: ChatLocalMessage): void {
+		if (
+			dialogBusy !== null ||
+			target.sender !== myRole ||
+			target.deletedAt !== undefined ||
+			target.media?.kind === 'sticker' ||
+			target.status === 'failed'
+		) {
+			return;
+		}
+		dialogError = null;
+		dialogEditText = target.text;
+		messageDialog = { id: target.id, mode: 'edit' };
+		focusDialogInput();
+	}
+
+	function backToMessageActions(): void {
+		if (dialogBusy !== null || !messageDialog) return;
+		dialogError = null;
+		messageDialog = { id: messageDialog.id, mode: 'actions' };
+	}
+
+	function closeMessageDialog(): void {
+		if (dialogBusy !== null) return;
+		messageDialog = null;
+		dialogEditText = '';
+		dialogError = null;
+	}
+
+	function onDialogEditKeydown(event: KeyboardEvent): void {
+		if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+			event.preventDefault();
+			void saveMessageEdit();
+		}
+	}
+
+	/**
+	 * Save an edit. A still-queued message is edited in place (the send handler reads the updated
+	 * local message when it runs, so no edit envelope is needed). If the message already went out
+	 * (sent/read), or is being sent right now, apply the edit optimistically and queue an encrypted
+	 * edit envelope — i.e. it is treated as sent-then-edited. The per-message lock makes the queued
+	 * path and the send handler's claim/snapshot step atomic, so an edit can never be lost to a send
+	 * that raced it.
+	 */
+	async function saveMessageEdit(): Promise<void> {
+		const dialog = messageDialog;
+		const target = dialogMessage;
+		if (!dialog || dialog.mode !== 'edit' || !target || dialogBusy !== null) return;
+		const key = spicy.chatKey;
+		if (!key) {
+			dialogError = 'Unlock Chat to edit messages.';
+			return;
+		}
+		if (
+			target.sender !== myRole ||
+			target.deletedAt !== undefined ||
+			target.status === 'failed'
+		) {
+			dialogError = 'This message can no longer be edited.';
+			return;
+		}
+		if (target.media?.kind === 'sticker') {
+			dialogError = "Stickers can't be edited — delete it and send another.";
+			return;
+		}
+		const text = dialogEditText.trim();
+		if (!text && !target.media) {
+			dialogError = "A message can't be empty.";
+			return;
+		}
+		if (text === target.text) return;
+		dialogBusy = 'edit';
+		dialogError = null;
+		try {
+			type EditResult =
+				| { mode: 'noop' }
+				| { mode: 'queued-send'; updated: ChatLocalMessage }
+				| { mode: 'queued-edit'; optimistic: ChatLocalMessage };
+			const result = await withChatMessageLock(
+				target.id,
+				async (): Promise<EditResult> => {
+					const current =
+						(await chatGetMessage(target.id)) ?? ($state.snapshot(target) as ChatLocalMessage);
+					if (
+						current.sender !== myRole ||
+						current.deletedAt !== undefined ||
+						current.status === 'failed'
+					) {
+						throw new Error('This message can no longer be edited.');
+					}
+					if (text === current.text) return { mode: 'noop' };
+					if (current.status === 'queued') {
+						// Edit the queued send itself: the send handler reads the local message when it
+						// runs. Any earlier queued edit envelopes for this message are superseded by this
+						// newer text, so cancel them before the send goes out.
+						const beforeEdit = $state.snapshot(current) as ChatLocalMessage;
+						const updated: ChatLocalMessage = { ...beforeEdit, text };
+						delete updated.editedAt;
+						delete updated.editId;
+						await chatPutMessage(updated);
+						await cancelQueuedChatActions(target.id, { actions: ['edit'] });
+						return { mode: 'queued-send', updated };
+					}
+					// sending (already claimed by the outbox) / sent / read → sent-then-edited.
+					const beforeEdit = $state.snapshot(current) as ChatLocalMessage;
+					const payload: ChatEditPayload = {
+						v: 1,
+						type: 'edit',
+						targetId: target.id,
+						text,
+						createdAt: Math.max(Date.now(), (current.editedAt ?? 0) + 1)
+					};
+					const envelopeId = crypto.randomUUID();
+					const applied = applyChatMutation(beforeEdit, payload, envelopeId);
+					if (!applied.changed) throw new Error("Couldn't apply that edit.");
+					await chatPutMessage(applied.message);
+					try {
+						await enqueueChatEditAction({
+							targetId: target.id,
+							text,
+							createdAt: payload.createdAt,
+							envelopeId
+						});
+					} catch (queueErr) {
+						await chatPutMessage(beforeEdit).catch(() => {});
+						throw queueErr;
+					}
+					return { mode: 'queued-edit', optimistic: applied.message };
+				}
+			);
+
+			if (result.mode === 'noop') {
+				messageDialog = null;
+				dialogEditText = '';
+				return;
+			}
+			if (result.mode === 'queued-send') {
+				messages = messages.map((m) => (m.id === target.id ? result.updated : m));
+				toasts.show('Queued message updated — it will send with your changes.', 'success');
+			} else {
+				messages = messages.map((m) => (m.id === target.id ? result.optimistic : m));
+				if (online.offline) {
+					toasts.show('Edit queued — it will sync when you are back online.', 'success');
+				}
+			}
+			messageDialog = null;
+			dialogEditText = '';
+		} catch (err) {
+			dialogError =
+				err instanceof Error && !(err as { status?: number }).status
+					? err.message
+					: errorMessage(err, "Couldn't save that edit.");
+		} finally {
+			dialogBusy = null;
+		}
+	}
+
+	/**
+	 * Delete a message. Queued sends are simply cancelled and removed locally (the other person
+	 * never saw them); failed local sends are removed too. For a message being sent/sent/read, apply
+	 * the tombstone optimistically and queue the encrypted delete envelope (with status shown on the
+	 * bubble until it syncs). Superseded queued edits on the same message are cancelled.
+	 */
+	async function deleteMessageWithDialog(): Promise<void> {
+		const target = dialogMessage;
+		if (!messageDialog || !target || dialogBusy !== null) return;
+		const key = spicy.chatKey;
+		if (!key) {
+			dialogError = 'Unlock Chat to delete messages.';
+			return;
+		}
+		if (target.sender !== myRole || target.deletedAt !== undefined) {
+			dialogError = 'This message can no longer be deleted.';
+			return;
+		}
+		dialogBusy = 'delete';
+		dialogError = null;
+		try {
+			type DeleteResult =
+				| { mode: 'removed-local' }
+				| { mode: 'queued-delete'; optimistic: ChatLocalMessage; before: ChatLocalMessage };
+			const result = await withChatMessageLock(
+				target.id,
+				async (): Promise<DeleteResult> => {
+					const current =
+						(await chatGetMessage(target.id)) ?? ($state.snapshot(target) as ChatLocalMessage);
+					if (current.sender !== myRole || current.deletedAt !== undefined) {
+						throw new Error('This message can no longer be deleted.');
+					}
+					if (current.status === 'failed') {
+						// Never reached the relay: nothing to delete remotely.
+						await cancelQueuedChatActions(current.id);
+						await chatDeleteMessage(current.id);
+						return { mode: 'removed-local' };
+					}
+					if (current.status === 'queued') {
+						// Still waiting for its send: cancel the queued send and any queued actions for it.
+						// If the outbox already picked the send and is waiting on this lock, deleting the
+						// local message makes that handler stop without sending anything.
+						await cancelQueuedChatActions(current.id);
+						await outbox.cancel(current.id);
+						await chatDeleteMessage(current.id);
+						return { mode: 'removed-local' };
+					}
+					// sending / sent / read: tombstone locally + queue the encrypted delete envelope.
+					const before = $state.snapshot(current) as ChatLocalMessage;
+					const payload: ChatDeletePayload = {
+						v: 1,
+						type: 'delete',
+						targetId: target.id,
+						createdAt: Date.now()
+					};
+					const envelopeId = crypto.randomUUID();
+					const applied = applyChatMutation(before, payload, envelopeId);
+					if (!applied.changed) throw new Error("Couldn't delete that message.");
+					await chatPutMessage(applied.message);
+					try {
+						await enqueueChatDeleteAction({
+							targetId: target.id,
+							createdAt: payload.createdAt,
+							envelopeId
+						});
+					} catch (queueErr) {
+						await chatPutMessage(before).catch(() => {});
+						throw queueErr;
+					}
+					// The delete supersedes any waiting edits on the same message.
+					await cancelQueuedChatActions(target.id, { actions: ['edit'], exceptId: envelopeId });
+					return { mode: 'queued-delete', optimistic: applied.message, before };
+				}
+			);
+
+			if (result.mode === 'removed-local') {
+				const snapshot = $state.snapshot(target) as ChatLocalMessage;
+				revokeMessageMedia(target.id);
+				messages = messages.filter((m) => m.id !== target.id);
+				if (replyTarget?.id === target.id) replyTarget = null;
+				if (reactingId === target.id) reactingId = null;
+				if (viewer?.items.some((item) => item.id === target.id)) closeViewer();
+				await removeMessageMedia(snapshot);
+				toasts.show('Queued message removed');
+			} else {
+				messages = messages.map((m) => (m.id === target.id ? result.optimistic : m));
+				if (replyTarget?.id === target.id) replyTarget = null;
+				if (reactingId === target.id) reactingId = null;
+				if (viewer?.items.some((item) => item.id === target.id)) closeViewer();
+				await removeMessageMedia(result.before);
+			}
+			messageDialog = null;
+			dialogEditText = '';
+		} catch (err) {
+			dialogError =
+				err instanceof Error && !(err as { status?: number }).status
+					? err.message
+					: errorMessage(err, "Couldn't delete that message.");
+		} finally {
+			dialogBusy = null;
+		}
+	}
 	// ---- swipe-to-reply + reply composer ---------------------------------------------------
 
 	function replySnippet(reply: ChatReplyRef): string {
@@ -1567,6 +2167,8 @@
 
 	/** Engage "replying to": show the quote above the composer and focus the input. */
 	function beginReply(message: ChatLocalMessage): void {
+		if (message.deletedAt !== undefined) return;
+		closeStickerPanel();
 		replyTarget = buildChatReplyRef({
 			id: message.id,
 			sender: message.sender,
@@ -1599,24 +2201,84 @@
 		return swipeOffset(id) >= SWIPE_REPLY_THRESHOLD;
 	}
 
+	function clearLongPressTimer(g: SwipeGesture | null): void {
+		if (g && g.longPressTimer !== null) {
+			window.clearTimeout(g.longPressTimer);
+			g.longPressTimer = null;
+		}
+	}
+
+	/** Cancel any in-progress bubble press (pending long-press timer + swipe visual). */
+	function cancelBubbleGesture(): void {
+		clearLongPressTimer(swipeGesture);
+		swipeGesture = null;
+		swipeView = null;
+	}
+
+	/** Capture-phase click guard: a long-press release must not also activate a photo tile/button. */
+	function onBubbleClickCapture(event: MouseEvent): void {
+		if (suppressBubbleClickUntil === 0) return;
+		if (performance.now() <= suppressBubbleClickUntil) {
+			event.preventDefault();
+			event.stopPropagation();
+		}
+		suppressBubbleClickUntil = 0;
+	}
+
+	/** Own-message long press: after LONG_PRESS_MS without movement open the Edit / Delete sheet. */
+	function scheduleLongPress(gesture: SwipeGesture, message: ChatLocalMessage): void {
+		// Queued/sending own messages can be opened too: editing one edits the queued send (or becomes
+		// a sent-then-edited mutation if it goes out first), and deleting one cancels/queues it.
+		if (message.sender !== myRole || message.deletedAt !== undefined) return;
+		gesture.longPressTimer = window.setTimeout(() => {
+			gesture.longPressTimer = null;
+			if (swipeGesture !== gesture || gesture.swiping || gesture.longPressFired) return;
+			if (messageDialog !== null) return;
+			gesture.longPressFired = true;
+			swipeGesture = null;
+			swipeView = null;
+			suppressBubbleClickUntil = performance.now() + 700;
+			lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
+			try {
+				navigator.vibrate?.(8);
+			} catch {
+				// haptics are best-effort
+			}
+			openMessageDialog(message, 'actions');
+		}, LONG_PRESS_MS);
+	}
+
 	/**
 	 * Swipe-to-reply gesture: press on a bubble, drag right past SWIPE_REPLY_THRESHOLD and release.
 	 * Vertical/diagonal drags are ignored (normal scrolling). Works with touch, pen and mouse; the
 	 * bubble follows the finger with the reply arrow fading/scaling in on the left of the row.
+	 * Holding our own bubble still for LONG_PRESS_MS instead opens the Edit / Delete sheet, and a
+	 * right-click / context-menu key on it does the same.
 	 */
 	function onBubblePointerDown(event: PointerEvent, message: ChatLocalMessage): void {
+		if (message.deletedAt !== undefined || messageDialog !== null) return;
 		if (!event.isPrimary) return;
 		if (event.pointerType === 'mouse' && event.button !== 0) return;
-		if (isInteractiveTarget(event.target)) return;
+		// Own photo/album/expand buttons still support long-press (click is swallowed if it fires),
+		// but never start a swipe there. Native audio/video controls keep their own press behavior.
+		const interactive = isInteractiveTarget(event.target);
+		const nativeMedia =
+			event.target instanceof Element && Boolean(event.target.closest('audio, video'));
+		if (interactive && (message.sender !== myRole || nativeMedia)) return;
 		if (swipeGesture) return;
-		swipeGesture = {
+		const gesture: SwipeGesture = {
 			id: message.id,
 			pointerId: event.pointerId,
 			pointerType: event.pointerType,
 			startX: event.clientX,
 			startY: event.clientY,
-			swiping: false
+			swiping: false,
+			longPressTimer: null,
+			longPressFired: false,
+			noSwipe: interactive
 		};
+		swipeGesture = gesture;
+		scheduleLongPress(gesture, message);
 	}
 
 	function onBubblePointerMove(event: PointerEvent, message: ChatLocalMessage): void {
@@ -1624,18 +2286,30 @@
 		if (!g || g.id !== message.id || g.pointerId !== event.pointerId) return;
 		const dx = event.clientX - g.startX;
 		const dy = event.clientY - g.startY;
+		if (g.noSwipe) {
+			if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_PX) {
+				clearLongPressTimer(g);
+				swipeGesture = null;
+			}
+			return;
+		}
 		if (!g.swiping) {
+			// Any real movement before the hold completes cancels the long-press timer.
+			if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_PX) clearLongPressTimer(g);
 			// A vertical (or leftward) drag is not a swipe-to-reply: let scrolling/taps continue.
 			if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+				clearLongPressTimer(g);
 				swipeGesture = null;
 				return;
 			}
 			if (dx < -8 && Math.abs(dx) > Math.abs(dy)) {
+				clearLongPressTimer(g);
 				swipeGesture = null;
 				return;
 			}
 			if (dx < 8 || dx < Math.abs(dy) * 1.15) return;
 			g.swiping = true;
+			clearLongPressTimer(g);
 			try {
 				(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
 			} catch {
@@ -1648,9 +2322,21 @@
 	}
 
 	function onBubblePointerCancel(event: PointerEvent): void {
-		if (!swipeGesture || swipeGesture.pointerId !== event.pointerId) return;
+		const g = swipeGesture;
+		if (!g || g.pointerId !== event.pointerId) return;
+		clearLongPressTimer(g);
 		swipeGesture = null;
 		swipeView = null;
+	}
+
+	/** Right-click / long-press context menu on our own bubble → Edit / Delete sheet. */
+	function onBubbleContextMenu(event: MouseEvent, message: ChatLocalMessage): void {
+		if (message.sender !== myRole || message.deletedAt !== undefined) return;
+		event.preventDefault();
+		cancelBubbleGesture();
+		suppressBubbleClickUntil = performance.now() + 700;
+		lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
+		openMessageDialog(message, 'actions');
 	}
 
 	// ---- lifecycle -------------------------------------------------------------------------
@@ -1660,15 +2346,15 @@
 	}
 
 	function statusLabel(status: ChatMessageStatus): string {
-		return status === 'sending' ? 'Sending' : status === 'sent' ? 'Received' : 'Read';
+		return chatStatusLabel(status);
 	}
 
-	/** Album status: sending if any file is still uploading; read only once every file was read. */
+	/** Album status: surfaces any pending/failed item, otherwise read only once every file was read. */
 	function entryStatus(entry: ChatEntry): ChatMessageStatus {
-		if (!entry.album) return statusOf(entry.primary);
-		const statuses = entry.messages.map((m) => statusOf(m));
-		if (statuses.includes('sending')) return 'sending';
-		return statuses.every((s) => s === 'read') ? 'read' : 'sent';
+		return chatEntryStatus(
+			entry.messages.map((m) => statusOf(m)),
+			entry.album
+		);
 	}
 
 	/** Tell the server whether this user currently has Chat open + visible (skips/cancels pushes). */
@@ -1700,12 +2386,15 @@
 	}
 
 	function onPageHide(): void {
+		stopTypingStream();
+		stopLocalTyping();
 		sendChatPresence(false);
 	}
 
 	/** Notification opened while Chat is already mounted: jump to the newest messages. */
 	function onChatOpenRequest(): void {
 		if (disposed) return;
+		startTypingStream();
 		void jumpToLatest()
 			.then(() => {
 				if (!disposed && spicy.chatReady) return syncEnvelopes();
@@ -1725,17 +2414,63 @@
 		if (document.visibilityState === 'visible') {
 			if (spicy.chatReady) {
 				sendChatPresence(true);
+				startTypingStream();
 				void dismissChatNotifications();
 				void syncEnvelopes();
 				void sendReadReceiptsForVisible();
 			}
 		} else {
+			stopTypingStream();
+			stopLocalTyping();
 			sendChatPresence(false);
 		}
 	}
 
 	let ticker: number | undefined;
 	let presenceTimer: number | undefined;
+
+	/** Outbox handler changed a queued message's status: mirror it in the rendered window. */
+	function onChatStatusEvent(event: Event): void {
+		const detail = (event as CustomEvent<{ id?: string; status?: ChatMessageStatus; error?: string }>).detail;
+		if (disposed || !detail?.id || !detail.status) return;
+		const nextStatus = detail.status;
+		messages = messages.map((m) => (m.id === detail.id ? { ...m, status: nextStatus } : m));
+		if (nextStatus === 'failed') {
+			toasts.show(
+				detail.error
+					? `A queued message couldn't be sent — ${detail.error}`
+					: "A queued message couldn't be sent.",
+				'error'
+			);
+		}
+	}
+
+	/** A queued edit/delete was permanently rejected by the relay: tell the person with the error. */
+	function onChatActionFailedEvent(event: Event): void {
+		const detail = (event as CustomEvent<{ action?: ChatPendingAction; error?: string }>).detail;
+		if (disposed || !detail?.action) return;
+		toasts.show(
+			detail.error
+				? `Couldn't sync that queued ${detail.action} — ${detail.error}`
+				: `Couldn't sync that queued ${detail.action}.`,
+			'error'
+		);
+	}
+
+	/** Connectivity is back and the session re-booted: sync envelopes + let the outbox drain. */
+	function onResumed(): void {
+		if (disposed || !spicy.chatReady) return;
+		syncError = null;
+		startTypingStream();
+		void outbox.flush();
+		void syncEnvelopes();
+		void sendReadReceiptsForVisible();
+	}
+
+	// Unlocking Chat (or first load of the key) lets any queued messages drain.
+	$effect(() => {
+		if (!disposed && spicy.chatReady) void outbox.flush();
+	});
 
 	// The message list scrolls inside the fixed-height Chat shell (see `.chat-page` in app.css), so
 	// page-level scrolling/restoration never moves the conversation. Keep the newest messages
@@ -1756,15 +2491,21 @@
 
 	onMount(async () => {
 		document.documentElement.classList.add('chat-scroll-lock');
+		// Warm the signed-in person's sticker cache (IndexedDB → memory) and reconcile with the server.
+		void stickerStore.init(myRole);
 		document.addEventListener('visibilitychange', onVisibilityChange);
 		window.addEventListener('pagehide', onPageHide);
 		window.addEventListener('resize', onResize);
 		window.addEventListener('am:chat-open', onChatOpenRequest);
+		window.addEventListener(CHAT_STATUS_EVENT, onChatStatusEvent);
+		window.addEventListener(CHAT_ACTION_FAILED_EVENT, onChatActionFailedEvent);
+		window.addEventListener('am:resumed', onResumed);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
 		}
 		if (document.visibilityState === 'visible') {
 			sendChatPresence(true);
+			startTypingStream();
 			void dismissChatNotifications();
 		}
 		presenceTimer = window.setInterval(() => {
@@ -1775,6 +2516,20 @@
 		listEl?.addEventListener('scroll', onScroll, { passive: true });
 		try {
 			await jumpToLatest();
+			// A send interrupted by closing the app mid-flight stays 'sending' in IndexedDB. Offline
+			// there is no in-flight handler, so show it honestly as queued (the outbox retries it).
+			const staleSending = new Set(
+				messages.filter((m) => m.sender === myRole && m.status === 'sending').map((m) => m.id)
+			);
+			if (online.offline && staleSending.size > 0) {
+				const normalized = messages.map((m) =>
+					staleSending.has(m.id) ? { ...m, status: 'queued' as const } : m
+				);
+				for (const m of normalized) {
+					if (staleSending.has(m.id)) await chatPutMessage($state.snapshot(m) as ChatLocalMessage);
+				}
+				messages = normalized;
+			}
 		} catch (err) {
 			loadingInitial = false;
 			loadError = errorMessage(err, "Couldn't load chat history on this device.");
@@ -1801,12 +2556,17 @@
 
 	onDestroy(() => {
 		disposed = true;
+		stopTypingStream();
+		stopLocalTyping();
 		sendChatPresence(false);
 		document.documentElement.classList.remove('chat-scroll-lock');
 		document.removeEventListener('visibilitychange', onVisibilityChange);
 		window.removeEventListener('pagehide', onPageHide);
 		window.removeEventListener('resize', onResize);
 		window.removeEventListener('am:chat-open', onChatOpenRequest);
+		window.removeEventListener(CHAT_STATUS_EVENT, onChatStatusEvent);
+		window.removeEventListener(CHAT_ACTION_FAILED_EVENT, onChatActionFailedEvent);
+		window.removeEventListener('am:resumed', onResumed);
 		listEl?.removeEventListener('scroll', onScroll);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage);
@@ -1815,6 +2575,9 @@
 		if (presenceTimer) clearInterval(presenceTimer);
 		if (ticker) clearInterval(ticker);
 		stopPoller?.();
+		closeStickerPanel();
+		stickerCropFile = null;
+		cancelBubbleGesture();
 		cancelActiveRecording();
 		clearRecordedVoice();
 		clearAttachment();
@@ -1859,20 +2622,26 @@
 					{const primary = $derived(entry.primary)}
 					{const lastMessage = $derived(entry.messages[entry.messages.length - 1])}
 					{const mine = $derived(entry.sender === myRole)}
+					{const deleted = $derived(primary.deletedAt !== undefined)}
 					{const day = $derived(dayOf(primary.createdAt))}
 					{const prev = $derived(index > 0 ? entries[index - 1] : null)}
 					{const next = $derived(index < entries.length - 1 ? entries[index + 1] : null)}
 					{const prevDay = $derived(prev ? dayOf(prev.messages[prev.messages.length - 1].createdAt) : '')}
 					{const nextDay = $derived(next ? dayOf(next.messages[0].createdAt) : '')}
 					{const showDay = $derived(!prev || prevDay !== day)}
-					{const groupedPrev = $derived(Boolean(prev && prev.sender === entry.sender && prevDay === day))}
-					{const groupedNext = $derived(Boolean(next && next.sender === entry.sender && nextDay === day))}
+					{const groupedPrev = $derived(
+						Boolean(prev && !deleted && prev.primary.deletedAt === undefined && prev.sender === entry.sender && prevDay === day)
+					)}
+					{const groupedNext = $derived(
+						Boolean(next && !deleted && next.primary.deletedAt === undefined && next.sender === entry.sender && nextDay === day)
+					)}
 					{const media = $derived(primary.media)}
 					{const urls = $derived(mediaUrls[primary.id])}
 					{const caption = $derived(entryCaption(entry))}
 					{const replyTo = $derived(entryReplyTo(entry))}
-					{const hasReactions = $derived(Boolean(primary.reactions.owner || primary.reactions.partner))}
+					{const hasReactions = $derived(!deleted && Boolean(primary.reactions.owner || primary.reactions.partner))}
 					{const status = $derived(entryStatus(entry))}
+					{const pendingAction = $derived(pendingActionsByMessage.get(primary.id) ?? null)}
 					{const reactionOpen = $derived(reactingId === primary.id)}
 					{const showAlbum = $derived(entry.album && entry.messages.length > 1)}
 					{const visibleAlbumItems = $derived(showAlbum ? entry.messages.slice(0, 4) : [])}
@@ -1892,6 +2661,7 @@
 						data-chat-sender={entry.sender}
 						data-chat-status={mine ? status : undefined}
 						data-chat-album={showAlbum ? entry.messages.length : undefined}
+						data-chat-deleted={deleted ? 'true' : undefined}
 					>
 						<!-- Sender label once per incoming group (no name/time repeated on follow-ups). -->
 						{#if !mine && !groupedPrev}
@@ -1938,23 +2708,35 @@
 								<!-- Thin sender-colour rim around the bubble; inner card holds the content.
 								     Double-click/tap adds ❤️; swipe right (or picker → reply) engages reply. -->
 								<div
-									class="rounded-[20px] p-[2.5px] shadow-[2px_2px_0_0_var(--pop-shadow)] {mine
+									class="chat-bubble rounded-[20px] p-[2.5px] shadow-[2px_2px_0_0_var(--pop-shadow)] {mine
 										? 'rounded-br-[8px]'
 										: 'rounded-bl-[8px]'}"
 									style="background: {colorFor(entry.sender)}; touch-action: pan-y pinch-zoom;"
 									role="group"
-									aria-label={`Message from ${mine ? 'you' : otherName} at ${clockOf(primary.createdAt)}`}
+									onclickcapture={onBubbleClickCapture}
+									aria-label={deleted
+										? `Deleted message from ${mine ? 'you' : otherName} at ${clockOf(primary.createdAt)}`
+										: `Message from ${mine ? 'you' : otherName} at ${clockOf(primary.createdAt)}`}
 									onpointerdown={(event) => onBubblePointerDown(event, primary)}
 									onpointermove={(event) => onBubblePointerMove(event, primary)}
 									onpointerup={(event) => onBubblePointerUp(event, primary)}
 									onpointercancel={onBubblePointerCancel}
 									ondblclick={(event) => onBubbleDoubleClick(event, primary)}
+									oncontextmenu={(event) => onBubbleContextMenu(event, primary)}
 								>
 								<div
 									class="rounded-[16.5px] bg-[var(--card)] px-3 pb-2 pt-2 {mine
 										? 'rounded-br-[6px]'
 										: 'rounded-bl-[6px]'}"
 								>
+									{#if deleted}
+										<p
+											class="whitespace-pre-wrap break-words text-[15px] italic leading-relaxed text-[var(--ink-soft)]"
+											data-chat-deleted-text
+										>
+											{CHAT_DELETED_TEXT}
+										</p>
+									{:else}
 									{#if replyTo}
 										<!-- Quoted snapshot of the message this one replies to (WhatsApp-style). -->
 										<div
@@ -1980,6 +2762,8 @@
 														<Icon name="video" size={12} class="shrink-0" />
 													{:else if replyTo.mediaKind === 'voice'}
 														<Icon name="mic" size={12} class="shrink-0" />
+													{:else if replyTo.mediaKind === 'sticker'}
+														<Icon name="image" size={12} class="shrink-0" />
 													{/if}
 													<span class="line-clamp-2 break-words">{replySnippet(replyTo)}</span>
 												</p>
@@ -2115,6 +2899,19 @@
 										{:else}
 											<div class="skeleton h-10 w-56 !rounded-full"></div>
 										{/if}
+									{:else if media?.kind === 'sticker'}
+										{#if urls?.full}
+											<img
+												src={urls.full}
+												alt="Sticker"
+												class="block h-auto max-h-[168px] w-auto max-w-[176px] object-contain drop-shadow-[2px_2px_1px_rgba(0,0,0,0.22)]"
+												data-chat-sticker
+												loading="lazy"
+												draggable="false"
+											/>
+										{:else}
+											<div class="skeleton h-32 w-32 !rounded-[14px]"></div>
+										{/if}
 									{/if}
 									{#if caption}
 										<p
@@ -2125,13 +2922,28 @@
 											{caption}
 										</p>
 									{/if}
+									{/if}
 
-									<!-- Footer only on the last bubble of a same-sender group: time + status icon.
-									     Grouped follow-ups repeat neither the sender name nor the timestamp. -->
-									{#if !groupedNext}
+									<!-- Footer on the last bubble of a same-sender group: time + status icon.
+									     A bubble with a queued offline edit/delete ALWAYS restores its own footer
+									     (even when later messages follow) so that status stays visible. -->
+									{#if !groupedNext || pendingAction}
 										<div class="mt-1 flex items-center justify-end gap-1 text-[10px] leading-none text-[var(--ink-soft)]">
 											<span>{clockOf(lastMessage.createdAt)}</span>
-											{#if mine}
+											{#if primary.editedAt !== undefined && !deleted}
+												<span title={`Edited ${clockOf(primary.editedAt)}`}>· edited</span>
+											{/if}
+											{#if mine && pendingAction}
+												<span
+													class="inline-flex items-center gap-1 rounded-full border-2 border-[var(--pop-border)] bg-[var(--butter)] px-1.5 py-0.5 font-display text-[10px] font-semibold leading-none text-[var(--on-accent)]"
+													role="status"
+													title="Saved on this device — it syncs when you're online"
+													data-chat-pending-action={pendingAction}
+												>
+													<Icon name="clock" size={10} />
+													{chatPendingActionLabel(pendingAction)}
+												</span>
+											{:else if mine}
 												<span
 													class="inline-flex items-center"
 													role="img"
@@ -2141,6 +2953,10 @@
 												>
 													{#if status === 'sending'}
 														<span class="inline-block h-[2px] w-2.5 rounded-full bg-[var(--ink-soft)]"></span>
+													{:else if status === 'queued'}
+														<Icon name="clock" size={12} />
+													{:else if status === 'failed'}
+														<Icon name="alert" size={12} class="text-[var(--cherry)]" />
 													{:else if status === 'sent'}
 														<span class="inline-block h-2 w-2 rounded-full bg-[var(--ink-soft)]/55"></span>
 													{:else}
@@ -2157,7 +2973,9 @@
 							</div>
 
 							<!-- Reaction control: at the bubble's bottom corner facing the centre of the screen
-							     — left for own (right-side) bubbles, right for the other person's (left-side) bubbles. -->
+							     — left for own (right-side) bubbles, right for the other person's (left-side) bubbles.
+							     Soft-deleted tombstones keep no reaction control. -->
+							{#if !deleted}
 							<div
 								class="absolute bottom-0.5 z-10 flex items-center gap-0.5 {mine ? '-left-3' : '-right-3'}"
 							>
@@ -2197,10 +3015,11 @@
 									</button>
 								{/if}
 							</div>
+							{/if}
 							</div>
 						</div>
 
-						{#if reactionOpen}
+						{#if reactionOpen && !deleted}
 							<div
 								class="mt-2.5 flex items-center gap-0.5 rounded-full border-2 border-[var(--pop-border)] bg-[var(--card)] px-1 py-1 shadow-[2px_2px_0_0_var(--pop-shadow)]"
 								role="group"
@@ -2235,6 +3054,29 @@
 						{/if}
 					</div>
 				{/each}
+			</div>
+		{/if}
+		{#if partnerTyping && loaded && !loadError}
+			<!-- Incoming typing indicator: a small bubble with bouncing dots; dies 1 s after the last signal. -->
+			<div
+				class="flex shrink-0 justify-start {messages.length === 0 ? 'mt-auto' : 'mt-2'}"
+				data-chat-typing
+				role="status"
+				aria-live="polite"
+			>
+				<div
+					class="flex items-center gap-2 rounded-[18px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3 py-2 shadow-[2px_2px_0_0_var(--pop-shadow)]"
+				>
+					<span
+						class="h-2 w-2 shrink-0 rounded-full border border-[var(--pop-border)]"
+						style="background: {otherColor};"
+						aria-hidden="true"
+					></span>
+					<span class="chat-typing-dots" aria-hidden="true">
+						<span></span><span></span><span></span>
+					</span>
+					<span class="sr-only">{otherName} is typing…</span>
+				</div>
 			</div>
 		{/if}
 	</div>
@@ -2278,6 +3120,8 @@
 								<Icon name="video" size={12} class="shrink-0" />
 							{:else if replyTarget.mediaKind === 'voice'}
 								<Icon name="mic" size={12} class="shrink-0" />
+							{:else if replyTarget.mediaKind === 'sticker'}
+								<Icon name="image" size={12} class="shrink-0" />
 							{/if}
 							<span class="truncate">{replySnippet(replyTarget)}</span>
 						</p>
@@ -2482,6 +3326,7 @@
 						value={draft}
 						oninput={onDraftInput}
 						onkeydown={onInputKeydown}
+						onfocus={() => closeStickerPanel()}
 						aria-label="Message"
 					></textarea>
 				</div>
@@ -2493,7 +3338,7 @@
 							aria-label="Add photo or video"
 							aria-expanded={attachMenuOpen}
 							disabled={sending}
-							onclick={() => (attachMenuOpen = !attachMenuOpen)}
+							onclick={toggleAttachMenu}
 						>
 							<Icon name="plus" size={19} />
 						</button>
@@ -2505,6 +3350,20 @@
 							onclick={() => void startRecording()}
 						>
 							<Icon name="mic" size={19} />
+						</button>
+						<button
+							type="button"
+							class="icon-btn !h-10 !w-10 {stickerPanelOpen
+								? 'border-[var(--pop-border)] bg-[var(--butter)] text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]'
+								: ''}"
+							aria-label="Stickers"
+							title="Stickers"
+							aria-expanded={stickerPanelOpen}
+							aria-controls="chat-sticker-panel"
+							disabled={sending || voiceStarting}
+							onclick={toggleStickerPanel}
+						>
+							<Icon name="image" size={19} />
 						</button>
 						{#if sending}
 							<span class="ml-1 truncate text-[11px] leading-none text-[var(--ink-soft)]" role="status">
@@ -2545,6 +3404,16 @@
 				</p>
 			{/if}
 		</div>
+		{#if stickerPanelOpen}
+			<div id="chat-sticker-panel" class="mt-2">
+				<StickerPanel
+					busy={sending || recording || voiceStarting}
+					onsend={sendSticker}
+					onadd={() => stickerInputEl?.click()}
+					onclose={closeStickerPanel}
+				/>
+			</div>
+		{/if}
 		{#if syncError}
 			<p class="mt-1.5 text-center text-[11px] leading-snug text-[var(--ink-soft)]" role="status">{syncError}</p>
 		{/if}
@@ -2581,6 +3450,159 @@
 		aria-hidden="true"
 		onchange={onAttachmentPicked}
 	/>
+	<!-- Sticker gallery picker (no `capture`: the device gallery/photo picker opens). -->
+	<input
+		bind:this={stickerInputEl}
+		type="file"
+		accept="image/*"
+		class="sr-only"
+		tabindex="-1"
+		aria-hidden="true"
+		onchange={onStickerFilePicked}
+	/>
+
+	{#if stickerCropFile}
+		<StickerCropper file={stickerCropFile} onclose={closeStickerCropper} onsave={saveStickerBlob} />
+	{/if}
+
+	<!-- Own-message action sheet: long-press / right-click a bubble → Edit / Delete. -->
+	<Sheet open={messageDialog !== null} title={dialogTitle} onclose={closeMessageDialog}>
+		{#if messageDialog && dialogMessage}
+			{#if messageDialog.mode === 'actions'}
+				<div data-chat-message-dialog="actions">
+					<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
+						{#if dialogMessage.media?.kind === 'sticker'}
+							Delete this sticker for both of you. It stays in the chat as
+							<span class="italic">“{CHAT_DELETED_TEXT}”</span>.
+						{:else}
+							Edit the text or delete it for both of you. Deleted messages stay in the chat as
+							<span class="italic">“{CHAT_DELETED_TEXT}”</span>.
+						{/if}
+					</p>
+					{#if dialogError}
+						<p
+							class="mt-3 rounded-[16px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-2.5 text-sm font-medium"
+							role="alert"
+						>
+							{dialogError}
+						</p>
+					{/if}
+					<div class="mt-4 grid gap-2">
+						{#if dialogMessage.media?.kind !== 'sticker' && dialogMessage.status !== 'failed'}
+							<button
+								type="button"
+								class="btn btn-block !justify-start"
+								data-chat-action="edit"
+								disabled={dialogBusy !== null}
+								onclick={() => openEditDialog(dialogMessage)}
+							>
+								<Icon name="pencil" size={18} /> Edit message
+							</button>
+						{/if}
+						<button
+							type="button"
+							class="btn btn-danger btn-block !justify-start"
+							data-chat-action="delete"
+							disabled={dialogBusy !== null}
+							onclick={() => void deleteMessageWithDialog()}
+						>
+							{#if dialogBusy === 'delete'}
+								<span
+									class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+									aria-hidden="true"
+								></span>
+								Deleting…
+							{:else}
+								<Icon name="trash" size={18} />
+								{dialogMessage.media?.kind === 'sticker' ? 'Delete sticker' : 'Delete message'}
+							{/if}
+						</button>
+					</div>
+				</div>
+			{:else}
+				<form
+					class="mt-1"
+					data-chat-message-dialog="edit"
+					onsubmit={(event) => {
+						event.preventDefault();
+						void saveMessageEdit();
+					}}
+				>
+					<label class="field-label" for="chat-edit-text">
+						{dialogMessage.media ? 'Caption' : 'Message'}
+					</label>
+					<textarea
+						bind:this={dialogInputEl}
+						id="chat-edit-text"
+						rows="3"
+						class="input min-h-[96px] resize-y"
+						maxlength={MAX_TEXT}
+						placeholder={dialogMessage.media ? 'Add a caption…' : 'Message…'}
+						value={dialogEditText}
+						oninput={(event) => {
+							dialogEditText = event.currentTarget.value;
+							dialogError = null;
+						}}
+						onkeydown={onDialogEditKeydown}
+						disabled={dialogBusy !== null}
+						aria-describedby="chat-edit-hint"
+					></textarea>
+					<div
+						id="chat-edit-hint"
+						class="mt-1.5 flex items-start justify-between gap-2 text-[11px] leading-snug text-[var(--ink-soft)]"
+					>
+						<span>
+							{dialogMessage.media
+								? 'Caption is optional for photos, videos and voice notes.'
+								: 'Ctrl + Enter saves.'}
+						</span>
+						<span class="shrink-0 tabular-nums">{dialogEditText.length}/{MAX_TEXT}</span>
+					</div>
+					{#if dialogError}
+						<p
+							class="mt-3 rounded-[16px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3.5 py-2.5 text-sm font-medium"
+							role="alert"
+						>
+							{dialogError}
+						</p>
+					{/if}
+					<div class="mt-4 flex gap-2">
+						<button
+							type="button"
+							class="btn flex-1"
+							disabled={dialogBusy !== null}
+							onclick={backToMessageActions}
+						>
+							Back
+						</button>
+						<button
+							type="submit"
+							class="btn btn-primary flex-1"
+							data-chat-action="save-edit"
+							disabled={!dialogCanSave}
+						>
+							{#if dialogBusy === 'edit'}
+								<span
+									class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
+									aria-hidden="true"
+								></span>
+								Saving…
+							{:else}
+								<Icon name="check" size={17} /> Save
+							{/if}
+						</button>
+					</div>
+				</form>
+			{/if}
+		{:else if messageDialog}
+			<div data-chat-message-dialog="unavailable">
+				<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
+					This message is no longer available on this device.
+				</p>
+				<button type="button" class="btn btn-block mt-4" onclick={closeMessageDialog}>Close</button>
+			</div>
+		{/if}
+	</Sheet>
 
 	{#if viewer}
 		<MediaViewer items={viewer.items} index={viewer.index} onclose={closeViewer} />

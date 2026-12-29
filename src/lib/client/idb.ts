@@ -1,6 +1,7 @@
 import { openDB, type IDBPDatabase } from 'idb';
 import type { ChatLocalMessage } from '#lib/shared/chat.ts';
-import type { Message } from '#lib/shared/types.ts';
+import { MEDIA_CACHE_NAME } from '#lib/shared/offline.ts';
+import type { Message, Role, Sticker } from '#lib/shared/types.ts';
 
 export interface OutboxSample {
 	clientId: string;
@@ -16,8 +17,33 @@ export interface OutboxSample {
 }
 
 const DB_NAME = 'annoy-me';
-const DB_VERSION = 2;
+const DB_VERSION = 4;
 const MESSAGE_CACHE_LIMIT = 200;
+
+/** One feature-cache entry (see client/cache-manager.ts). Values are structured-cloned by IDB. */
+export interface CacheEntryRecord {
+	/** `${resource}:${key}` */
+	key: string;
+	resource: string;
+	version: number;
+	value: unknown;
+	updatedAt: number;
+	expiresAt: number | null;
+}
+
+/** One durable outgoing operation waiting for a connection (see client/outbox.svelte.ts). */
+export interface OutboxRecord {
+	id: string;
+	kind: string;
+	createdAt: number;
+	enqueuedAt: number;
+	attempts: number;
+	lastAttemptAt: number | null;
+	lastError: string | null;
+	/** Set when the handler reported a permanent failure; the item stays visible until cancelled. */
+	failedAt?: number | null;
+	payload?: Record<string, unknown>;
+}
 
 let dbPromise: Promise<IDBPDatabase> | null = null;
 
@@ -37,6 +63,19 @@ function getDb(): Promise<IDBPDatabase> {
 					const messages = db.createObjectStore('chat_messages', { keyPath: 'id' });
 					messages.createIndex('by_order', ['createdAt', 'id']);
 					db.createObjectStore('chat_blobs');
+				}
+				if (oldVersion < 3) {
+					// Offline sticker cache: one record per sticker of the signed-in person (metadata +
+					// WebP blob). Keyed by `<role>:<stickerId>` so role changes never mix collections.
+					db.createObjectStore('stickers_cache', { keyPath: 'key' });
+				}
+				if (oldVersion < 4) {
+					// Feature cache manager (status, countdown, latest media, history snapshots…) and
+					// the durable outgoing queue (queued Chat messages). Kept separate from the KV
+					// preferences/security records so clearing caches never touches keys.
+					const cache = db.createObjectStore('cache_entries', { keyPath: 'key' });
+					cache.createIndex('by_resource', 'resource');
+					db.createObjectStore('send_outbox', { keyPath: 'id' });
 				}
 			}
 		});
@@ -155,6 +194,15 @@ export async function cachedMessages(): Promise<Message[]> {
 	}
 }
 
+/** Remove one deleted message from the offline Home/History fallback cache. */
+export async function deleteCachedMessage(seq: number): Promise<void> {
+	try {
+		await (await getDb()).delete('messages_cache', seq);
+	} catch {
+		// ignore
+	}
+}
+
 // ------------------------------------------------------------- local chat history
 
 export interface ChatSlice {
@@ -257,6 +305,45 @@ export async function chatGetBlob(key: string): Promise<Blob | null> {
 	}
 }
 
+// ---------------------------------------------------------- local stickers cache
+
+export interface StickerCacheRecord {
+	key: string;
+	role: Role;
+	sticker: Sticker;
+	blob: Blob;
+	cachedAt: number;
+}
+
+export function stickerCacheKey(role: Role, id: string): string {
+	return `${role}:${id}`;
+}
+
+/** All cached sticker records (all roles; the sticker store filters by the signed-in role). */
+export async function stickerCacheAll(): Promise<StickerCacheRecord[]> {
+	try {
+		return (await (await getDb()).getAll('stickers_cache')) as StickerCacheRecord[];
+	} catch {
+		return [];
+	}
+}
+
+export async function stickerCachePut(record: StickerCacheRecord): Promise<void> {
+	try {
+		await (await getDb()).put('stickers_cache', record);
+	} catch {
+		// storage is best-effort (memory copy still works for this session)
+	}
+}
+
+export async function stickerCacheDelete(key: string): Promise<void> {
+	try {
+		await (await getDb()).delete('stickers_cache', key);
+	} catch {
+		// ignore
+	}
+}
+
 // ------------------------------------------- chat notification preview key (service worker reads)
 
 const NOTIFY_DB = 'annoy-me-notify';
@@ -302,6 +389,91 @@ export async function chatNotifyKeyDel(): Promise<void> {
 	}
 }
 
+// ----------------------------------------------------------- feature cache entries
+
+export async function cacheEntryGet(key: string): Promise<CacheEntryRecord | undefined> {
+	try {
+		return (await (await getDb()).get('cache_entries', key)) as CacheEntryRecord | undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export async function cacheEntryPut(entry: CacheEntryRecord): Promise<void> {
+	try {
+		await (await getDb()).put('cache_entries', entry);
+	} catch {
+		// cache is best-effort
+	}
+}
+
+export async function cacheEntryDelete(key: string): Promise<void> {
+	try {
+		await (await getDb()).delete('cache_entries', key);
+	} catch {
+		// ignore
+	}
+}
+
+export async function cacheEntriesByResource(resource: string): Promise<CacheEntryRecord[]> {
+	try {
+		return (await (await getDb()).getAllFromIndex('cache_entries', 'by_resource', resource)) as CacheEntryRecord[];
+	} catch {
+		return [];
+	}
+}
+
+export async function cacheEntriesAll(): Promise<CacheEntryRecord[]> {
+	try {
+		return (await (await getDb()).getAll('cache_entries')) as CacheEntryRecord[];
+	} catch {
+		return [];
+	}
+}
+
+// -------------------------------------------------------------- durable send outbox
+
+export async function sendOutboxAll(): Promise<OutboxRecord[]> {
+	try {
+		const records = (await (await getDb()).getAll('send_outbox')) as OutboxRecord[];
+		return records.sort((a, b) => {
+			if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+			if (a.enqueuedAt !== b.enqueuedAt) return a.enqueuedAt - b.enqueuedAt;
+			return a.id.localeCompare(b.id);
+		});
+	} catch {
+		return [];
+	}
+}
+
+export async function sendOutboxPut(record: OutboxRecord): Promise<void> {
+	await (await getDb()).put('send_outbox', record);
+}
+
+export async function sendOutboxDelete(id: string): Promise<void> {
+	try {
+		await (await getDb()).delete('send_outbox', id);
+	} catch {
+		// ignore
+	}
+}
+
+export async function sendOutboxCount(): Promise<number> {
+	try {
+		return await (await getDb()).count('send_outbox');
+	} catch {
+		return 0;
+	}
+}
+
+export async function sendOutboxClear(): Promise<void> {
+	try {
+		await (await getDb()).clear('send_outbox');
+	} catch {
+		// ignore
+	}
+}
+
 export async function clearLocalData(): Promise<void> {
 	try {
 		const db = await getDb();
@@ -310,8 +482,17 @@ export async function clearLocalData(): Promise<void> {
 			db.clear('telemetry_outbox'),
 			db.clear('messages_cache'),
 			db.clear('chat_messages'),
-			db.clear('chat_blobs')
+			db.clear('chat_blobs'),
+			db.clear('stickers_cache'),
+			db.clear('cache_entries'),
+			db.clear('send_outbox')
 		]);
+	} catch {
+		// ignore
+	}
+	// Media responses cached in Cache Storage belong to the signed-in device session too.
+	try {
+		if (typeof caches !== 'undefined') await caches.delete(MEDIA_CACHE_NAME);
 	} catch {
 		// ignore
 	}

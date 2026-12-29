@@ -2,7 +2,15 @@
 	import { onDestroy } from 'svelte';
 	import type { Message } from '#lib/shared/types.ts';
 	import { api, errorMessage } from '#lib/client/api.ts';
-	import { formatDurationMs } from '#lib/client/format.ts';
+	import { formatBytes, formatDurationMs } from '#lib/client/format.ts';
+	import { isOfflineNow } from '#lib/client/offline.ts';
+	import { online } from '#lib/client/online.svelte.ts';
+	import {
+		isQueueableSendError,
+		queueSend,
+		type SendQueuePayload
+	} from '#lib/client/send-outbox.ts';
+	import { session } from '#lib/client/session.svelte.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
 	import { noteSent } from '#lib/client/send-state.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -15,6 +23,7 @@
 	let pendingClientId = $state<string | null>(null);
 	let uploadedMediaId = $state<string | null>(null);
 	let sentLabel = $state<string | null>(null);
+	let sentQueued = $state(false);
 
 	// ---- voice message (record with the microphone; upload as audio media)
 	const VOICE_MIME_CANDIDATES = [
@@ -37,6 +46,7 @@
 	let recordToken = 0;
 	let alive = true;
 
+	let offline = $derived(online.uiOffline || session.uiOffline);
 	let busy = $derived(stage !== 'idle');
 	let voiceBusy = $derived(recording || voiceStarting);
 	let valid = $derived(
@@ -48,7 +58,17 @@
 			voiceDurationMs <= LIMITS.maxVoiceDurationMs
 	);
 	let sendLabel = $derived(
-		stage === 'uploading' ? 'Uploading…' : stage === 'sending' ? 'Sending…' : 'Send voice message'
+		stage === 'uploading'
+			? offline
+				? 'Queueing…'
+				: 'Uploading…'
+			: stage === 'sending'
+				? offline
+					? 'Queueing…'
+					: 'Sending…'
+				: offline
+					? 'Queue voice message'
+					: 'Send voice message'
 	);
 
 	function pickVoiceMime(): string | undefined {
@@ -223,23 +243,72 @@
 		clearRecordedVoice();
 	});
 
+	function voiceQueuePayload(
+		blob: Blob,
+		durationMs: number,
+		mediaId: string | null
+	): SendQueuePayload {
+		const mime = blob.type || 'audio/webm';
+		const ext = mime.includes('mp4') ? 'm4a' : mime.includes('ogg') ? 'ogg' : 'webm';
+		const duration = Math.max(1, Math.round(durationMs));
+		return {
+			kind: 'voice',
+			title: 'Voice message',
+			summary: `Voice note · ${formatDurationMs(duration)}`,
+			detail: formatBytes(blob.size),
+			durationMs: duration,
+			...(mediaId
+				? { mediaId }
+				: {
+						file: new Blob([blob], { type: mime }),
+						fileName: `voice.${ext}`,
+						fileType: mime,
+						sizeBytes: blob.size
+					})
+		};
+	}
+
+	/** Prepare the recorded clip → queue it; used offline and when an online attempt loses connectivity. */
+	async function queueAndFinish(clientId: string, blob: Blob, durationMs: number): Promise<void> {
+		await queueSend(clientId, voiceQueuePayload(blob, durationMs, uploadedMediaId));
+		stage = 'idle';
+		pendingClientId = null;
+		uploadedMediaId = null;
+		voiceError = null;
+		clearRecordedVoice();
+		sentQueued = true;
+		sentLabel = 'Voice queued';
+		noteSent('Voice queued', true);
+		toasts.show("Queued — sends when you're back online", 'success');
+	}
+
 	async function send(): Promise<void> {
 		if (busy || !valid || voiceBusy) return;
 		error = null;
+		const blob = voiceBlob;
+		if (!blob) {
+			error = 'Record something first.';
+			return;
+		}
+		const durationMs = Math.max(1, Math.round(voiceDurationMs));
 		if (!pendingClientId) pendingClientId = newUuid();
 		const clientId = pendingClientId;
+		if (isOfflineNow()) {
+			stage = 'uploading';
+			try {
+				await queueAndFinish(clientId, blob, durationMs);
+			} catch {
+				stage = 'idle';
+				error = "Couldn't save that voice message to the queue. Try again.";
+			}
+			return;
+		}
 		try {
 			stage = 'uploading';
-			const blob = voiceBlob;
-			if (!blob) {
-				stage = 'idle';
-				error = 'Record something first.';
-				return;
-			}
 			if (!uploadedMediaId) {
 				const form = new FormData();
 				form.append('kind', 'voice');
-				form.append('durationMs', String(Math.max(1, Math.round(voiceDurationMs))));
+				form.append('durationMs', String(durationMs));
 				const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
 				form.append('file', new File([blob], `voice.${ext}`, { type: blob.type || 'audio/webm' }));
 				const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
@@ -256,10 +325,21 @@
 			uploadedMediaId = null;
 			voiceError = null;
 			clearRecordedVoice();
+			sentQueued = false;
 			noteSent('Voice sent');
 			toasts.show('Voice message sent 🎤', 'success');
 			sentLabel = 'Voice sent';
 		} catch (err) {
+			if (isQueueableSendError(err)) {
+				try {
+					await queueAndFinish(clientId, blob, durationMs);
+					return;
+				} catch {
+					stage = 'idle';
+					error = "Couldn't save that voice message to the queue. Try again.";
+					return;
+				}
+			}
 			stage = 'idle';
 			error = errorMessage(err, 'Could not send that. Try again.');
 		}
@@ -267,6 +347,7 @@
 
 	function sendAnother(): void {
 		sentLabel = null;
+		sentQueued = false;
 		error = null;
 		voiceError = null;
 		pendingClientId = null;
@@ -275,7 +356,7 @@
 </script>
 
 {#if sentLabel}
-	<SendSuccess label={sentLabel} onanother={sendAnother} />
+	<SendSuccess label={sentLabel} queued={sentQueued} onanother={sendAnother} />
 {:else}
 	<div class="card-pop mt-4 flex flex-col items-center gap-3 p-5 text-center">
 		<span

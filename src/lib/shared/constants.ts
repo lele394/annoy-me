@@ -29,6 +29,16 @@ export const LIMITS = {
 	/** Stored picture long edge (the good-quality JPEG kept on the server) and JPEG quality. */
 	mediaLongEdge: 2560,
 	mediaJpegQuality: 85,
+	/**
+	 * Send → Picture compact photos (on by default): the photo is resized on the device into the
+	 * 1080p box (shortest side ≤ 1080 px, longest side ≤ 1920 px — 1920×1080 for 16:9, 1440×1080
+	 * for 4:3, 1080×1920 portrait) and re-encoded until it is ≤ 512 KB. Uploads marked with the
+	 * `compact` preset are kept inside the same box and byte budget by the server. Trip photos and
+	 * un-compressed Send photos keep the full 2560 px pipeline.
+	 */
+	sendPhotoMaxShortEdge: 1080,
+	sendPhotoMaxLongEdge: 1920,
+	sendPhotoMaxBytes: 512 * 1024,
 	/** WebP thumbnail long edge shown in tiles, pins and rails. */
 	thumbLongEdge: 480,
 	/**
@@ -110,12 +120,40 @@ export const LIMITS = {
 	/** Ephemeral "Chat is open" presence: ping interval on the client, expiry on the server. */
 	chatPresencePingMs: 8000,
 	chatPresenceTtlMs: 20_000,
+	/**
+	 * Typing indicator (ephemeral, encrypted, never stored in envelopes): the receiver hides it
+	 * after 1 s without a new typing signal; the sender stops signalling after 1 s without input
+	 * and signals at most every 450 ms while typing. The server keeps only the latest ciphertext
+	 * for a short TTL so a reconnecting device can catch an in-progress typing burst.
+	 */
+	chatTypingHideMs: 1000,
+	chatTypingIdleMs: 1000,
+	chatTypingThrottleMs: 450,
+	chatTypingTtlMs: 1500,
+	chatTypingMaxCipherBytes: 1024,
+	chatTypingPostsPerHour: 7200,
 	chatWindowSize: 60,
 	chatWindowStep: 30,
 	/** Max photos/videos picked at once for one Chat album batch. */
 	chatMaxAttachmentsPerBatch: 10,
 	chatPageDefault: 50,
 	chatPageMax: 100,
+	/**
+	 * Stickers (static images, per person): the client crops + compresses the selected zone, the
+	 * server normalises it again to WebP with the longest side ≤ 512 px and keeps it under
+	 * DATA_DIR/stickers/<role>/ for that person's devices only.
+	 */
+	stickerMaxEdge: 512,
+	stickerWebpQuality: 86,
+	stickerClientQuality: 0.9,
+	/** Largest cropped image the server accepts (the client output is a tiny ≤ 512 px WebP). */
+	stickerMaxUploadBytes: 2 * 1024 * 1024,
+	/** Client-side guard for the original gallery image before cropping (never uploaded as-is). */
+	stickerMaxSourceBytes: 40 * 1024 * 1024,
+	stickerMaxSourcePixels: 100_000_000,
+	stickerMaxPerUser: 200,
+	stickerUploadsPerHour: 60,
+	stickerActionsPerHour: 1200,
 	presenceWindowMs: 90_000,
 	heartbeatIntervalMs: 60_000,
 	locationIntervalMinutes: 5,

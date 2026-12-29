@@ -1,7 +1,14 @@
 import { db, tx } from '../db';
 import { newId } from '../ids';
 import { ApiError } from '../http';
-import { deleteMediaIfUnreferenced, getMediaRow, mediaApiFromRow } from './media';
+import { tripStorageKey } from '../media-paths.ts';
+import {
+	deleteMediaIfUnreferenced,
+	getMediaRow,
+	mediaApiFromRow,
+	relocateMediaFiles,
+	revertMediaRelocation
+} from './media';
 import type { AuthContext } from './auth';
 import type { LikeFilter } from '#lib/shared/likes.ts';
 import type {
@@ -97,6 +104,16 @@ function requireOwner(trip: TripRow, auth: AuthContext): void {
 			'Only the creator of a personal trip can add photos or edit it.'
 		);
 	}
+}
+
+/**
+ * Check that the signed-in caller may upload media into this trip's folder (the trip exists and
+ * the caller can add photos to it). Used by POST /api/v1/media when a `tripId` is supplied so
+ * trip uploads land directly in DATA_DIR/trips/<tripId>/.
+ */
+export function assertCanUploadToTrip(auth: AuthContext, tripId: string): void {
+	const trip = requireTrip(tripId);
+	requireOwner(trip, auth);
 }
 
 function previewOf(notes: string): string {
@@ -360,27 +377,40 @@ export function addTripImage(auth: AuthContext, tripId: string, input: AddTripIm
 
 	const id = newId('timg', 12);
 	const now = Date.now();
-	tx((database) => {
-		database
-			.prepare(
-				`INSERT INTO trip_images
-				   (id, trip_id, media_id, added_by, lat, lon, accuracy_m, location_source, taken_at, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-			)
-			.run(
-				id,
-				tripId,
-				input.mediaId,
-				auth.user.id,
-				location?.lat ?? null,
-				location?.lon ?? null,
-				location?.accuracyM ?? null,
-				location ? 'exif' : null,
-				takenAt,
-				now
-			);
-		database.prepare('UPDATE trips SET updated_at = ? WHERE id = ?').run(now, tripId);
-	});
+	// Trip uploads are normally uploaded straight into `trips/<tripId>/`, but media uploaded
+	// without a tripId (older clients) or moved between trips is relocated here before linking.
+	const targetKey = tripStorageKey(tripId, media.id);
+	const relocation = relocateMediaFiles(media, targetKey);
+	try {
+		tx((database) => {
+			if (relocation) {
+				database.prepare('UPDATE media SET storage_key = ? WHERE id = ?').run(targetKey, media.id);
+				database.prepare('DELETE FROM media_cache WHERE media_id = ?').run(media.id);
+			}
+			database
+				.prepare(
+					`INSERT INTO trip_images
+					   (id, trip_id, media_id, added_by, lat, lon, accuracy_m, location_source, taken_at, created_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+				)
+				.run(
+					id,
+					tripId,
+					input.mediaId,
+					auth.user.id,
+					location?.lat ?? null,
+					location?.lon ?? null,
+					location?.accuracyM ?? null,
+					location ? 'exif' : null,
+					takenAt,
+					now
+				);
+			database.prepare('UPDATE trips SET updated_at = ? WHERE id = ?').run(now, tripId);
+		});
+	} catch (err) {
+		if (relocation) revertMediaRelocation(media, relocation);
+		throw err;
+	}
 	const row = db().prepare(`${SELECT_TRIP_IMAGE} WHERE ti.id = ?`).get(id) as unknown as TripImageRow;
 	return rowToImage(row, auth.user.role);
 }

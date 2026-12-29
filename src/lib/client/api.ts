@@ -1,4 +1,5 @@
 import type { ApiErrorBody } from '#lib/shared/types.ts';
+import { online } from './online.svelte.ts';
 
 export class ApiError extends Error {
 	constructor(
@@ -55,8 +56,12 @@ export async function apiFetch<T>(path: string, options: FetchOptions = {}): Pro
 		if (name === 'TimeoutError' || name === 'AbortError') {
 			throw new ApiError(0, 'timeout', 'The server took too long to answer.');
 		}
+		// Transport failure: tell the connectivity store (unless the caller aborted deliberately).
+		if (!options.signal?.aborted) online.reportNetworkError();
 		throw new ApiError(0, 'network_error', "Can't reach the server.");
 	}
+	// The server answered (any status) → it is reachable again.
+	online.reportNetworkSuccess();
 
 	if (response.status === 204) return undefined as T;
 	let payload: unknown = null;

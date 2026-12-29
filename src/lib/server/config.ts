@@ -67,13 +67,18 @@ export interface AppConfig {
 	host: string;
 	origin: string;
 	dataDir: string;
+	/** Regular uploads (Chat / Send / drawings / voice): `<DATA_DIR>/uploads`. */
 	uploadsDir: string;
+	/** Trip-scoped uploads, one folder per trip: `<DATA_DIR>/trips/<tripId>/…`. */
+	tripsDir: string;
 	/** On-disk derivative cache (`<DATA_DIR>/cache/media`) — never counted as uploads. */
 	cacheDir: string;
 	/** Opaque ciphertext blobs for the Spicy section (`<DATA_DIR>/spicy`) — never plaintext. */
 	spicyDir: string;
 	/** Temporary opaque encrypted Chat relay blobs (`<DATA_DIR>/chat`) — never plaintext, short-lived. */
 	chatDir: string;
+	/** Per-person sticker images (`<DATA_DIR>/stickers/<role>/<id>.webp`). */
+	stickersDir: string;
 	backupDir: string;
 	locationRetentionDays: number;
 	messageRetentionCount: number;
@@ -133,9 +138,11 @@ function buildConfig(): AppConfig {
 		origin,
 		dataDir,
 		uploadsDir: path.join(dataDir, 'uploads'),
+		tripsDir: path.join(dataDir, 'trips'),
 		cacheDir: path.join(dataDir, 'cache', 'media'),
 		spicyDir: path.join(dataDir, 'spicy'),
 		chatDir: path.join(dataDir, 'chat'),
+		stickersDir: path.join(dataDir, 'stickers'),
 		backupDir,
 		locationRetentionDays: env.LOCATION_RETENTION_DAYS,
 		messageRetentionCount: env.MESSAGE_RETENTION_COUNT,

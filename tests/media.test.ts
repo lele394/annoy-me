@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as exifr from 'exifr';
@@ -351,6 +352,104 @@ describe('createMediaFromUpload', () => {
 		expect(error).toBeInstanceOf(ApiError);
 		expect((error as ApiError).status).toBe(422);
 		expect((error as ApiError).code).toBe('image_unprocessable');
+	});
+});
+
+describe('compact Send photo preset (1080p box, ≤ 512 KB)', () => {
+	const COMPACT_MAX = 512 * 1024;
+
+	/** A noisy photo that is hard to compress (so the quality/size ladder really runs). */
+	async function noisyJpeg(width: number, height: number): Promise<Buffer> {
+		const raw = crypto.randomBytes(width * height * 3);
+		return sharp(raw, { raw: { width, height, channels: 3 } }).jpeg({ quality: 95 }).toBuffer();
+	}
+
+	it('fits a noisy photo inside 1080p and ≤ 512 KB, while a full-size upload keeps 2560 px and stays larger', async () => {
+		const input = await noisyJpeg(2400, 1350);
+		const compact = await media.createMediaFromUpload(input, 'usr_partner', { compact: true });
+		expect(compact.mime).toBe('image/jpeg');
+		expect(Math.min(compact.width, compact.height)).toBeLessThanOrEqual(1080);
+		expect(Math.max(compact.width, compact.height)).toBeLessThanOrEqual(1920);
+		expect(compact.width).toBeLessThanOrEqual(1920);
+		expect(compact.height).toBeLessThanOrEqual(1080);
+		expect(compact.sizeBytes).toBeLessThanOrEqual(COMPACT_MAX);
+		expect(compact.sizeBytes).toBeGreaterThan(0);
+
+		const row = media.getMediaRow(compact.id)!;
+		const fullPath = media.mediaFilePath(row, 'full');
+		const stored = fs.readFileSync(fullPath);
+		expect(stored.length).toBe(compact.sizeBytes);
+		const fullMeta = await sharp(stored).metadata();
+		expect(fullMeta.format).toBe('jpeg');
+		expect(fullMeta.width).toBe(compact.width);
+		expect(fullMeta.height).toBe(compact.height);
+		// Thumbnail is still a small WebP tile and counted in storageBytes.
+		const thumbMeta = await sharp(fs.readFileSync(media.mediaFilePath(row, 'thumb'))).metadata();
+		expect(thumbMeta.format).toBe('webp');
+		expect(thumbMeta.width).toBeLessThanOrEqual(480);
+		expect(compact.storageBytes).toBe(compact.sizeBytes + fs.statSync(media.mediaFilePath(row, 'thumb')).size);
+
+		// Same source without the compact preset: full-size pipeline (2400 px stays 2400, > 512 KB noise).
+		const full = await media.createMediaFromUpload(input, 'usr_owner');
+		expect(full.mime).toBe('image/jpeg');
+		expect(full.width).toBe(2400);
+		expect(full.height).toBe(1350);
+		expect(full.sizeBytes).toBeGreaterThan(COMPACT_MAX);
+
+		await media.deleteMediaRowAndFiles(row);
+		await media.deleteMediaRowAndFiles(media.getMediaRow(full.id)!);
+	});
+
+	it('fits 4:3, portrait, panorama and small photos into the 1080p box without upscaling', async () => {
+		const cases: Array<{ input: [number, number]; expected: [number, number] }> = [
+			{ input: [4032, 3024], expected: [1440, 1080] }, // 4:3 landscape → short edge 1080
+			{ input: [3024, 4032], expected: [1080, 1440] }, // 3:4 portrait
+			{ input: [3000, 1000], expected: [1920, 640] }, // panorama → long edge 1920
+			{ input: [1920, 1080], expected: [1920, 1080] }, // already 1080p
+			{ input: [800, 600], expected: [800, 600] } // small photos are not enlarged
+		];
+		let seed = 200;
+		for (const testCase of cases) {
+			seed += 1;
+			const original = await jpegWithMetadata(testCase.input[0], testCase.input[1], false, seed);
+			const created = await media.createMediaFromUpload(original, 'usr_partner', { compact: true });
+			expect([created.width, created.height]).toEqual(testCase.expected);
+			expect(created.sizeBytes).toBeLessThanOrEqual(COMPACT_MAX);
+			expect(created.mime).toBe('image/jpeg');
+			await media.deleteMediaRowAndFiles(media.getMediaRow(created.id)!);
+		}
+	});
+
+	it('rotates by EXIF, keeps GPS/camera/date EXIF and stays inside the compact box', async () => {
+		const base = await jpegWithMetadata(1600, 1200, false, 120);
+		const input = withGpsExif(base, {
+			orientation: 6, // 90° rotation: upright 1200×1600 → compact 1080×1440
+			lat: 48.8567,
+			lon: 2.3517,
+			date: '2026:07:10 09:30:00',
+			make: 'TestCam',
+			model: 'TestModel'
+		});
+		const created = await media.createMediaFromUpload(input, 'usr_partner', { compact: true });
+		expect(created.width).toBe(1080);
+		expect(created.height).toBe(1440);
+		expect(created.sizeBytes).toBeLessThanOrEqual(COMPACT_MAX);
+		const row = media.getMediaRow(created.id)!;
+		const fullSource = fs.readFileSync(media.mediaFilePath(row, 'full'));
+		const fullMeta = await sharp(fullSource).metadata();
+		expect(fullMeta.width).toBe(1080);
+		expect(fullMeta.height).toBe(1440);
+		expect(fullMeta.orientation).toBe(1);
+		const parsed = (await exifr.parse(fullSource)) as Record<string, unknown> | undefined;
+		expect(parsed?.latitude).toBeCloseTo(48.8567, 3);
+		expect(parsed?.longitude).toBeCloseTo(2.3517, 3);
+		expect(parsed?.Make).toBe('TestCam');
+		expect(parsed?.Model).toBe('TestModel');
+		expect(parsed?.Orientation).toBe('Horizontal (normal)');
+		expect(parsed?.ExifImageWidth).toBe(1080);
+		expect(parsed?.ExifImageHeight).toBe(1440);
+		expect(parsed?.DateTimeOriginal).toBeInstanceOf(Date);
+		await media.deleteMediaRowAndFiles(row);
 	});
 });
 
