@@ -15,11 +15,13 @@
 		otherName: string;
 		nowMs: number;
 		loading?: boolean;
+		/** Offline mode: cached images still show; a video falls back to its saved poster. */
+		offline?: boolean;
 		/** Open the message detail sheet (page handles marking it read). */
 		onopen: (message: Message) => void;
 	}
 
-	let { message, viewerRole, otherName, nowMs, loading = false, onopen }: Props = $props();
+	let { message, viewerRole, otherName, nowMs, loading = false, offline = false, onopen }: Props = $props();
 
 	let expanded = $state(false);
 
@@ -66,7 +68,17 @@
 		<figure
 			class="overflow-hidden rounded-[16px] border-2 border-[var(--pop-border)] bg-[var(--sunken)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
 		>
-			{#if video}
+			{#if video && offline}
+				<img
+					src={media.thumbUrl}
+					alt={message.body?.trim() || 'Saved video poster'}
+					class="block max-h-[300px] w-full bg-black object-contain"
+					decoding="async"
+				/>
+				<figcaption class="bg-[var(--card)] px-3 py-2 text-xs leading-relaxed text-[var(--ink-soft)]">
+					Saved poster — video playback needs a connection.
+				</figcaption>
+			{:else if video}
 				<!-- svelte-ignore a11y_media_has_caption -->
 				<video
 					src={media.fullUrl}
@@ -97,6 +109,9 @@
 			From <span class="font-semibold text-[var(--ink)]">{senderName}</span>
 			· {dayLabel(message.createdAt, nowMs)} · {formatClock(message.createdAt)} ·
 			{timeAgo(message.createdAt, nowMs)}
+			{#if offline && !video}
+				· saved on this device
+			{/if}
 		</p>
 
 		<div class="mt-3 flex flex-wrap items-center gap-2">
@@ -126,8 +141,14 @@
 				Photos and videos you send each other show up here.
 			</p>
 		</div>
-		<a class="btn btn-sm mt-3" href="/send/picture">
-			<Icon name="image" size={15} /> Send a photo or video
-		</a>
+		{#if offline}
+			<p class="mt-3 text-xs leading-relaxed text-[var(--ink-soft)]">
+				Sending photos and videos needs a connection.
+			</p>
+		{:else}
+			<a class="btn btn-sm mt-3" href="/send/picture">
+				<Icon name="image" size={15} /> Send a photo or video
+			</a>
+		{/if}
 	{/if}
 </HomeWidget>

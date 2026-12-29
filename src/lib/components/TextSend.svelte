@@ -1,7 +1,9 @@
 <script lang="ts">
 	import type { Message } from '#lib/shared/types.ts';
-	import { api, errorMessage } from '#lib/client/api.ts';
+	import { api } from '#lib/client/api.ts';
+	import { isOfflineNow, sendFailureMessage } from '#lib/client/offline.ts';
 	import { noteSent } from '#lib/client/send-state.svelte.ts';
+	import { OFFLINE_SEND_MESSAGE } from '#lib/shared/offline.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { newUuid } from '#lib/client/uuid.ts';
@@ -49,6 +51,10 @@
 	async function send(): Promise<void> {
 		if (busy || !valid) return;
 		error = null;
+		if (isOfflineNow()) {
+			error = OFFLINE_SEND_MESSAGE;
+			return;
+		}
 		if (!pendingClientId) pendingClientId = newUuid();
 		const clientId = pendingClientId;
 		stage = 'sending';
@@ -67,7 +73,7 @@
 			sentLabel = label;
 		} catch (err) {
 			stage = 'idle';
-			error = errorMessage(err, 'Could not send that. Try again.');
+			error = sendFailureMessage(err, 'Could not send that. Try again.');
 		}
 	}
 

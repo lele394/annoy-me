@@ -4,6 +4,7 @@
 	import { api, errorMessage } from '#lib/client/api.ts';
 	import { clearLocalData } from '#lib/client/idb.ts';
 	import { freshInvites, inviteUrlForClient } from '#lib/client/invites.svelte.ts';
+	import { online } from '#lib/client/online.svelte.ts';
 	import { disablePush } from '#lib/client/push.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
@@ -111,7 +112,7 @@
 	let storageError = $state<string | null>(null);
 
 	async function loadStorageUsage() {
-		if (navigator.onLine === false || session.readOnly) {
+		if (online.offline || session.readOnly) {
 			storageLoading = false;
 			storageError = "You're offline — storage size needs a connection.";
 			return;
@@ -129,7 +130,7 @@
 
 	async function recomputeStorage() {
 		if (storageRecomputing) return;
-		if (navigator.onLine === false || session.readOnly) {
+		if (online.offline || session.readOnly) {
 			toasts.show("You're offline — storage size needs a connection.", 'error');
 			return;
 		}
@@ -160,8 +161,9 @@
 	let updateAvailable = $derived(version !== null && !sameBuild);
 
 	async function loadVersion() {
-		if (navigator.onLine === false || session.readOnly) {
+		if (online.offline || session.readOnly) {
 			versionLoading = false;
+			versionError = "You're offline — the server version needs a connection.";
 			return;
 		}
 		try {
@@ -183,9 +185,10 @@
 
 	async function load(initial = true) {
 		if (!me) return;
-		if (!navigator.onLine || session.readOnly) {
+		if (online.offline || session.readOnly) {
 			sharing = session.sharing;
 			loading = false;
+			loadError = "You're offline — showing saved settings. Changes need a connection.";
 			return;
 		}
 		try {

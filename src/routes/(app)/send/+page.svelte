@@ -5,6 +5,7 @@
 	import { availableSendKinds } from '#lib/client/send-kinds.ts';
 	import { sendState } from '#lib/client/send-state.svelte.ts';
 	import Icon from '#lib/components/Icon.svelte';
+	import OfflineNotice from '#lib/components/OfflineNotice.svelte';
 	import Pip from '#lib/components/Pip.svelte';
 	import type { Role } from '#lib/shared/types.ts';
 
@@ -47,6 +48,8 @@
 		Pick a way to annoy <span class="font-semibold" style="color: {otherColor};">{otherName}</span>.
 		Everything you send lands in your shared thread on Home.
 	</p>
+
+	<OfflineNotice class="mt-4" />
 
 	<!-- interaction cards: each one navigates to its own page -->
 	<section class="mt-5" aria-labelledby="send-options-heading">

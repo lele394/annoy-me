@@ -65,7 +65,7 @@
 
 	<div class="flex min-h-[40px] items-center justify-between gap-2">
 		<p class="text-xs leading-snug text-[var(--ink-soft)]">{countLabel}</p>
-		{#if unreadCount > 0 && !offlineMode}
+		{#if unreadCount > 0}
 			<button type="button" class="btn btn-sm shrink-0" onclick={onmarkallread}>
 				<Icon name="check" size={16} /> Mark all read
 			</button>
@@ -73,7 +73,9 @@
 	</div>
 
 	{#if offlineMode}
-		<p class="mt-2 text-sm text-[var(--ink-soft)]">Saved messages — reconnect to sync.</p>
+		<p class="mt-2 text-sm text-[var(--ink-soft)]">
+			Saved on this device — read marks and new messages sync when you reconnect.
+		</p>
 	{/if}
 
 	<div class="mt-3">

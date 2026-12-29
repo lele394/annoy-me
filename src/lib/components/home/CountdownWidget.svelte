@@ -13,10 +13,11 @@
 		nowMs: number;
 		myRole: Role;
 		otherName: string;
+		offline?: boolean;
 		onchanged: (next: Countdown | null, serverTime?: string) => void;
 	}
 
-	let { countdown, nowMs, myRole, otherName, onchanged }: Props = $props();
+	let { countdown, nowMs, myRole, otherName, offline = false, onchanged }: Props = $props();
 
 	let expanded = $state(false);
 
@@ -44,6 +45,7 @@
 		{nowMs}
 		{myRole}
 		{otherName}
+		{offline}
 		{onchanged}
 		embedded
 	/>

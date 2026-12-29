@@ -3,7 +3,11 @@
 	import { replaceState } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, errorMessage } from '#lib/client/api.ts';
-	import { cachedMessages, cacheMessages, kvGet, kvSet } from '#lib/client/idb.ts';
+	import { cache } from '#lib/client/cache-manager.ts';
+	import { cacheResources } from '#lib/client/cache-resources.ts';
+	import { cachedMessages, cacheMessages, deleteCachedMessage, kvGet, kvSet } from '#lib/client/idb.ts';
+	import { warmOfflineMediaCache } from '#lib/client/offline-cache.ts';
+	import { online } from '#lib/client/online.svelte.ts';
 	import { freshInvites, inviteUrlForClient } from '#lib/client/invites.svelte.ts';
 	import { install } from '#lib/client/install.svelte.ts';
 	import { isIOS, isStandalone } from '#lib/client/push.ts';
@@ -89,8 +93,11 @@
 			clockOffsetMs = server - Date.now();
 			nowMs = Date.now();
 		}
-		void kvSet('countdown', next);
+		void cache.set(cacheResources.homeCountdown, next);
 	}
+
+	/** True whenever the app should behave as offline (browser offline, server down, or cached view). */
+	let offlineNow = $derived(online.offline || session.offline || offlineMode);
 
 	// ---- ui
 	let showInstall = $state(false);
@@ -179,7 +186,7 @@
 	}
 
 	async function refreshStatus() {
-		if (!navigator.onLine || session.readOnly) return;
+		if (online.offline || session.readOnly) return;
 		try {
 			// Re-check /me on every poll too: picks up the other person's name / accent colour, and
 			// notices as soon as user two joins from the invite link (so the invite card disappears).
@@ -193,11 +200,18 @@
 			nowMs = Date.now();
 			const serverClock = Date.parse(s.serverTime);
 			if (Number.isFinite(serverClock)) clockOffsetMs = serverClock - nowMs;
+			void cache.set(cacheResources.homeStatus, {
+				self: s.self,
+				other: s.other,
+				selfLocation: s.self.location,
+				serverTime: s.serverTime,
+				savedAt: nowMs
+			});
 			if (countdownRes) {
 				countdown = countdownRes.countdown;
 				const countdownClock = Date.parse(countdownRes.serverTime);
 				if (Number.isFinite(countdownClock)) clockOffsetMs = countdownClock - nowMs;
-				void kvSet('countdown', countdownRes.countdown);
+				void cache.set(cacheResources.homeCountdown, countdownRes.countdown);
 			}
 			const wasWaiting = Boolean(session.me?.partner && !session.me.partner.claimed);
 			const joined = Boolean(fresh.partner?.claimed);
@@ -282,14 +296,17 @@
 
 	/** Newest image/video message for the top Home widget (kept fresh by sync + the 30 s poll). */
 	async function refreshLatestMedia() {
-		if (!navigator.onLine || session.readOnly) {
+		if (online.offline || session.readOnly) {
 			latestMediaLoading = false;
 			return;
 		}
 		try {
+			const previousSeq = latestMedia?.seq ?? null;
 			const res = await api.get<{ message: Message | null }>('/api/v1/messages/latest-media');
 			latestMedia = res.message;
-			void kvSet('latestMedia', res.message);
+			void cache.set(cacheResources.homeLatestMedia, res.message);
+			// A new picture/video/drawing arrived: refresh the offline media window + History snapshot.
+			if ((res.message?.seq ?? null) !== previousSeq) void warmOfflineMediaCache();
 		} catch {
 			// keep the previous last media; the next poll retries
 		} finally {
@@ -297,25 +314,81 @@
 		}
 	}
 
+	/**
+	 * Apply the last saved offline snapshot: message window, countdown, latest media and status.
+	 * Older devices stored countdown/latestMedia in the KV store; those are migrated on first read.
+	 */
+	async function loadCachedHome(readLatest = true): Promise<void> {
+		const [cachedStatus, storedCountdown, legacyCountdown, storedLatest, legacyLatest, cached] =
+			await Promise.all([
+				cache.get(cacheResources.homeStatus),
+				cache.get(cacheResources.homeCountdown),
+				kvGet<Countdown | null>('countdown'),
+				cache.get(cacheResources.homeLatestMedia),
+				kvGet<Message | null>('latestMedia'),
+				cachedMessages()
+			]);
+		if (cachedStatus) {
+			status = cachedStatus.value.other;
+			selfLocation = cachedStatus.value.selfLocation;
+			const server = Date.parse(cachedStatus.value.serverTime);
+			if (Number.isFinite(server)) clockOffsetMs = server - Date.now();
+		}
+		if (storedCountdown) {
+			countdown = storedCountdown.value;
+		} else if (legacyCountdown !== undefined) {
+			countdown = legacyCountdown;
+			void cache.set(cacheResources.homeCountdown, legacyCountdown);
+		}
+		if (readLatest) {
+			if (storedLatest) {
+				latestMedia = storedLatest.value;
+			} else if (legacyLatest !== undefined) {
+				latestMedia = legacyLatest;
+				void cache.set(cacheResources.homeLatestMedia, legacyLatest);
+			}
+		}
+		messages = recentInteractions(cached);
+		latestMedia = latestMedia ?? latestMediaMessage(messages);
+		latestMediaLoading = false;
+		lastSeq = messages[0]?.seq ?? 0;
+		setUnread(messages.filter((item) => item.sender !== myRole && !item.readAt).length);
+		initialLoading = false;
+	}
+
+	/** Queue a read high-water mark so opening messages offline still syncs on reconnect. */
+	async function queuePendingRead(upTo: number): Promise<void> {
+		const previous = await cache.get(cacheResources.homePendingRead);
+		const next = Math.max(previous?.value ?? 0, upTo);
+		if (next > 0) await cache.set(cacheResources.homePendingRead, next);
+	}
+
+	/** Send a read mark queued while offline; the server response supplies the true unread count. */
+	async function flushPendingRead(): Promise<void> {
+		if (online.offline || session.readOnly) return;
+		const pending = await cache.get(cacheResources.homePendingRead);
+		if (!pending || pending.value <= 0) return;
+		try {
+			const res = await api.post<{ unreadCount: number }>('/api/v1/messages/read', {
+				upTo: pending.value
+			});
+			setUnread(res.unreadCount);
+			await cache.remove(cacheResources.homePendingRead);
+		} catch {
+			// stays queued; the next reconnect/sync retries
+		}
+	}
+
 	async function initialLoad() {
-		// Show the countdown and last media straight away from the last known copies (offline too).
-		const [cachedCountdown, cachedLatestMedia] = await Promise.all([
-			kvGet<Countdown | null>('countdown'),
-			kvGet<Message | null>('latestMedia')
-		]);
-		if (cachedCountdown !== undefined) countdown = cachedCountdown;
-		if (cachedLatestMedia !== undefined) latestMedia = cachedLatestMedia;
-		if (!navigator.onLine || session.readOnly) {
+		if (online.offline || session.readOnly) {
 			offlineMode = true;
-			messages = recentInteractions(await cachedMessages());
-			latestMedia = latestMedia ?? latestMediaMessage(messages);
-			latestMediaLoading = false;
-			lastSeq = messages[0]?.seq ?? 0;
-			setUnread(0);
-			initialLoading = false;
+			await loadCachedHome();
 			return;
 		}
 		try {
+			// Read marks made offline go out first so the thread below already shows them as read.
+			await flushPendingRead();
+			offlineMode = false;
 			// Both people load /status for the status & map widget; the thread is capped at 20.
 			const statusTask = refreshStatus();
 			const mediaTask = refreshLatestMedia();
@@ -337,11 +410,8 @@
 			}
 		} catch (err) {
 			offlineMode = true;
-			messages = recentInteractions(await cachedMessages());
-			latestMedia = latestMedia ?? latestMediaMessage(messages);
-			latestMediaLoading = false;
-			setUnread(0);
-			if (messages.length === 0) {
+			await loadCachedHome();
+			if (messages.length === 0 && !online.offline) {
 				toasts.show(errorMessage(err, "Couldn't load your messages."), 'error');
 			}
 		} finally {
@@ -350,10 +420,11 @@
 	}
 
 	async function sync() {
-		if (syncing || !navigator.onLine || session.readOnly || offlineMode) return;
+		if (syncing || online.offline || session.readOnly || offlineMode) return;
 		syncing = true;
 		let received = false;
 		try {
+			await flushPendingRead();
 			for (let i = 0; i < 5; i += 1) {
 				const res = await api.get<MessagesResponse>(`/api/v1/messages?after=${lastSeq}&limit=100`);
 				if (res.messages.length > 0) {
@@ -382,7 +453,8 @@
 			}
 			if (received) void refreshLatestMedia();
 		} catch {
-			// transient errors are retried by the next poll
+			if (online.offline) offlineMode = true;
+			// transient errors are retried on the next poll / reconnect
 		} finally {
 			syncing = false;
 		}
@@ -390,19 +462,50 @@
 
 	/** Marks incoming (other person's) messages up to `upTo` as read — a high-water mark. */
 	async function markUpTo(upTo: number) {
-		if (session.readOnly || session.offline || !navigator.onLine) return;
+		if (!Number.isFinite(upTo) || upTo <= 0) return;
 		const stamp = new Date().toISOString();
-		messages = messages.map((item) =>
-			item.sender !== myRole && item.seq <= upTo && !item.readAt ? { ...item, readAt: stamp } : item
-		);
+		let marked = 0;
+		messages = messages.map((item) => {
+			if (item.sender !== myRole && item.seq <= upTo && !item.readAt) {
+				marked += 1;
+				return { ...item, readAt: stamp };
+			}
+			return item;
+		});
 		if (detail && detail.sender !== myRole && detail.seq <= upTo && !detail.readAt) {
 			detail = { ...detail, readAt: stamp };
+		}
+		if (marked > 0) {
+			void cacheMessages(messages);
+			// Also update the wider local cache so offline restarts don't resurrect unread dots.
+			void (async () => {
+				const all = await cachedMessages();
+				const updated = all.map((item) =>
+					item.sender !== myRole && item.seq <= upTo && !item.readAt
+						? { ...item, readAt: stamp }
+						: item
+				);
+				if (updated.some((item, index) => item !== all[index])) void cacheMessages(updated);
+			})();
+		}
+		const applyLocalUnread = () => {
+			if (marked > 0) {
+				setUnread(upTo >= lastSeq ? 0 : Math.max(0, unreadCount - marked));
+			}
+		};
+		if (online.offline || session.readOnly) {
+			applyLocalUnread();
+			await queuePendingRead(upTo);
+			return;
 		}
 		try {
 			const res = await api.post<{ unreadCount: number }>('/api/v1/messages/read', { upTo });
 			setUnread(res.unreadCount);
+			await cache.remove(cacheResources.homePendingRead);
 		} catch {
-			// reconciled on the next sync
+			// Queue the high-water mark so it reaches the server when the connection is back.
+			applyLocalUnread();
+			await queuePendingRead(upTo);
 		}
 	}
 
@@ -413,13 +516,18 @@
 
 	async function openBySeq(seq: number) {
 		let found = messages.find((item) => item.seq === seq);
-		if (!found) {
+		if (!found) found = (await cachedMessages()).find((item) => item.seq === seq);
+		if (!found && !online.offline) {
 			try {
 				const res = await api.get<{ message: Message }>(`/api/v1/messages/${seq}`);
 				found = res.message;
 			} catch {
 				return;
 			}
+		}
+		if (!found) {
+			toasts.show("That message isn't saved on this device yet.", 'error');
+			return;
 		}
 		await openMessage(found);
 	}
@@ -439,11 +547,16 @@
 	async function deleteDetail() {
 		const message = detail;
 		if (!message || deleting) return;
+		if (online.offline || session.readOnly) {
+			toasts.show("You're offline — deleting needs a connection.", 'error');
+			return;
+		}
 		if (!window.confirm('Delete this message for good?')) return;
 		deleting = true;
 		try {
 			await api.del(`/api/v1/messages/${message.seq}`);
 			messages = messages.filter((item) => item.seq !== message.seq);
+			await deleteCachedMessage(message.seq);
 			if (latestMedia?.seq === message.seq) void refreshLatestMedia();
 			toasts.show('Deleted');
 			closeDetail();
@@ -456,7 +569,7 @@
 
 	/** Heart / unheart a picture or drawing (shared pair state). */
 	async function favoriteDetail(message: Message, favorite: boolean) {
-		if (!navigator.onLine || session.readOnly) {
+		if (online.offline || session.readOnly) {
 			toasts.show("You're offline — favorites need a connection.", 'error');
 			return;
 		}
@@ -501,14 +614,14 @@
 			if (data.type === 'push-received') void sync();
 			if (data.type === 'open-message' && typeof data.seq === 'number') void openBySeq(data.seq);
 		};
-		const onOnline = () => {
+		const onResumed = () => {
 			offlineMode = false;
 			void sync();
 			void refreshStatus();
 			void refreshLatestMedia();
 		};
 		navigator.serviceWorker?.addEventListener('message', onServiceWorkerMessage);
-		window.addEventListener('online', onOnline);
+		window.addEventListener('am:resumed', onResumed);
 
 		const poller = createVisiblePoller(() => {
 			void sync();
@@ -532,7 +645,7 @@
 			poller.stop();
 			clearInterval(ticker);
 			navigator.serviceWorker?.removeEventListener('message', onServiceWorkerMessage);
-			window.removeEventListener('online', onOnline);
+			window.removeEventListener('am:resumed', onResumed);
 		};
 	});
 
@@ -562,7 +675,7 @@
 	</header>
 
 	<!-- onboarding: invite your person (shown until user two joins; 24-hour single-use link) -->
-	{#if waitingForPerson && me?.partner && !offlineMode}
+	{#if waitingForPerson && me?.partner && !offlineNow}
 		<section class="card-pop mt-5 p-4" aria-labelledby="invite-person-heading">
 			<div class="flex items-start gap-3">
 				<span
@@ -638,6 +751,7 @@
 					{otherName}
 					{nowMs}
 					loading={latestMediaLoading}
+					offline={offlineNow}
 					onopen={openMessage}
 				/>
 			{:else if widget.id === 'status-map'}
@@ -649,7 +763,7 @@
 					{myColor}
 					{nowMs}
 					loading={initialLoading}
-					offline={session.offline}
+					offline={offlineNow}
 				/>
 			{:else if widget.id === 'countdown'}
 				<CountdownWidget
@@ -657,6 +771,7 @@
 					nowMs={serverNowMs}
 					{myRole}
 					{otherName}
+					offline={offlineNow}
 					onchanged={onCountdownChanged}
 				/>
 			{:else if widget.id === 'messages'}
@@ -666,7 +781,7 @@
 					{otherName}
 					{unreadCount}
 					{initialLoading}
-					{offlineMode}
+					offlineMode={offlineNow}
 					{colorFor}
 					onopen={openMessage}
 					onmarkallread={markAllRead}
@@ -676,10 +791,10 @@
 	</section>
 
 	<!-- Notifications: on/off card, or an explanation of why push isn't available here -->
-	<PushNotice offline={offlineMode} />
+	<PushNotice offline={offlineNow} />
 
 	<!-- install notice (both roles) -->
-	{#if showInstall && !offlineMode}
+	{#if showInstall && !offlineNow}
 		<section class="card-pop-sm mt-4 p-4" aria-label="Install the app">
 			<div class="flex items-start gap-3">
 				<span

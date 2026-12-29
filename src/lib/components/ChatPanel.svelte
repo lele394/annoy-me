@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
-	import { api, errorMessage } from '#lib/client/api.ts';
+	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
+	import { CHAT_STATUS_EVENT, queueChatMessage } from '#lib/client/chat-outbox.ts';
+	import { online } from '#lib/client/online.svelte.ts';
+	import { outbox } from '#lib/client/outbox.svelte.ts';
 	import { formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
 	import { isVideoFile } from '#lib/client/images.ts';
 	import {
@@ -26,13 +29,15 @@
 		CHAT_NOTIFY_TAG,
 		CHAT_REACTIONS,
 		applyChatMutation,
-		buildChatNotifyLine,
 		buildChatReplyRef,
 		buildChatTypingPayload,
 		parseChatTypingPayload,
+		chatEntryStatus,
 		chatLocalBlobKeys,
 		chatLocalMediaFromWire,
+		chatMessageIsPending,
 		chatReplyFallback,
+		chatStatusLabel,
 		normalizeChatAudioMime,
 		parseChatPayload,
 		type ChatDeletePayload,
@@ -41,7 +46,6 @@
 		type ChatLocalMessage,
 		type ChatMessageStatus,
 		type ChatReplyRef,
-		type ChatWireMedia,
 		type ChatWirePayload
 	} from '#lib/shared/chat.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
@@ -52,11 +56,9 @@
 		decryptLargeBlob,
 		decryptRaw,
 		decryptString,
-		encryptBlob,
-		encryptLargeBlob,
 		encryptString
 	} from '#lib/shared/spicy-crypto.ts';
-	import type { ChatBlobInfo, ChatEnvelopeListResponse, Role, Sticker } from '#lib/shared/types.ts';
+	import type { ChatEnvelopeListResponse, Role, Sticker } from '#lib/shared/types.ts';
 	import Icon from './Icon.svelte';
 	import MediaViewer from './MediaViewer.svelte';
 	import Pip from './Pip.svelte';
@@ -568,22 +570,26 @@
 	let syncing = false;
 	let syncError = $state<string | null>(null);
 
+	/** Number of durable outbox items waiting (queued Chat messages); reactive for the status line. */
+	let queuedCount = $derived(outbox.pendingCount);
+
 	/** Sticky top-banner status line (always visible, even when scrolled deep into the list). */
-	let bannerStatus = $derived(
-		syncError
-			? syncError
-			: loadingInitial
-				? 'Loading messages on this device…'
-				: sliding && hasOlder
-					? 'Loading older messages…'
-					: partnerTyping
-						? 'typing…'
-						: loaded && messages.length > 0 && !hasOlder
-							? 'Start of the conversation'
-							: hasOlder && nearTop
-								? 'Scroll up for older messages'
-								: 'End-to-end encrypted · stored on this device'
-	);
+	let bannerStatus = $derived.by(() => {
+		if (loadingInitial) return 'Loading messages on this device…';
+		if (sliding && hasOlder) return 'Loading older messages…';
+		if (partnerTyping) return 'typing…';
+		if (queuedCount > 0) {
+			const label = `${queuedCount} ${queuedCount === 1 ? 'message' : 'messages'} queued`;
+			return online.offline
+				? `${label} — sends when you're back online`
+				: `${label} — sending…`;
+		}
+		if (online.offline) return 'Offline — showing saved messages on this device';
+		if (syncError) return syncError;
+		if (loaded && messages.length > 0 && !hasOlder) return 'Start of the conversation';
+		if (hasOlder && nearTop) return 'Scroll up for older messages';
+		return 'End-to-end encrypted · stored on this device';
+	});
 	$effect(() => {
 		onstatus?.(bannerStatus);
 	});
@@ -593,25 +599,6 @@
 		if (res.status === 401) window.dispatchEvent(new CustomEvent('am:unauthorized'));
 		if (!res.ok) throw new Error(`Request failed (${res.status}).`);
 		return new Uint8Array(await res.arrayBuffer());
-	}
-
-	async function uploadChatBlob(blob: Blob): Promise<ChatBlobInfo> {
-		const form = new FormData();
-		form.append('file', blob, 'blob.bin');
-		const res = await api.upload<{ blob: ChatBlobInfo }>('/api/v1/chat/blobs', form);
-		return res.blob;
-	}
-
-	function wireMedia(local: ChatLocalMedia, fullBlobId: string, thumbBlobId: string | null): ChatWireMedia {
-		return {
-			kind: local.kind,
-			mime: local.mime,
-			width: local.width,
-			height: local.height,
-			durationMs: local.durationMs,
-			fullBlobId,
-			thumbBlobId
-		};
 	}
 
 	async function onNewLocalMessages(added: number): Promise<void> {
@@ -639,7 +626,7 @@
 	 * that this device hasn't confirmed yet. Only runs while the tab is visible + unlocked.
 	 */
 	async function sendReadReceiptsForVisible(): Promise<void> {
-		if (disposed || !spicy.chatReady || document.visibilityState !== 'visible') return;
+		if (disposed || !spicy.chatReady || online.offline || document.visibilityState !== 'visible') return;
 		const key = spicy.chatKey;
 		if (!key) return;
 		const eligible = messages
@@ -680,7 +667,7 @@
 	}
 
 	async function syncEnvelopes(): Promise<void> {
-		if (syncing || disposed || !spicy.chatReady) return;
+		if (syncing || disposed || !spicy.chatReady || online.offline) return;
 		const key = spicy.chatKey;
 		if (!key) return;
 		syncing = true;
@@ -828,8 +815,16 @@
 				if (res.envelopes.length < 50) break;
 			}
 			syncError = failed ? "Some messages couldn't be decrypted yet — retrying." : null;
+			if (!disposed && !online.offline && queuedCount === 0) void sendReadReceiptsForVisible();
 		} catch (err) {
-			if (!disposed) syncError = errorMessage(err, "Couldn't check for new messages.");
+			if (!disposed) {
+				// Offline is a normal state for Chat (saved history stays usable): no error line,
+				// the banner shows the offline/queued status instead.
+				syncError =
+					err instanceof ApiError && err.status === 0
+						? null
+						: errorMessage(err, "Couldn't check for new messages.");
+			}
 		} finally {
 			syncing = false;
 		}
@@ -890,7 +885,7 @@
 	 * browser reconnects automatically if the stream drops.
 	 */
 	function startTypingStream(): void {
-		if (typingSource || disposed || !spicy.chatReady || document.visibilityState !== 'visible') return;
+		if (typingSource || disposed || !spicy.chatReady || online.offline || document.visibilityState !== 'visible') return;
 		if (typeof EventSource === 'undefined') return;
 		const source = new EventSource('/api/v1/chat/typing');
 		typingSource = source;
@@ -928,7 +923,7 @@
 	 * stops. The receiver hides its indicator 1 s after the last signal. Best-effort only.
 	 */
 	function noteLocalTyping(): void {
-		if (disposed || !spicy.chatReady) return;
+		if (disposed || !spicy.chatReady || online.offline) return;
 		const key = spicy.chatKey;
 		if (!key) return;
 		if (localTypingIdleTimer !== undefined) window.clearTimeout(localTypingIdleTimer);
@@ -1322,55 +1317,19 @@
 		};
 	}
 
-	async function encryptAndUploadMedia(
-		key: CryptoKey,
-		localMedia: ChatLocalMedia,
-		fullPlain: Blob,
-		thumbPlain: Blob | null
-	): Promise<{ wire: ChatWireMedia; blobIds: string[] }> {
-		sendStage = 'encrypting';
-		if (localMedia.kind === 'video' && thumbPlain) {
-			const [fullCipher, posterCipher] = await Promise.all([
-				encryptLargeBlob(key, fullPlain),
-				encryptBlob(key, thumbPlain)
-			]);
-			sendStage = 'uploading';
-			const [fullUp, posterUp] = await Promise.all([
-				uploadChatBlob(fullCipher),
-				uploadChatBlob(posterCipher)
-			]);
-			return {
-				wire: wireMedia(localMedia, fullUp.id, posterUp.id),
-				blobIds: [fullUp.id, posterUp.id]
-			};
-		}
-		const cipher = await encryptBlob(key, fullPlain);
-		sendStage = 'uploading';
-		const uploaded = await uploadChatBlob(cipher);
-		return { wire: wireMedia(localMedia, uploaded.id, null), blobIds: [uploaded.id] };
-	}
-
-	async function encryptedPreviewLine(
-		key: CryptoKey,
-		text: string,
-		mediaKind: ChatLocalMedia['kind'] | null
-	): Promise<string | undefined> {
-		const notifyKey = spicy.chatNotifyKey;
-		if (!notifyKey) return undefined;
-		try {
-			return bytesToBase64(await encryptString(notifyKey, buildChatNotifyLine(text, mediaKind)));
-		} catch {
-			return undefined;
-		}
+	/** Strictly increasing local timestamp so queued messages keep their send order. */
+	function nextLocalCreatedAt(): number {
+		const last = messages.length > 0 ? messages[messages.length - 1].createdAt : 0;
+		return Math.max(Date.now(), last + 1);
 	}
 
 	/**
-	 * Send several photos/videos picked together: one encrypted message/envelope per file (so a
-	 * failure only affects that file), sharing an `albumId` so every device renders them as one
-	 * grouped album bubble. The caption/reply belong to the first item; each file can succeed or
-	 * fail independently and failed files return to the composer tray for retry.
+	 * Queue several photos/videos picked together: one queued local message per file sharing an
+	 * `albumId`, so every device renders them as one grouped album bubble. All items are prepared
+	 * locally (works offline) and added to the outbox before one flush; preparation failures return
+	 * to the composer tray for retry.
 	 */
-	async function sendAttachmentBatch(key: CryptoKey, items: PendingAttachment[], text: string): Promise<void> {
+	async function sendAttachmentBatch(items: PendingAttachment[], text: string): Promise<void> {
 		stopLocalTyping();
 		sending = true;
 		composerError = null;
@@ -1379,14 +1338,14 @@
 		// Plain copies: $state proxies cannot be structured-cloned into IndexedDB.
 		const savedReply: ChatReplyRef | null = replyTarget ? { ...replyTarget } : null;
 		const albumId = crypto.randomUUID();
-		const baseCreatedAt = Date.now();
+		const baseCreatedAt = nextLocalCreatedAt();
 		// Keep preview URLs alive until each item settles (failed items go back into the tray).
 		attachments = [];
 		draft = '';
 		replyTarget = null;
 		await autoGrow();
 		const failed: PendingAttachment[] = [];
-		let sentCount = 0;
+		let localQueued = 0;
 		let firstError: unknown = null;
 		try {
 			for (let i = 0; i < items.length; i += 1) {
@@ -1397,8 +1356,7 @@
 				const keys = chatLocalBlobKeys(id);
 				const caption = i === 0 ? text : '';
 				const reply = i === 0 && savedReply ? savedReply : null;
-				let inserted = false;
-				let relayAccepted = false;
+				let queued = false;
 				try {
 					sendStage = 'preparing';
 					const prepared = await prepareAttachmentMedia(att);
@@ -1411,52 +1369,20 @@
 						text: caption,
 						media: prepared.localMedia,
 						reactions: { owner: null, partner: null },
-						status: 'sending',
+						status: 'queued',
 						albumId,
 						...(reply ? { replyTo: reply } : {})
 					};
-					await chatPutMessage(optimistic);
-					inserted = true;
-					await jumpToLatest();
-					const uploaded = await encryptAndUploadMedia(
-						key,
-						prepared.localMedia,
-						prepared.fullPlain,
-						prepared.thumbPlain
-					);
-					const payload: ChatWirePayload = {
-						v: 1,
-						type: 'message',
-						id,
-						createdAt,
-						text: caption,
-						media: uploaded.wire,
-						albumId,
-						...(reply ? { replyTo: reply } : {})
-					};
-					sendStage = 'encrypting';
-					const cipher = await encryptString(key, JSON.stringify(payload));
-					const preview = await encryptedPreviewLine(key, caption, prepared.localMedia.kind);
-					sendStage = 'uploading';
-					await api.post('/api/v1/chat/envelopes', {
-						id,
-						ciphertext: bytesToBase64(cipher),
-						blobIds: uploaded.blobIds,
-						...(preview ? { preview } : {})
-					});
-					relayAccepted = true;
-					const stored: ChatLocalMessage = { ...optimistic, status: 'sent' };
-					await chatPutMessage(stored);
-					if (!disposed) messages = messages.map((m) => (m.id === id ? { ...m, status: 'sent' } : m));
-					sentCount += 1;
+					await queueChatMessage(optimistic, { deferFlush: true });
+					queued = true;
+					localQueued += 1;
 					try {
 						URL.revokeObjectURL(att.previewUrl);
 					} catch {
 						// ignore
 					}
 				} catch (err) {
-					if (inserted && !relayAccepted) {
-						revokeMessageMedia(id);
+					if (!queued) {
 						await chatDeleteMessage(id).catch(() => {});
 						await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
 					}
@@ -1464,7 +1390,10 @@
 					if (firstError === null) firstError = err;
 				}
 			}
-			if (sentCount > 0) await jumpToLatest().catch(() => {});
+			if (localQueued > 0) {
+				await jumpToLatest().catch(() => {});
+				void outbox.flush();
+			}
 			if (failed.length > 0) {
 				if (!disposed) {
 					attachments = [...attachments, ...failed.map((att) => ({ ...att, key: crypto.randomUUID() }))];
@@ -1478,7 +1407,7 @@
 					}
 				}
 				const captionLost = failed.some((att) => att.key === items[0].key);
-				if (sentCount === 0 || captionLost) {
+				if (localQueued === 0 || captionLost) {
 					if (!draft.trim()) draft = savedDraft;
 					if (!replyTarget) replyTarget = savedReply;
 				}
@@ -1489,7 +1418,7 @@
 				composerError =
 					failed.length === items.length
 						? reason
-						: `${failed.length} of ${items.length} couldn't be sent — ${reason}`;
+						: `${failed.length} of ${items.length} couldn't be queued — ${reason}`;
 			}
 			await autoGrow();
 		} finally {
@@ -1501,8 +1430,7 @@
 
 	async function sendMessage(): Promise<void> {
 		if (sending || voiceBusy) return;
-		const key = spicy.chatKey;
-		if (!key) return;
+		if (!spicy.chatKey) return;
 		const text = draft.trim();
 		const voice = voiceBlob;
 		const atts = attachments.map((item) => ({
@@ -1519,19 +1447,15 @@
 			composerError = `Messages can be up to ${MAX_TEXT} characters.`;
 			return;
 		}
-		if (navigator.onLine === false) {
-			composerError = "You're offline — reconnect to send.";
-			return;
-		}
 		if (!voice && atts.length > 1) {
-			await sendAttachmentBatch(key, atts, text);
+			await sendAttachmentBatch(atts, text);
 			return;
 		}
 		stopLocalTyping();
 		sending = true;
 		composerError = null;
 		const id = crypto.randomUUID();
-		const createdAt = Date.now();
+		const createdAt = nextLocalCreatedAt();
 		const keys = chatLocalBlobKeys(id);
 		const savedDraft = draft;
 		// Plain copy: $state proxies cannot be structured-cloned into IndexedDB.
@@ -1539,14 +1463,13 @@
 		const savedAttachment = att;
 		const savedVoice = voice ? { blob: voice, durationMs: Math.max(1, Math.round(voiceDurationMs)) } : null;
 		let inserted = false;
-		let relayAccepted = false;
 		try {
 			let localMedia: ChatLocalMedia | null = null;
 			let fullPlain: Blob | null = null;
 			let thumbPlain: Blob | null = null;
 
-			// 1) Prepare the plaintext locally first (no network yet) so the optimistic bubble can
-			//    show the right media while the encrypted envelope is uploading.
+			// 1) Prepare the plaintext locally first (no network needed) so the bubble can show the
+			//    right media immediately — online or offline.
 			if (voice) {
 				const mime = normalizeChatAudioMime(voice.type);
 				fullPlain = new Blob([voice], { type: mime });
@@ -1569,7 +1492,9 @@
 				if (thumbPlain) await chatPutBlob(keys.thumb, thumbPlain);
 			}
 
-			// 2) Optimistic local message (status 'sending' → dash), shown immediately at the bottom.
+			// 2) Save the message locally and queue it in the durable outbox. Online it flushes right
+			//    away (encrypt → upload ciphertext → relay); offline it waits as "queued" and sends
+			//    automatically when a connection returns.
 			const optimistic: ChatLocalMessage = {
 				id,
 				createdAt,
@@ -1577,10 +1502,10 @@
 				text,
 				media: localMedia,
 				reactions: { owner: null, partner: null },
-				status: 'sending',
+				status: 'queued',
 				...(savedReply ? { replyTo: savedReply } : {})
 			};
-			await chatPutMessage(optimistic);
+			await queueChatMessage(optimistic);
 			inserted = true;
 			draft = '';
 			replyTarget = null;
@@ -1590,49 +1515,13 @@
 			composerError = null;
 			await autoGrow();
 			await jumpToLatest();
-
-			// 3) Encrypt everything on this device and upload only ciphertext.
-			let wire: ChatWireMedia | null = null;
-			let blobIds: string[] = [];
-			if (localMedia && fullPlain) {
-				const uploaded = await encryptAndUploadMedia(key, localMedia, fullPlain, thumbPlain);
-				wire = uploaded.wire;
-				blobIds = uploaded.blobIds;
-			}
-			const payload: ChatWirePayload = {
-				v: 1,
-				type: 'message',
-				id,
-				createdAt,
-				text,
-				media: wire,
-				...(savedReply ? { replyTo: savedReply } : {})
-			};
-			sendStage = 'encrypting';
-			const cipher = await encryptString(key, JSON.stringify(payload));
-			const preview = await encryptedPreviewLine(key, text, localMedia?.kind ?? null);
-			sendStage = 'uploading';
-			await api.post('/api/v1/chat/envelopes', {
-				id,
-				ciphertext: bytesToBase64(cipher),
-				blobIds,
-				...(preview ? { preview } : {})
-			});
-			relayAccepted = true;
-
-			// 4) Relay accepted the envelope → grey dot ("received" by the relay); read receipts
-			//    from the other person will later flip it to the coloured read dot.
-			const storedMessage: ChatLocalMessage = { ...optimistic, status: 'sent' };
-			await chatPutMessage(storedMessage);
-			if (!disposed) {
-				messages = messages.map((m) => (m.id === id ? { ...m, status: 'sent' } : m));
-			}
 		} catch (err) {
-			if (inserted && !relayAccepted) {
+			// Never leave orphaned local blobs behind if preparation/queueing failed part-way.
+			await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
+			if (inserted) {
 				// Roll back the optimistic bubble + local blobs and put the draft back in the composer.
 				revokeMessageMedia(id);
 				await chatDeleteMessage(id).catch(() => {});
-				await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
 				await jumpToLatest().catch(() => {});
 				// Keep anything typed while the send was in flight instead of overwriting it.
 				if (!draft.trim()) draft = savedDraft;
@@ -1656,7 +1545,7 @@
 			composerError =
 				err instanceof Error && !(err as { status?: number }).status
 					? err.message
-					: errorMessage(err, "Couldn't send that message.");
+					: errorMessage(err, "Couldn't save that message.");
 		} finally {
 			sending = false;
 			sendStage = 'idle';
@@ -1726,26 +1615,20 @@
 	 */
 	async function sendSticker(sticker: Sticker): Promise<void> {
 		if (sending || voiceBusy) return;
-		const key = spicy.chatKey;
-		if (!key) return;
+		if (!spicy.chatKey) return;
 		const stickerBlob = stickerStore.blobFor(sticker.id);
 		if (!stickerBlob) {
 			toasts.show("Couldn't load that sticker yet — try again in a moment.", 'error');
-			return;
-		}
-		if (navigator.onLine === false) {
-			composerError = "You're offline — reconnect to send.";
 			return;
 		}
 		stopLocalTyping();
 		sending = true;
 		composerError = null;
 		const id = crypto.randomUUID();
-		const createdAt = Date.now();
+		const createdAt = nextLocalCreatedAt();
 		const keys = chatLocalBlobKeys(id);
 		const savedReply: ChatReplyRef | null = replyTarget ? { ...replyTarget } : null;
 		let inserted = false;
-		let relayAccepted = false;
 		try {
 			const fullPlain = new Blob([stickerBlob], { type: 'image/webp' });
 			const localMedia: ChatLocalMedia = {
@@ -1764,47 +1647,25 @@
 				text: '',
 				media: localMedia,
 				reactions: { owner: null, partner: null },
-				status: 'sending',
+				status: 'queued',
 				...(savedReply ? { replyTo: savedReply } : {})
 			};
-			await chatPutMessage(optimistic);
+			// Queue it (works offline); the outbox bumps the sticker's latest-use order once the
+			// encrypted message has actually been accepted by the relay.
+			await queueChatMessage(optimistic, { payload: { stickerId: sticker.id } });
 			inserted = true;
 			replyTarget = null;
-			await jumpToLatest();
-
-			const uploaded = await encryptAndUploadMedia(key, localMedia, fullPlain, null);
-			const payload: ChatWirePayload = {
-				v: 1,
-				type: 'message',
-				id,
-				createdAt,
-				text: '',
-				media: uploaded.wire,
-				...(savedReply ? { replyTo: savedReply } : {})
-			};
-			sendStage = 'encrypting';
-			const cipher = await encryptString(key, JSON.stringify(payload));
-			const preview = await encryptedPreviewLine(key, '', 'sticker');
-			sendStage = 'uploading';
-			await api.post('/api/v1/chat/envelopes', {
-				id,
-				ciphertext: bytesToBase64(cipher),
-				blobIds: uploaded.blobIds,
-				...(preview ? { preview } : {})
-			});
-			relayAccepted = true;
-			const storedMessage: ChatLocalMessage = { ...optimistic, status: 'sent' };
-			await chatPutMessage(storedMessage);
 			if (!disposed) {
-				messages = messages.map((m) => (m.id === id ? { ...m, status: 'sent' } : m));
+				// The sticker panel sends directly (no textarea focus); leave it open for more.
+				await jumpToLatest();
+			} else {
+				await autoGrow();
 			}
-			// Latest-use ordering: moves this sticker to the top of the unpinned group on every device.
-			void stickerStore.markUsed(sticker.id);
 		} catch (err) {
-			if (inserted && !relayAccepted) {
+			await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
+			if (inserted) {
 				revokeMessageMedia(id);
 				await chatDeleteMessage(id).catch(() => {});
-				await Promise.allSettled([chatDeleteBlob(keys.full), chatDeleteBlob(keys.thumb)]);
 				await jumpToLatest().catch(() => {});
 				if (!replyTarget && savedReply && !disposed) replyTarget = savedReply;
 				await autoGrow();
@@ -1812,7 +1673,7 @@
 			composerError =
 				err instanceof Error && !(err as { status?: number }).status
 					? err.message
-					: errorMessage(err, "Couldn't send that sticker.");
+					: errorMessage(err, "Couldn't queue that sticker.");
 		} finally {
 			sending = false;
 			sendStage = 'idle';
@@ -1919,7 +1780,7 @@
 		if (sendingReactionId || message.deletedAt !== undefined) return;
 		const key = spicy.chatKey;
 		if (!key) return;
-		if (navigator.onLine === false) {
+		if (online.offline) {
 			toasts.show("You're offline — reactions need a connection.", 'error');
 			return;
 		}
@@ -1996,7 +1857,7 @@
 		if (
 			message.sender !== myRole ||
 			message.deletedAt !== undefined ||
-			message.status === 'sending' ||
+			chatMessageIsPending(message.status) ||
 			dialogBusy !== null
 		) {
 			return;
@@ -2015,7 +1876,9 @@
 			dialogBusy !== null ||
 			target.sender !== myRole ||
 			target.deletedAt !== undefined ||
-			target.media?.kind === 'sticker'
+			target.media?.kind === 'sticker' ||
+			chatMessageIsPending(target.status) ||
+			target.status === 'failed'
 		) {
 			return;
 		}
@@ -2055,7 +1918,12 @@
 			dialogError = 'Unlock Chat to edit messages.';
 			return;
 		}
-		if (target.sender !== myRole || target.deletedAt !== undefined) {
+		if (
+			target.sender !== myRole ||
+			target.deletedAt !== undefined ||
+			chatMessageIsPending(target.status) ||
+			target.status === 'failed'
+		) {
 			dialogError = 'This message can no longer be edited.';
 			return;
 		}
@@ -2069,7 +1937,7 @@
 			return;
 		}
 		if (text === target.text) return;
-		if (navigator.onLine === false) {
+		if (online.offline) {
 			dialogError = "You're offline — edits need a connection.";
 			return;
 		}
@@ -2133,11 +2001,15 @@
 			dialogError = 'Unlock Chat to delete messages.';
 			return;
 		}
-		if (target.sender !== myRole || target.deletedAt !== undefined) {
+		if (
+			target.sender !== myRole ||
+			target.deletedAt !== undefined ||
+			chatMessageIsPending(target.status)
+		) {
 			dialogError = 'This message can no longer be deleted.';
 			return;
 		}
-		if (navigator.onLine === false) {
+		if (online.offline) {
 			dialogError = "You're offline — deletions need a connection.";
 			return;
 		}
@@ -2267,7 +2139,7 @@
 	function scheduleLongPress(gesture: SwipeGesture, message: ChatLocalMessage): void {
 		// Wait until the initial send is accepted (a tombstone/edit before the message envelope
 		// exists would be overwritten when the send finishes and marks it 'sent').
-		if (message.sender !== myRole || message.deletedAt !== undefined || message.status === 'sending') return;
+		if (message.sender !== myRole || message.deletedAt !== undefined || chatMessageIsPending(message.status)) return;
 		gesture.longPressTimer = window.setTimeout(() => {
 			gesture.longPressTimer = null;
 			if (swipeGesture !== gesture || gesture.swiping || gesture.longPressFired) return;
@@ -2384,15 +2256,15 @@
 	}
 
 	function statusLabel(status: ChatMessageStatus): string {
-		return status === 'sending' ? 'Sending' : status === 'sent' ? 'Received' : 'Read';
+		return chatStatusLabel(status);
 	}
 
-	/** Album status: sending if any file is still uploading; read only once every file was read. */
+	/** Album status: surfaces any pending/failed item, otherwise read only once every file was read. */
 	function entryStatus(entry: ChatEntry): ChatMessageStatus {
-		if (!entry.album) return statusOf(entry.primary);
-		const statuses = entry.messages.map((m) => statusOf(m));
-		if (statuses.includes('sending')) return 'sending';
-		return statuses.every((s) => s === 'read') ? 'read' : 'sent';
+		return chatEntryStatus(
+			entry.messages.map((m) => statusOf(m)),
+			entry.album
+		);
 	}
 
 	/** Tell the server whether this user currently has Chat open + visible (skips/cancels pushes). */
@@ -2467,6 +2339,37 @@
 	let ticker: number | undefined;
 	let presenceTimer: number | undefined;
 
+	/** Outbox handler changed a queued message's status: mirror it in the rendered window. */
+	function onChatStatusEvent(event: Event): void {
+		const detail = (event as CustomEvent<{ id?: string; status?: ChatMessageStatus; error?: string }>).detail;
+		if (disposed || !detail?.id || !detail.status) return;
+		const nextStatus = detail.status;
+		messages = messages.map((m) => (m.id === detail.id ? { ...m, status: nextStatus } : m));
+		if (nextStatus === 'failed') {
+			toasts.show(
+				detail.error
+					? `A queued message couldn't be sent — ${detail.error}`
+					: "A queued message couldn't be sent.",
+				'error'
+			);
+		}
+	}
+
+	/** Connectivity is back and the session re-booted: sync envelopes + let the outbox drain. */
+	function onResumed(): void {
+		if (disposed || !spicy.chatReady) return;
+		syncError = null;
+		startTypingStream();
+		void outbox.flush();
+		void syncEnvelopes();
+		void sendReadReceiptsForVisible();
+	}
+
+	// Unlocking Chat (or first load of the key) lets any queued messages drain.
+	$effect(() => {
+		if (!disposed && spicy.chatReady) void outbox.flush();
+	});
+
 	// The message list scrolls inside the fixed-height Chat shell (see `.chat-page` in app.css), so
 	// page-level scrolling/restoration never moves the conversation. Keep the newest messages
 	// pinned while content or the list viewport resizes (media loading, composer growth, keyboard).
@@ -2492,6 +2395,8 @@
 		window.addEventListener('pagehide', onPageHide);
 		window.addEventListener('resize', onResize);
 		window.addEventListener('am:chat-open', onChatOpenRequest);
+		window.addEventListener(CHAT_STATUS_EVENT, onChatStatusEvent);
+		window.addEventListener('am:resumed', onResumed);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
 		}
@@ -2508,6 +2413,20 @@
 		listEl?.addEventListener('scroll', onScroll, { passive: true });
 		try {
 			await jumpToLatest();
+			// A send interrupted by closing the app mid-flight stays 'sending' in IndexedDB. Offline
+			// there is no in-flight handler, so show it honestly as queued (the outbox retries it).
+			const staleSending = new Set(
+				messages.filter((m) => m.sender === myRole && m.status === 'sending').map((m) => m.id)
+			);
+			if (online.offline && staleSending.size > 0) {
+				const normalized = messages.map((m) =>
+					staleSending.has(m.id) ? { ...m, status: 'queued' as const } : m
+				);
+				for (const m of normalized) {
+					if (staleSending.has(m.id)) await chatPutMessage($state.snapshot(m) as ChatLocalMessage);
+				}
+				messages = normalized;
+			}
 		} catch (err) {
 			loadingInitial = false;
 			loadError = errorMessage(err, "Couldn't load chat history on this device.");
@@ -2542,6 +2461,8 @@
 		window.removeEventListener('pagehide', onPageHide);
 		window.removeEventListener('resize', onResize);
 		window.removeEventListener('am:chat-open', onChatOpenRequest);
+		window.removeEventListener(CHAT_STATUS_EVENT, onChatStatusEvent);
+		window.removeEventListener('am:resumed', onResumed);
 		listEl?.removeEventListener('scroll', onScroll);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage);
@@ -2916,6 +2837,10 @@
 												>
 													{#if status === 'sending'}
 														<span class="inline-block h-[2px] w-2.5 rounded-full bg-[var(--ink-soft)]"></span>
+													{:else if status === 'queued'}
+														<Icon name="clock" size={12} />
+													{:else if status === 'failed'}
+														<Icon name="alert" size={12} class="text-[var(--cherry)]" />
 													{:else if status === 'sent'}
 														<span class="inline-block h-2 w-2 rounded-full bg-[var(--ink-soft)]/55"></span>
 													{:else}

@@ -67,11 +67,48 @@ export interface ChatLocalMedia {
 
 /**
  * Status of an own message on the device that sent it:
- *  - 'sending' → local only, envelope not yet accepted by the relay (shown as a dash);
+ *  - 'sending' → being prepared/encrypted/uploaded right now (shown as a dash);
+ *  - 'queued'  → saved on this device, waiting for a connection (shown as a clock; sent in order);
  *  - 'sent'    → relay accepted the envelope (grey dot; "received" by the relay);
- *  - 'read'    → the other person opened Chat and sent an encrypted read receipt (sender-coloured dot).
+ *  - 'read'    → the other person opened Chat and sent an encrypted read receipt (sender-coloured dot);
+ *  - 'failed'  → the relay permanently rejected it (shown as a warning; can be deleted).
  */
-export type ChatMessageStatus = 'sending' | 'sent' | 'read';
+export type ChatMessageStatus = 'sending' | 'queued' | 'sent' | 'read' | 'failed';
+
+/** Human-readable status for the bubble footer / accessibility label. */
+export function chatStatusLabel(status: ChatMessageStatus): string {
+	switch (status) {
+		case 'sending':
+			return 'Sending';
+		case 'queued':
+			return 'Queued — sends when online';
+		case 'failed':
+			return 'Not sent';
+		case 'sent':
+			return 'Received';
+		case 'read':
+			return 'Read';
+	}
+}
+
+/**
+ * Status of a rendered entry: a single message keeps its own status; an album is only "read" when
+ * every item is read, otherwise it surfaces the most urgent non-final item status.
+ */
+export function chatEntryStatus(statuses: readonly ChatMessageStatus[], album: boolean): ChatMessageStatus {
+	if (statuses.length === 0) return 'sent';
+	if (!album) return statuses[0];
+	for (const urgent of ['sending', 'queued', 'failed'] as const) {
+		if (statuses.includes(urgent)) return urgent;
+	}
+	return statuses.every((status) => status === 'read') ? 'read' : 'sent';
+}
+
+/** True while an own message has not been accepted by the relay yet (edit/delete stay disabled). */
+export function chatMessageIsPending(status: ChatMessageStatus | undefined): boolean {
+	const value = status ?? 'sent';
+	return value === 'sending' || value === 'queued';
+}
 
 /** One decrypted chat message stored on this device. */
 export interface ChatLocalMessage {

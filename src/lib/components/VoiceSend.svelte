@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import type { Message } from '#lib/shared/types.ts';
-	import { api, errorMessage } from '#lib/client/api.ts';
+	import { api } from '#lib/client/api.ts';
 	import { formatDurationMs } from '#lib/client/format.ts';
+	import { isOfflineNow, sendFailureMessage } from '#lib/client/offline.ts';
+	import { OFFLINE_SEND_MESSAGE } from '#lib/shared/offline.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
 	import { noteSent } from '#lib/client/send-state.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -226,6 +228,10 @@
 	async function send(): Promise<void> {
 		if (busy || !valid || voiceBusy) return;
 		error = null;
+		if (isOfflineNow()) {
+			error = OFFLINE_SEND_MESSAGE;
+			return;
+		}
 		if (!pendingClientId) pendingClientId = newUuid();
 		const clientId = pendingClientId;
 		try {
@@ -261,7 +267,7 @@
 			sentLabel = 'Voice sent';
 		} catch (err) {
 			stage = 'idle';
-			error = errorMessage(err, 'Could not send that. Try again.');
+			error = sendFailureMessage(err, 'Could not send that. Try again.');
 		}
 	}
 

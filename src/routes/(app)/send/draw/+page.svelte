@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { api, errorMessage } from '#lib/client/api.ts';
+	import { api } from '#lib/client/api.ts';
+	import { isOfflineNow, sendFailureMessage } from '#lib/client/offline.ts';
+	import { OFFLINE_SEND_MESSAGE } from '#lib/shared/offline.ts';
 	import { noteSent } from '#lib/client/send-state.svelte.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -9,6 +11,7 @@
 	import type { Message, Role } from '#lib/shared/types.ts';
 	import DrawingCanvas from '#lib/components/DrawingCanvas.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import OfflineNotice from '#lib/components/OfflineNotice.svelte';
 	import SendSuccess from '#lib/components/SendSuccess.svelte';
 	import Switch from '#lib/components/Switch.svelte';
 
@@ -61,6 +64,10 @@
 	async function send(): Promise<void> {
 		if (busy || !valid) return;
 		error = null;
+		if (isOfflineNow()) {
+			error = OFFLINE_SEND_MESSAGE;
+			return;
+		}
 		if (!pendingClientId) pendingClientId = newUuid();
 		const clientId = pendingClientId;
 		try {
@@ -93,7 +100,7 @@
 			sent = true;
 		} catch (err) {
 			stage = 'idle';
-			error = errorMessage(err, 'Could not send that. Try again.');
+			error = sendFailureMessage(err, 'Could not send that. Try again.');
 		}
 	}
 
@@ -256,6 +263,9 @@
 			</div>
 		</div>
 	{:else}
+		<div class="shrink-0 pb-2">
+			<OfflineNotice />
+		</div>
 		<DrawingCanvas bind:this={canvasRef} bind:bg onchange={onDrawChange} disabled={busy} />
 
 		{#if error}

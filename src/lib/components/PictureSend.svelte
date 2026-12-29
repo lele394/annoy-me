@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import type { Message, PhotoLocation } from '#lib/shared/types.ts';
-	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
+	import { api, ApiError } from '#lib/client/api.ts';
 	import { kvGet, kvSet } from '#lib/client/idb.ts';
+	import { isOfflineNow, sendFailureMessage } from '#lib/client/offline.ts';
+	import { OFFLINE_SEND_MESSAGE } from '#lib/shared/offline.ts';
 	import {
 		duplicateHeadline,
 		duplicateUploaderNames,
@@ -317,6 +319,10 @@
 		if (busy || !valid) return;
 		error = null;
 		duplicate = null;
+		if (isOfflineNow()) {
+			error = OFFLINE_SEND_MESSAGE;
+			return;
+		}
 		if (!pendingClientId) pendingClientId = newUuid();
 		const clientId = pendingClientId;
 		try {
@@ -392,7 +398,7 @@
 				};
 				return;
 			}
-			error = errorMessage(err, 'Could not send that. Try again.');
+			error = sendFailureMessage(err, 'Could not send that. Try again.');
 		}
 	}
 </script>

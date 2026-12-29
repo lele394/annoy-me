@@ -4,6 +4,9 @@
 	import { afterNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api } from '#lib/client/api.ts';
+	import { warmOfflineMediaCache } from '#lib/client/offline-cache.ts';
+	import { online } from '#lib/client/online.svelte.ts';
+	import { outbox } from '#lib/client/outbox.svelte.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { spicy } from '#lib/client/spicy.svelte.ts';
@@ -19,7 +22,8 @@
 	import Pip from '#lib/components/Pip.svelte';
 
 	let { children }: { children: Snippet } = $props();
-	let offline = $state(typeof navigator !== 'undefined' ? !navigator.onLine : false);
+	// Reactive connectivity: browser offline OR the server unreachable (tracked by client/api.ts).
+	let offline = $derived(online.offline);
 	let booting = $state(false);
 
 	// ---- Spicy auto-lock: a grace period instead of locking the instant the app is hidden (the
@@ -97,13 +101,19 @@
 		void stickerStore.init(me.user.role);
 		await session.restoreSharing();
 		startTelemetry();
+		// Keep the newest N sent images + History snapshot warm for offline use (no-op offline).
+		void warmOfflineMediaCache();
 		// Both people receive push notifications now (partner → owner's devices, owner → partner's),
 		// so both re-register their subscription on every launch.
-		if (me.config.pushEnabled && me.config.vapidPublicKey) {
+		if (!offline && me.config.pushEnabled && me.config.vapidPublicKey) {
 			void syncPush(me.config.vapidPublicKey);
 		}
 	}
 
+	/**
+	 * Re-boot the session after connectivity returns (or from the Try again button), then tell pages
+	 * to reload their data via `am:resumed`. `booting` de-duplicates overlapping reconnect triggers.
+	 */
 	async function retry() {
 		if (booting) return;
 		booting = true;
@@ -112,7 +122,12 @@
 			await afterBoot();
 		} finally {
 			booting = false;
+			if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('am:resumed'));
 		}
+	}
+
+	function handleReconnected() {
+		void retry();
 	}
 
 	/**
@@ -121,7 +136,7 @@
 	 * this catches updates even when the service worker has not swapped yet.
 	 */
 	async function checkServerBuild() {
-		if (navigator.onLine === false) return;
+		if (online.offline) return;
 		try {
 			const health = await api.get<{ status: string; buildId?: string }>('/api/v1/health');
 			if (health.buildId && health.buildId !== APP_BUILD.buildId) update.markReady(health.buildId);
@@ -131,14 +146,6 @@
 	}
 
 	onMount(() => {
-		const handleOnline = () => {
-			offline = false;
-			void session.boot(true).then(afterBoot);
-			void checkServerBuild();
-		};
-		const handleOffline = () => {
-			offline = true;
-		};
 		const handleServiceWorkerMessage = (event: MessageEvent) => {
 			const data = event.data as { type?: string } | null;
 			if (!data) return;
@@ -173,8 +180,7 @@
 		};
 		document.addEventListener('visibilitychange', handleVisibility);
 		window.addEventListener('pagehide', handlePageHide);
-		window.addEventListener('online', handleOnline);
-		window.addEventListener('offline', handleOffline);
+		window.addEventListener('am:reconnected', handleReconnected);
 		window.addEventListener('am:unauthorized', handleUnauthorized);
 		navigator.serviceWorker?.addEventListener('message', handleServiceWorkerMessage);
 		void session.boot().then(afterBoot);
@@ -187,8 +193,7 @@
 			clearAwayTimer();
 			document.removeEventListener('visibilitychange', handleVisibility);
 			window.removeEventListener('pagehide', handlePageHide);
-			window.removeEventListener('online', handleOnline);
-			window.removeEventListener('offline', handleOffline);
+			window.removeEventListener('am:reconnected', handleReconnected);
 			window.removeEventListener('am:unauthorized', handleUnauthorized);
 			navigator.serviceWorker?.removeEventListener('message', handleServiceWorkerMessage);
 		};
@@ -215,7 +220,7 @@
 	// Settings) is shared by both roles now — there are no role-based route redirects.
 	$effect(() => {
 		if (session.loading) return;
-		if (!session.me && !session.offline) void goto('/join', { replace: true });
+		if (!session.me && !offline && !session.offline) void goto('/join', { replace: true });
 	});
 
 	// Locking by any path (timer, manual Lock, reset, code entry) cancels a running away timer.
@@ -290,7 +295,8 @@
 			<div
 				class="flex items-center justify-center gap-2 rounded-full border-2 border-[var(--pop-border)] bg-[var(--butter)] px-4 py-1.5 font-display text-[13px] font-semibold text-[var(--on-accent)] shadow-[2px_2px_0_0_var(--pop-shadow)]"
 			>
-				<Icon name="wifi-off" size={15} /> Offline — showing saved data
+				<Icon name="wifi-off" size={15} /> Offline — showing saved data{#if outbox.pendingCount > 0}{' · '}{outbox.pendingCount}
+					chat queued{/if}
 			</div>
 		</div>
 	{/if}

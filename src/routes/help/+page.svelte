@@ -129,6 +129,24 @@
 		</section>
 	{/if}
 
+	<section class="card mt-4 p-4" aria-labelledby="offline-help">
+		<h2 id="offline-help" class="font-display text-[20px]">Offline &amp; saved data</h2>
+		<dl class="mt-3 space-y-3 text-[15px] leading-relaxed">
+			<div>
+				<dt class="font-semibold">The app opens without internet</dt>
+				<dd class="text-[var(--ink-soft)]">The app shell and your saved Home data load from this device. Home shows the last messages, countdown, saved status and last media; Chat history, stickers and the newest History memories stay readable. Trips, live map tiles and fresh status need a connection.</dd>
+			</div>
+			<div>
+				<dt class="font-semibold">Last images saved on this device</dt>
+				<dd class="text-[var(--ink-soft)]">The newest N sent photos/drawings are kept locally, where N is your "Images loaded at once" setting (Settings → History, 10–200). Videos are streamed originals and are not downloaded offline; the latest video keeps its poster for Home. Changing N takes effect on the next sync.</dd>
+			</div>
+			<div>
+				<dt class="font-semibold">Chat works offline, Send doesn't</dt>
+				<dd class="text-[var(--ink-soft)]">Chat messages, voice notes, photos, videos and stickers you send offline are saved as queued and go out in order when you reconnect. Notify, Picture, Draw and Voice in the Send tab need a connection and will tell you so rather than queueing. Read marks made offline sync too.</dd>
+			</div>
+		</dl>
+	</section>
+
 	<section class="card mt-4 p-4" aria-labelledby="trouble">
 		<h2 id="trouble" class="font-display text-[20px]">Little emergencies</h2>
 		<dl class="mt-3 space-y-3 text-[15px] leading-relaxed">

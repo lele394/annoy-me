@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 import { assets, immutable } from '$app/manifest';
 import { CHAT_NOTIFY_TAG, mergeChatNotificationBody } from './lib/shared/chat.ts';
+import { APP_SHELL_URL, MEDIA_CACHE_NAME } from './lib/shared/offline.ts';
 
 declare const self: ServiceWorkerGlobalScope;
 declare const __BUILD_ID__: string;
@@ -151,22 +152,42 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 }
 
 // ---------------------------------------------------------------------------
-// App shell caching (never caches /api/* or cross-origin requests)
+// App shell caching
 // ---------------------------------------------------------------------------
+// The SPA shell HTML for `/` is cached per build so any navigation (Home, Chat, History…) can
+// launch offline. Media files are NOT cached here: client/media-cache.ts fills a separate bounded
+// bucket (`annoy-media-v1`) with the last N sent images, and this worker only serves those exact
+// cached responses when the network is unavailable. Every other /api/* request stays network-only.
+
+async function cachedShell(): Promise<Response | null> {
+	try {
+		const cache = await caches.open(CACHE);
+		return (await cache.match(APP_SHELL_URL)) ?? (await cache.match(OFFLINE_URL)) ?? null;
+	} catch {
+		return null;
+	}
+}
 
 self.addEventListener('install', (event) => {
 	event.waitUntil(
 		(async () => {
 			const cache = await caches.open(CACHE);
-			await Promise.all(
-				PRECACHE.map(async (url) => {
+			await Promise.all([
+				...(PRECACHE.includes(APP_SHELL_URL) ? [] : [APP_SHELL_URL]).map(async (url) => {
+					try {
+						await cache.add(url);
+					} catch {
+						// One missing asset should not block the whole install.
+					}
+				}),
+				...PRECACHE.map(async (url) => {
 					try {
 						await cache.add(url);
 					} catch {
 						// One missing asset should not block the whole install.
 					}
 				})
-			);
+			]);
 			await self.skipWaiting();
 		})()
 	);
@@ -188,26 +209,49 @@ self.addEventListener('fetch', (event) => {
 	if (request.method !== 'GET') return;
 	const url = new URL(request.url);
 	if (url.origin !== self.location.origin) return;
-	if (url.pathname.startsWith('/api/')) return; // network-only, never cached
 
-	if (request.mode === 'navigate') {
-		// Network-first; fall back to the static offline page (with a cached copy as backup).
+	// Locally cached media (last N sent images): cache-first, network fallback. Range requests
+	// (video/audio streaming) are never served from this bucket.
+	if (
+		url.pathname.startsWith('/api/v1/media/') &&
+		!request.headers.has('range') &&
+		request.cache !== 'no-store' &&
+		request.cache !== 'reload'
+	) {
 		event.respondWith(
 			(async () => {
 				try {
-					return await fetch(request);
+					const cache = await caches.open(MEDIA_CACHE_NAME);
+					const cached = await cache.match(request.url);
+					if (cached) return cached;
 				} catch {
-					const cache = await caches.open(CACHE);
-					const offline =
-						(await cache.match(OFFLINE_URL)) ??
-						(await fetch(OFFLINE_URL).catch(() => undefined));
-					return (
-						offline ??
-						new Response("You're offline", {
-							status: 503,
-							headers: { 'content-type': 'text/plain; charset=utf-8' }
-						})
-					);
+					// cache unavailable → go to the network
+				}
+				return fetch(request);
+			})()
+		);
+		return;
+	}
+
+	if (url.pathname.startsWith('/api/')) return; // network-only, never cached
+
+	if (request.mode === 'navigate') {
+		// Network-first; offline (or a 5xx from a down proxy) falls back to the cached SPA shell so
+		// the app still launches on its saved data. The static offline page is the last resort.
+		event.respondWith(
+			(async () => {
+				try {
+					const response = await fetch(request);
+					if (response.status < 500) return response;
+					const shell = await cachedShell();
+					return shell ?? response;
+				} catch {
+					const shell = await cachedShell();
+					if (shell) return shell;
+					return new Response("You're offline", {
+						status: 503,
+						headers: { 'content-type': 'text/plain; charset=utf-8' }
+					});
 				}
 			})()
 		);

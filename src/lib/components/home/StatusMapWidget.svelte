@@ -55,6 +55,7 @@
 		return offline ? 'Offline' : 'Unavailable';
 	});
 	let mapSubtitle = $derived.by(() => {
+		if (offline) return 'Last saved spots — live map needs a connection';
 		if (!status) return 'See where you both are';
 		if (!status.sharing.locationEnabled) return 'Sharing is paused';
 		if (!status.location) return 'No location yet';
@@ -75,6 +76,11 @@
 
 	{#if status}
 		<StatusCard {status} {nowMs} color={otherColor} embedded />
+		{#if offline}
+			<p class="mt-2.5 text-xs leading-relaxed text-[var(--ink-soft)]">
+				Offline — showing the last status saved on this device. It refreshes when you reconnect.
+			</p>
+		{/if}
 	{:else if loading}
 		<div class="space-y-3" aria-hidden="true">
 			<div class="skeleton h-5 w-28"></div>
@@ -118,8 +124,10 @@
 			</svg>
 		</span>
 		<span class="min-w-0 flex-1">
-			<span class="font-display text-[16px] leading-tight">Open the live map</span>
-			{#if distanceLabel && status?.location}
+			<span class="font-display text-[16px] leading-tight">{offline ? 'Map (offline)' : 'Open the live map'}</span>
+			{#if offline}
+				<span class="block truncate text-sm text-[var(--ink-soft)]">{mapSubtitle}</span>
+			{:else if distanceLabel && status?.location}
 				<span class="block truncate text-sm text-[var(--ink-soft)]">
 					<span class="font-display text-[14px] font-semibold text-[var(--ink)]">{distanceLabel} apart</span>
 					· Updated {timeAgo(status.location.recordedAt, nowMs)}

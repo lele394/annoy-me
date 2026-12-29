@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { api, errorMessage } from '#lib/client/api.ts';
+	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
 	import { formatTargetDateTime } from '#lib/client/format.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
@@ -24,11 +24,24 @@
 		myRole: Role;
 		otherName: string;
 		onchanged: (next: Countdown | null, serverTime?: string) => void;
+		/** Offline mode: the countdown still ticks from the saved copy, but edits need a connection. */
+		offline?: boolean;
 		/** Render only the detail (no outer card/heading) — used inside the Home countdown widget. */
 		embedded?: boolean;
 	}
 
-	let { countdown, nowMs, myRole, otherName, onchanged, embedded = false }: Props = $props();
+	let {
+		countdown,
+		nowMs,
+		myRole,
+		otherName,
+		offline = false,
+		onchanged,
+		embedded = false
+	}: Props = $props();
+
+	const OFFLINE_COUNTDOWN_MESSAGE = "You're offline — you can't change the countdown right now.";
+	let isOffline = $derived(offline || (typeof navigator !== 'undefined' && navigator.onLine === false));
 
 	type Mode = 'duration' | 'date';
 
@@ -131,8 +144,8 @@
 		event.preventDefault();
 		if (saving) return;
 		formError = null;
-		if (!navigator.onLine) {
-			formError = "You're offline — connect to change the countdown.";
+		if (isOffline) {
+			formError = OFFLINE_COUNTDOWN_MESSAGE;
 			return;
 		}
 		let target: number;
@@ -173,7 +186,10 @@
 			sheetOpen = false;
 			toasts.show(wasEditing ? 'Countdown updated' : 'Countdown started', 'success');
 		} catch (err) {
-			formError = errorMessage(err, "Couldn't save the countdown.");
+			formError =
+				err instanceof ApiError && err.status === 0
+					? OFFLINE_COUNTDOWN_MESSAGE
+					: errorMessage(err, "Couldn't save the countdown.");
 		} finally {
 			saving = false;
 		}
@@ -181,8 +197,8 @@
 
 	async function clearCountdown(): Promise<void> {
 		if (clearing) return;
-		if (!navigator.onLine) {
-			toasts.show("You're offline — connect to change the countdown.", 'error');
+		if (isOffline) {
+			toasts.show(OFFLINE_COUNTDOWN_MESSAGE, 'error');
 			return;
 		}
 		if (!window.confirm('Remove the countdown for both of you?')) return;
@@ -193,7 +209,12 @@
 			sheetOpen = false;
 			toasts.show('Countdown removed');
 		} catch (err) {
-			toasts.show(errorMessage(err, "Couldn't remove the countdown."), 'error');
+			toasts.show(
+				err instanceof ApiError && err.status === 0
+					? OFFLINE_COUNTDOWN_MESSAGE
+					: errorMessage(err, "Couldn't remove the countdown."),
+				'error'
+			);
 		} finally {
 			clearing = false;
 		}
