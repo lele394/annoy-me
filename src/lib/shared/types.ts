@@ -449,6 +449,7 @@ export interface FirstAccountResponse {
  */
 export interface StorageUsage {
 	totalBytes: number;
+	/** Regular uploads (`DATA_DIR/uploads`) + trip folders (`DATA_DIR/trips`). */
 	uploadsBytes: number;
 	spicyBytes: number;
 	/** Temporary encrypted Chat relay blobs (`DATA_DIR/chat`). */

@@ -6,6 +6,16 @@ import { config } from '../config';
 import { db, tx } from '../db';
 import { newId, sha256hexBytes } from '../ids';
 import { ApiError } from '../http';
+import {
+	isTripStorageKey,
+	mediaDerivativeCachePath,
+	mediaStoragePaths,
+	pruneEmptyDirs,
+	relocateStoredMedia,
+	removeDerivativeCacheFiles,
+	storageKeyBasePath,
+	tripStorageKey
+} from '../media-paths.ts';
 import { LIMITS } from '#lib/shared/constants.ts';
 import { stripJpegExifSegments } from '#lib/shared/exif.ts';
 import { fitCompactPhoto } from '#lib/shared/photo-compress.ts';
@@ -157,35 +167,25 @@ export function sniffAudio(buffer: Uint8Array): SniffedAudio | null {
 	return null;
 }
 
-const AUDIO_FULL_EXT: Record<string, string> = {
-	'audio/webm': 'webm',
-	'audio/mp4': 'm4a',
-	'audio/ogg': 'ogg'
-};
-
-const VIDEO_FULL_EXT: Record<string, string> = {
-	'video/mp4': 'mp4',
-	'video/quicktime': 'mov',
-	'video/webm': 'webm'
-};
-
-/** Extension of the stored full file for image rows (new uploads are JPEG; older rows are WebP). */
-const IMAGE_FULL_EXT: Record<string, string> = {
-	'image/jpeg': 'jpg',
-	'image/webp': 'webp'
-};
-
 /**
- * Storage filenames for a media row. Images: `-full.jpg` (JPEG, good quality) + `-thumb.webp`.
- * Older image rows: `-full.webp` + `-thumb.webp`. Videos: the original video file as
- * `-full.<mp4|mov|webm>` + the client-generated poster frame as `-thumb.webp`. Voice recordings:
- * the original audio file as `-full.<webm|m4a|ogg>` (no thumbnail).
+ * Storage filenames for a media row. Regular uploads live under `DATA_DIR/uploads/YYYY/MM/…`,
+ * trip uploads under `DATA_DIR/trips/<tripId>/…` (storage_key `trips/<tripId>/<id>`). Images:
+ * `-full.jpg` (JPEG, good quality) + `-thumb.webp`. Older image rows: `-full.webp` +
+ * `-thumb.webp`. Videos: the original video file as `-full.<mp4|mov|webm>` + the client-generated
+ * poster frame as `-thumb.webp`. Voice recordings: the original audio file as
+ * `-full.<webm|m4a|ogg>` (no thumbnail).
  */
 function storagePaths(storageKey: string, mime = 'image/jpeg'): { full: string; thumb: string } {
-	const base = path.join(config.uploadsDir, ...storageKey.split('/'));
-	const ext =
-		AUDIO_FULL_EXT[mime] ?? VIDEO_FULL_EXT[mime] ?? IMAGE_FULL_EXT[mime] ?? 'jpg';
-	return { full: `${base}-full.${ext}`, thumb: `${base}-thumb.webp` };
+	return mediaStoragePaths(storageKey, mime, config);
+}
+
+/** Storage key for a new upload: trip uploads go under `trips/<tripId>/<id>`. */
+function storageKeyForNewMedia(id: string, tripId?: string): string {
+	if (tripId) return tripStorageKey(tripId, id);
+	const now = new Date();
+	const yyyy = String(now.getUTCFullYear());
+	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+	return `${yyyy}/${mm}/${id}`;
 }
 
 async function writeAtomic(file: string, data: Buffer): Promise<void> {
@@ -243,6 +243,12 @@ export interface CreateMediaOptions {
 	 * and keep the full 2560 px master.
 	 */
 	compact?: boolean;
+	/**
+	 * When the upload is for a trip, store it straight into that trip's folder
+	 * (`DATA_DIR/trips/<tripId>/<mediaId>-full…` + `-thumb.webp`) instead of `DATA_DIR/uploads/`.
+	 * The caller is responsible for checking the uploader may add photos to that trip.
+	 */
+	tripId?: string;
 }
 
 /**
@@ -381,10 +387,7 @@ export async function createMediaFromUpload(
 	}
 
 	const id = newId('med', 16);
-	const now = new Date();
-	const yyyy = String(now.getUTCFullYear());
-	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-	const storageKey = `${yyyy}/${mm}/${id}`;
+	const storageKey = storageKeyForNewMedia(id, options.tripId);
 	const paths = storagePaths(storageKey, 'image/jpeg');
 	await writeAtomic(paths.full, full.data);
 	await writeAtomic(paths.thumb, thumb.data);
@@ -445,7 +448,8 @@ export async function createMediaFromUpload(
 export async function createVideoMediaFromUpload(
 	video: Buffer,
 	poster: Buffer,
-	senderId: string
+	senderId: string,
+	options: { tripId?: string } = {}
 ): Promise<MessageMedia> {
 	if (video.length > LIMITS.maxVideoUploadBytes) {
 		const mb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
@@ -481,10 +485,7 @@ export async function createVideoMediaFromUpload(
 	}
 
 	const id = newId('med', 16);
-	const now = new Date();
-	const yyyy = String(now.getUTCFullYear());
-	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-	const storageKey = `${yyyy}/${mm}/${id}`;
+	const storageKey = storageKeyForNewMedia(id, options.tripId);
 	const paths = storagePaths(storageKey, sniffed.mime);
 	await writeAtomic(paths.full, video);
 	await writeAtomic(paths.thumb, thumb.data);
@@ -559,10 +560,7 @@ export async function createVoiceMediaFromUpload(
 		);
 	}
 	const id = newId('med', 16);
-	const now = new Date();
-	const yyyy = String(now.getUTCFullYear());
-	const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-	const storageKey = `${yyyy}/${mm}/${id}`;
+	const storageKey = storageKeyForNewMedia(id);
 	const paths = storagePaths(storageKey, sniffed.mime);
 	await writeAtomic(paths.full, buffer);
 	const row: MediaRow = {
@@ -622,6 +620,48 @@ export function mediaFilePath(row: MediaRow, variant: 'full' | 'thumb'): string 
 	return variant === 'thumb' ? paths.thumb : paths.full;
 }
 
+export interface MediaRelocation {
+	oldKey: string;
+	newKey: string;
+}
+
+/**
+ * Move a media row's files to a new storage key (e.g. from `uploads/YYYY/MM/<id>` into
+ * `trips/<tripId>/<id>` when a photo is attached to a trip) and clear its old cached derivatives.
+ * The caller updates `media.storage_key` (and `media_cache`) in its transaction; use
+ * `revertMediaRelocation` if that transaction fails.
+ */
+export function relocateMediaFiles(
+	row: Pick<MediaRow, 'mime' | 'storage_key'>,
+	targetKey: string
+): MediaRelocation | null {
+	if (row.storage_key === targetKey) return null;
+	const oldKey = row.storage_key;
+	relocateStoredMedia(oldKey, targetKey, row.mime, config);
+	removeDerivativeCacheFiles(oldKey, config.cacheDir);
+	if (isTripStorageKey(oldKey)) {
+		try {
+			pruneEmptyDirs(path.dirname(storageKeyBasePath(oldKey, config)), config.tripsDir);
+		} catch {
+			// best effort cleanup
+		}
+	}
+	return { oldKey, newKey: targetKey };
+}
+
+/** Best-effort rollback of `relocateMediaFiles` when the matching DB transaction failed. */
+export function revertMediaRelocation(
+	row: Pick<MediaRow, 'mime'>,
+	relocation: MediaRelocation
+): void {
+	try {
+		relocateStoredMedia(relocation.newKey, relocation.oldKey, row.mime, config);
+	} catch {
+		// keep the relocated files; the DB still points at the old key and the next operation
+		// will report the missing file rather than deleting anything.
+	}
+}
+
 // ---------------------------------------------------------------------------------------------
 // On-the-fly WebP derivatives + parameterised on-disk cache
 // ---------------------------------------------------------------------------------------------
@@ -636,8 +676,7 @@ interface MediaCacheRow {
 
 /** Path of the cached WebP derivative for a media row and cache key (e.g. "w1200"). */
 export function mediaCacheFilePath(row: Pick<MediaRow, 'storage_key'>, cacheKey: string): string {
-	const base = path.join(config.cacheDir, ...row.storage_key.split('/'));
-	return `${base}-${cacheKey}.webp`;
+	return mediaDerivativeCachePath(row.storage_key, cacheKey, config.cacheDir);
 }
 
 function getCacheRow(mediaId: string): MediaCacheRow | undefined {
@@ -787,9 +826,17 @@ export async function deleteMediaRowAndFiles(row: MediaRow): Promise<void> {
 	await fsp
 		.rm(mediaCacheFilePath(row, derivativeCacheKey(config.mediaDerivativeMaxEdge)), { force: true })
 		.catch(() => {});
+	removeDerivativeCacheFiles(row.storage_key, config.cacheDir);
 	const paths = storagePaths(row.storage_key, row.mime);
 	await fsp.rm(paths.full, { force: true }).catch(() => {});
 	await fsp.rm(paths.thumb, { force: true }).catch(() => {});
+	if (isTripStorageKey(row.storage_key)) {
+		try {
+			pruneEmptyDirs(path.dirname(paths.full), config.tripsDir);
+		} catch {
+			// best effort cleanup of empty trip folders
+		}
+	}
 	db().prepare('DELETE FROM media WHERE id = ?').run(row.id);
 }
 
@@ -825,10 +872,10 @@ export async function cleanupOrphanMedia(now = Date.now()): Promise<number> {
 	return rows.length;
 }
 
-/** Best-effort directory size for the owner's Data section. */
+/** Best-effort directory size for the owner's Data section (regular + trip uploads). */
 export function uploadsDiskUsage(): number {
 	let total = 0;
-	const stack = [config.uploadsDir];
+	const stack = [config.uploadsDir, config.tripsDir];
 	while (stack.length) {
 		const dir = stack.pop()!;
 		let entries: fs.Dirent[];

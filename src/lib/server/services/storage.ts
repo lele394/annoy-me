@@ -35,7 +35,7 @@ function rowToUsage(row: StorageUsageRow): StorageUsage {
 /**
  * Recursively sum every file under `rootDir`, split into the buckets shown in Settings →
  * Data & backups:
- *  - uploads:  DATA_DIR/uploads (message/trip media + thumbnails)
+ *  - uploads:  DATA_DIR/uploads + DATA_DIR/trips (regular and trip media + thumbnails)
  *  - spicy:    DATA_DIR/spicy (opaque Spicy ciphertext)
  *  - chat:     DATA_DIR/chat (temporary encrypted Chat relay blobs)
  *  - stickers: DATA_DIR/stickers (per-person sticker images)
@@ -78,7 +78,7 @@ export async function measureDataDir(rootDir: string = config.dataDir): Promise<
 			}
 			totals.totalBytes += size;
 			const top = relPath.split('/')[0];
-			if (top === 'uploads') totals.uploadsBytes += size;
+			if (top === 'uploads' || top === 'trips') totals.uploadsBytes += size;
 			else if (top === 'spicy') totals.spicyBytes += size;
 			else if (top === 'chat') totals.chatBytes += size;
 			else if (top === 'stickers') totals.stickersBytes += size;

@@ -67,7 +67,10 @@ export interface AppConfig {
 	host: string;
 	origin: string;
 	dataDir: string;
+	/** Regular uploads (Chat / Send / drawings / voice): `<DATA_DIR>/uploads`. */
 	uploadsDir: string;
+	/** Trip-scoped uploads, one folder per trip: `<DATA_DIR>/trips/<tripId>/…`. */
+	tripsDir: string;
 	/** On-disk derivative cache (`<DATA_DIR>/cache/media`) — never counted as uploads. */
 	cacheDir: string;
 	/** Opaque ciphertext blobs for the Spicy section (`<DATA_DIR>/spicy`) — never plaintext. */
@@ -135,6 +138,7 @@ function buildConfig(): AppConfig {
 		origin,
 		dataDir,
 		uploadsDir: path.join(dataDir, 'uploads'),
+		tripsDir: path.join(dataDir, 'trips'),
 		cacheDir: path.join(dataDir, 'cache', 'media'),
 		spicyDir: path.join(dataDir, 'spicy'),
 		chatDir: path.join(dataDir, 'chat'),

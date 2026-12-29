@@ -95,7 +95,7 @@ console.log(`  • Data:    ${dataDir}`);
 console.log(
 	`  • Moving:  ${counts.messages ?? '?'} message(s), ${counts.media ?? '?'} picture(s)/media, ${counts.devices ?? '?'} device(s), ${counts.users ?? '?'} account(s)`
 );
-console.log(`  • Backup:  ${backupRoot}\\reset-<timestamp>\\  (app.db, uploads/, manifest.json)`);
+console.log(`  • Backup:  ${backupRoot}\\reset-<timestamp>\\  (app.db, uploads/, trips/, manifest.json)`);
 console.log('  • After:   fresh install — two accounts, nobody joined yet; .env is not changed');
 console.log('  • Every device is signed out. Stop the app server before resetting if it is running.');
 console.log('');
@@ -142,7 +142,8 @@ try {
 
 let mediaFiles = 0;
 try {
-	mediaFiles = countFiles(path.join(payloadDir, 'uploads'));
+	mediaFiles =
+		countFiles(path.join(payloadDir, 'uploads')) + countFiles(path.join(payloadDir, 'trips'));
 	fs.mkdirSync(dataDir, { recursive: true });
 	const fresh = openAppDb(dataDir);
 	seedInstall(fresh);

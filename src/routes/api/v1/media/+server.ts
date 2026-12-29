@@ -7,6 +7,7 @@ import {
 	createVoiceMediaFromUpload,
 	sniffVideo
 } from '#lib/server/services/media.ts';
+import { assertCanUploadToTrip } from '#lib/server/services/trips.ts';
 import { LIMITS } from '#lib/shared/constants.ts';
 
 /**
@@ -23,6 +24,9 @@ import { LIMITS } from '#lib/shared/constants.ts';
  *  - videos (Trips and Picture messages): field `file` (MP4/MOV/WebM, ≤ 90 MiB) + field `poster`
  *    (a JPEG/PNG/WebP frame generated from the video by the browser) → original video bytes + WebP
  *    poster.
+ *  - trip uploads: optional field `tripId` (the caller must be allowed to add photos to that
+ *    trip) stores the files in `DATA_DIR/trips/<tripId>/…` instead of `DATA_DIR/uploads/YYYY/MM/…`.
+ *    Photos uploaded without it are still moved into the trip folder when attached.
  * Except for `kind=voice`, the kind is sniffed from the `file` bytes, not trusted from the
  * client's content type.
  */
@@ -44,8 +48,23 @@ export const POST = api(async (event) => {
 		const mb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
 		throw new ApiError(413, 'payload_too_large', `That file is too large (max ${mb} MB for videos).`);
 	}
+	const tripRaw = form.get('tripId');
+	let tripId: string | undefined;
+	if (tripRaw !== null) {
+		if (typeof tripRaw !== 'string') {
+			throw new ApiError(400, 'validation_error', 'tripId must be a trip id.');
+		}
+		const trimmed = tripRaw.trim();
+		if (trimmed !== '') {
+			assertCanUploadToTrip(auth, trimmed);
+			tripId = trimmed;
+		}
+	}
 	const buffer = Buffer.from(await file.arrayBuffer());
 	if (form.get('kind') === 'voice') {
+		if (tripId) {
+			throw new ApiError(400, 'validation_error', 'Voice messages cannot be added to a trip.');
+		}
 		const durationRaw = form.get('durationMs');
 		const durationMs = typeof durationRaw === 'string' && durationRaw.trim() !== '' ? Number(durationRaw) : Number.NaN;
 		if (!Number.isFinite(durationMs)) {
@@ -63,7 +82,7 @@ export const POST = api(async (event) => {
 			throw new ApiError(413, 'payload_too_large', 'That video poster is too large.');
 		}
 		const posterBuffer = Buffer.from(await poster.arrayBuffer());
-		const media = await createVideoMediaFromUpload(buffer, posterBuffer, auth.user.id);
+		const media = await createVideoMediaFromUpload(buffer, posterBuffer, auth.user.id, { tripId });
 		return json({ media }, 201);
 	}
 	if (file.size > LIMITS.maxUploadBytes) {
@@ -73,6 +92,9 @@ export const POST = api(async (event) => {
 	if (presetRaw !== null && presetRaw !== '' && presetRaw !== 'compact') {
 		throw new ApiError(400, 'validation_error', 'Unknown upload preset.');
 	}
-	const media = await createMediaFromUpload(buffer, auth.user.id, { compact: presetRaw === 'compact' });
+	const media = await createMediaFromUpload(buffer, auth.user.id, {
+		compact: presetRaw === 'compact',
+		tripId
+	});
 	return json({ media }, 201);
 });

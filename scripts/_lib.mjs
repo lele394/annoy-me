@@ -109,6 +109,7 @@ export function seedInstall(db, { ownerName = 'Me', partnerName = 'Partner' } = 
 export function openAppDb(dataDir = dataDirFromEnv()) {
 	fs.mkdirSync(dataDir, { recursive: true });
 	fs.mkdirSync(path.join(dataDir, 'uploads'), { recursive: true });
+	fs.mkdirSync(path.join(dataDir, 'trips'), { recursive: true });
 	const db = new DatabaseSync(path.join(dataDir, 'app.db'));
 	db.exec('PRAGMA journal_mode = WAL');
 	db.exec('PRAGMA synchronous = NORMAL');

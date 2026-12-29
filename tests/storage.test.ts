@@ -14,7 +14,7 @@ beforeAll(async () => {
 });
 
 describe('data-folder storage usage', () => {
-	it('measures every file under the folder and splits it into uploads, Spicy, Chat, stickers, cache, database and other', async () => {
+	it('measures every file under the folder and splits it into uploads (incl. trips), Spicy, Chat, stickers, cache, database and other', async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'annoy-storage-'));
 		try {
 			const write = (rel: string, bytes: number) => {
@@ -24,6 +24,8 @@ describe('data-folder storage usage', () => {
 			};
 			write('uploads/2026/12/a-full.jpg', 1000);
 			write('uploads/2026/12/a-thumb.webp', 200);
+			write('trips/trip_abc/b-full.jpg', 1500);
+			write('trips/trip_abc/b-thumb.webp', 250);
 			write('spicy/spi_x-full.bin', 5000);
 			write('spicy/spi_x-thumb.bin', 300);
 			write('spicy/spi_x-meta.bin', 40);
@@ -37,8 +39,8 @@ describe('data-folder storage usage', () => {
 
 			const measured = await storage.measureDataDir(root);
 			expect(measured).toEqual({
-				totalBytes: 1000 + 200 + 5000 + 300 + 40 + 700 + 300 + 800 + 4096 + 512 + 10 + 5,
-				uploadsBytes: 1200,
+				totalBytes: 1000 + 200 + 1500 + 250 + 5000 + 300 + 40 + 700 + 300 + 800 + 4096 + 512 + 10 + 5,
+				uploadsBytes: 1200 + 1500 + 250,
 				spicyBytes: 5340,
 				chatBytes: 700,
 				stickersBytes: 300,
