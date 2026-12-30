@@ -19,6 +19,7 @@
 	import { isVideoFile } from '#lib/client/images.ts';
 	import {
 		cachedMessages,
+		chatAllMessages,
 		chatDeleteBlob,
 		chatDeleteMessage,
 		chatGetBlob,
@@ -29,6 +30,7 @@
 		chatPutBlob,
 		chatPutMessage
 	} from '#lib/client/idb.ts';
+	import { chatUnread } from '#lib/client/chat-unread.svelte.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { prepareSpicyImage, prepareSpicyVideo } from '#lib/client/spicy-images.ts';
@@ -684,6 +686,24 @@
 		}
 	}
 
+	/** Mark one of our own messages as delivered after receiving an encrypted delivery receipt. */
+	async function markOwnMessageDelivered(id: string): Promise<void> {
+		const target = await chatGetMessage(id);
+		if (
+			!target ||
+			target.sender !== myRole ||
+			target.status === 'delivered' ||
+			target.status === 'read'
+		) {
+			return;
+		}
+		const updated: ChatLocalMessage = { ...target, status: 'delivered' };
+		await chatPutMessage(updated);
+		if (!disposed) {
+			messages = messages.map((m) => (m.id === id ? { ...m, status: 'delivered' } : m));
+		}
+	}
+
 	/**
 	 * Send one encrypted read receipt for every incoming message currently rendered in the window
 	 * that this device hasn't confirmed yet. Only runs while the tab is visible + unlocked.
@@ -726,6 +746,57 @@
 			// Best effort — the next visible refresh / poll retries.
 		} finally {
 			for (const id of eligible) readInFlight.delete(id);
+		}
+	}
+
+	let deliveredSending = false;
+
+	/**
+	 * Send one encrypted delivery receipt for every incoming message stored on this device that the
+	 * partner has not been told about yet. Runs right after a sync stores new messages (even while
+	 * Chat is hidden) so the sender's grey dot gains its coloured ring before any read receipt.
+	 * Best effort: messages stay flagged until a POST succeeds, and the next sync retries.
+	 */
+	async function sendDeliveredReceipts(): Promise<void> {
+		if (disposed || deliveredSending || !spicy.chatReady || online.offline) return;
+		const key = spicy.chatKey;
+		if (!key) return;
+		deliveredSending = true;
+		try {
+			const all = await chatAllMessages();
+			const pending = all
+				.filter((m) => m.sender !== myRole && m.deliveredReceiptSent !== true)
+				.slice(0, 200)
+				.map((m) => m.id);
+			if (pending.length === 0) return;
+			const payload: ChatWirePayload = {
+				v: 1,
+				type: 'delivered',
+				targetIds: pending,
+				createdAt: Date.now()
+			};
+			const cipher = await encryptString(key, JSON.stringify(payload));
+			await api.post('/api/v1/chat/envelopes', {
+				id: crypto.randomUUID(),
+				ciphertext: bytesToBase64(cipher),
+				blobIds: []
+			});
+			const done = new Set(pending);
+			for (const id of pending) {
+				const local = await chatGetMessage(id);
+				if (local && local.deliveredReceiptSent !== true) {
+					await chatPutMessage({ ...local, deliveredReceiptSent: true }).catch(() => {});
+				}
+			}
+			if (!disposed) {
+				messages = messages.map((m) =>
+					done.has(m.id) ? { ...m, deliveredReceiptSent: true } : m
+				);
+			}
+		} catch {
+			// Best effort — the next sync pass retries.
+		} finally {
+			deliveredSending = false;
 		}
 	}
 
@@ -854,6 +925,12 @@
 								}
 								ackIds.push(env.id);
 							}
+						} else if (payload.type === 'delivered') {
+							// Encrypted delivery receipt: the partner's device stored our messages.
+							for (const targetId of payload.targetIds) {
+								await markOwnMessageDelivered(targetId);
+							}
+							ackIds.push(env.id);
 						} else {
 							// Encrypted read receipt: mark our own messages as read on this device.
 							for (const targetId of payload.targetIds) {
@@ -878,7 +955,10 @@
 				if (res.envelopes.length < 50) break;
 			}
 			syncError = failed ? "Some messages couldn't be decrypted yet — retrying." : null;
+			// Delivery receipts first (the recipient device stored them), then read receipts.
+			if (!disposed && !online.offline) await sendDeliveredReceipts();
 			if (!disposed && !online.offline && queuedCount === 0) void sendReadReceiptsForVisible();
+			void chatUnread.refresh();
 		} catch (err) {
 			if (!disposed) {
 				// Offline is a normal state for Chat (saved history stays usable): no error line,
@@ -3215,6 +3295,13 @@
 														<Icon name="alert" size={12} class="text-[var(--cherry)]" />
 													{:else if status === 'sent'}
 														<span class="inline-block h-2 w-2 rounded-full bg-[var(--ink-soft)]/55"></span>
+													{:else if status === 'delivered'}
+														<span
+															class="inline-flex h-2.5 w-2.5 items-center justify-center rounded-full border-[1.5px]"
+															style="border-color: {colorFor(entry.sender)};"
+														>
+															<span class="inline-block h-1.5 w-1.5 rounded-full bg-[var(--ink-soft)]/70"></span>
+														</span>
 													{:else}
 														<span
 															class="inline-block h-2 w-2 rounded-full"

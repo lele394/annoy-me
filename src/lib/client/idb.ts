@@ -263,6 +263,16 @@ export async function chatPutMessage(message: ChatLocalMessage): Promise<void> {
 	await db.put('chat_messages', message);
 }
 
+/** All locally stored Chat messages (used for delivery receipts and the dock unread indicator). */
+export async function chatAllMessages(): Promise<ChatLocalMessage[]> {
+	try {
+		const db = await getDb();
+		return (await db.getAll('chat_messages')) as ChatLocalMessage[];
+	} catch {
+		return [];
+	}
+}
+
 export async function chatGetMessage(id: string): Promise<ChatLocalMessage | undefined> {
 	try {
 		const db = await getDb();

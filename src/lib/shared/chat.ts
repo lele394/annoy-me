@@ -255,13 +255,15 @@ export interface ChatLocalMedia {
 
 /**
  * Status of an own message on the device that sent it:
- *  - 'sending' → being prepared/encrypted/uploaded right now (shown as a dash);
- *  - 'queued'  → saved on this device, waiting for a connection (shown as a clock; sent in order);
- *  - 'sent'    → relay accepted the envelope (grey dot; "received" by the relay);
- *  - 'read'    → the other person opened Chat and sent an encrypted read receipt (sender-coloured dot);
- *  - 'failed'  → the relay permanently rejected it (shown as a warning; can be deleted).
+ *  - 'sending'   → being prepared/encrypted/uploaded right now (shown as a dash);
+ *  - 'queued'    → saved on this device, waiting for a connection (shown as a clock; sent in order);
+ *  - 'sent'      → relay accepted the envelope (plain grey dot = delivered to the relay);
+ *  - 'delivered' → the other person's device stored it and sent an encrypted delivery receipt
+ *                  (grey dot inside a ring in the sender colour);
+ *  - 'read'      → the other person opened Chat and sent an encrypted read receipt (sender-coloured dot);
+ *  - 'failed'    → the relay permanently rejected it (shown as a warning; can be deleted).
  */
-export type ChatMessageStatus = 'sending' | 'queued' | 'sent' | 'read' | 'failed';
+export type ChatMessageStatus = 'sending' | 'queued' | 'sent' | 'delivered' | 'read' | 'failed';
 
 /** Human-readable status for the bubble footer / accessibility label. */
 export function chatStatusLabel(status: ChatMessageStatus): string {
@@ -273,15 +275,18 @@ export function chatStatusLabel(status: ChatMessageStatus): string {
 		case 'failed':
 			return 'Not sent';
 		case 'sent':
-			return 'Received';
+			return 'Received by relay';
+		case 'delivered':
+			return 'Delivered';
 		case 'read':
 			return 'Read';
 	}
 }
 
 /**
- * Status of a rendered entry: a single message keeps its own status; an album is only "read" when
- * every item is read, otherwise it surfaces the most urgent non-final item status.
+ * Status of a rendered entry: a single message keeps its own status; an album only reaches
+ * "delivered" when every item was stored on the recipient's device, and "read" when every item
+ * was read; otherwise it surfaces the most urgent non-final item status.
  */
 export function chatEntryStatus(statuses: readonly ChatMessageStatus[], album: boolean): ChatMessageStatus {
 	if (statuses.length === 0) return 'sent';
@@ -289,7 +294,9 @@ export function chatEntryStatus(statuses: readonly ChatMessageStatus[], album: b
 	for (const urgent of ['sending', 'queued', 'failed'] as const) {
 		if (statuses.includes(urgent)) return urgent;
 	}
-	return statuses.every((status) => status === 'read') ? 'read' : 'sent';
+	if (statuses.every((status) => status === 'read')) return 'read';
+	if (statuses.every((status) => status === 'delivered' || status === 'read')) return 'delivered';
+	return 'sent';
 }
 
 /** True while an own message has not been accepted by the relay yet. */
@@ -315,10 +322,12 @@ export interface ChatLocalMessage {
 	media: ChatLocalMedia | null;
 	/** One reaction per person: emoji or null. */
 	reactions: Record<Role, string | null>;
-	/** Own messages only: sending → sent → read. Older/hand-made records default to 'sent'. */
+	/** Own messages only: sending → sent → delivered → read. Older/hand-made records default to 'sent'. */
 	status?: ChatMessageStatus;
 	/** Incoming messages only: this device already sent a read receipt for it. */
 	readReceiptSent?: boolean;
+	/** Incoming messages only: this device already sent a delivery receipt for it. */
+	deliveredReceiptSent?: boolean;
 	/** Snapshot of the message this one replies to (absent on non-replies / older records). */
 	replyTo?: ChatReplyRef | null;
 	/** Shared by the image/video messages of one multi-attachment send (absent for single messages). */
@@ -413,6 +422,16 @@ export type ChatWirePayload =
 			v: 1;
 			/** Encrypted read receipt: the sender's device displayed these messages from the other person. */
 			type: 'receipt';
+			targetIds: string[];
+			createdAt: number;
+	  }
+	| {
+			v: 1;
+			/**
+			 * Encrypted delivery receipt: this device stored these messages from the other person in
+			 * its local Chat history (sent as soon as they are synced, before they are read).
+			 */
+			type: 'delivered';
 			targetIds: string[];
 			createdAt: number;
 	  };
@@ -716,14 +735,14 @@ export function parseChatPayload(raw: unknown): ChatWirePayload | null {
 		}
 		return { v: 1, type: 'reaction', targetId: raw.targetId, emoji, createdAt };
 	}
-	if (raw.type === 'receipt') {
+	if (raw.type === 'receipt' || raw.type === 'delivered') {
 		if (!Array.isArray(raw.targetIds) || raw.targetIds.length < 1 || raw.targetIds.length > 200) return null;
 		const targetIds: string[] = [];
 		for (const id of raw.targetIds) {
 			if (typeof id !== 'string' || !CHAT_ENVELOPE_ID_RE.test(id)) return null;
 			if (!targetIds.includes(id)) targetIds.push(id);
 		}
-		return { v: 1, type: 'receipt', targetIds, createdAt };
+		return { v: 1, type: raw.type, targetIds, createdAt };
 	}
 	if (raw.type === 'edit' || raw.type === 'delete') {
 		if (typeof raw.targetId !== 'string' || !CHAT_ENVELOPE_ID_RE.test(raw.targetId)) return null;

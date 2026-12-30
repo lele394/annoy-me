@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { chatUnread } from '#lib/client/chat-unread.svelte.ts';
 	import { DOCK_SECTIONS } from '#lib/client/sections.ts';
 	import Icon from './Icon.svelte';
 
@@ -37,6 +38,9 @@
 				href={item.href}
 				class="nav-link"
 				aria-current={active ? 'page' : undefined}
+				aria-label={item.href === '/chat' && chatUnread.count > 0 && !active
+					? `${item.label} — unread messages`
+					: undefined}
 				onclick={(event) => onNavClick(event, item.href, active)}
 			>
 				<span class="relative">
@@ -47,6 +51,13 @@
 						>
 							{unread > 9 ? '9+' : unread}
 						</span>
+					{/if}
+					{#if item.href === '/chat' && chatUnread.count > 0 && !active}
+						<span
+							class="absolute -right-1.5 -top-1 h-3 w-3 rounded-full border-2 border-[var(--pop-border)] bg-[var(--coral)]"
+							data-chat-unread-dot
+							aria-hidden="true"
+						></span>
 					{/if}
 				</span>
 				<span>{item.label}</span>

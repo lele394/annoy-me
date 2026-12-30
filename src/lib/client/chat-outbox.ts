@@ -285,7 +285,13 @@ async function handleChatOutboxItem(item: OutboxRecord): Promise<OutboxOutcome> 
 		item.id,
 		async (): Promise<ChatLocalMessage | null> => {
 			const current = await chatGetMessage(item.id);
-			if (!current || current.status === 'sent' || current.status === 'read') return null;
+			if (
+				!current ||
+				current.status === 'sent' ||
+				current.status === 'delivered' ||
+				current.status === 'read'
+			)
+				return null;
 			if (current.deletedAt !== undefined) {
 				// The other person never received this queued message (its send was cancelled by a
 				// queued delete): drop the send instead of relaying a tombstoned/empty payload.

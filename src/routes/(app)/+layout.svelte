@@ -13,6 +13,7 @@
 	import { stickerStore } from '#lib/client/stickers.svelte.ts';
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
 	import { unread } from '#lib/client/unread.svelte.ts';
+	import { chatUnread, startChatUnreadWatcher } from '#lib/client/chat-unread.svelte.ts';
 	import { update } from '#lib/client/update.svelte.ts';
 	import { syncPush } from '#lib/client/push.ts';
 	import { APP_BUILD } from '#lib/shared/version.ts';
@@ -105,6 +106,12 @@
 		startTelemetry();
 		// Keep the newest N sent images + History snapshot warm for offline use (no-op offline).
 		void warmOfflineMediaCache();
+		// Load the stored Chat key app-wide (not only on /chat) so the dock unread dot can tell real
+		// incoming Chat messages apart from receipts/reactions, then refresh the dot state.
+		void spicy
+			.loadMeta()
+			.catch(() => {})
+			.finally(() => void chatUnread.refresh());
 		// Both people receive push notifications now (partner → owner's devices, owner → partner's),
 		// so both re-register their subscription on every launch.
 		if (!offline && me.config.pushEnabled && me.config.vapidPublicKey) {
@@ -186,11 +193,14 @@
 		window.addEventListener('am:unauthorized', handleUnauthorized);
 		navigator.serviceWorker?.addEventListener('message', handleServiceWorkerMessage);
 		void session.boot().then(afterBoot);
+		// Chat dock dot: watch for unread incoming Chat messages app-wide (visible poller + push).
+		const stopChatUnread = startChatUnreadWatcher();
 		// Poll the server build while the app is visible (every 60 s + on foregrounding).
 		const buildPoller = createVisiblePoller(() => void checkServerBuild(), 60_000);
 		void checkServerBuild();
 		buildPoller.start();
 		return () => {
+			stopChatUnread();
 			buildPoller.stop();
 			clearAwayTimer();
 			document.removeEventListener('visibilitychange', handleVisibility);
@@ -208,6 +218,8 @@
 	// choosing a code) is kept only in Settings and on the way to Spicy.
 	afterNavigate(({ to }) => {
 		const toPath = to?.url.pathname ?? '';
+		// Recompute the Chat dock dot as soon as a tab is left/entered (hidden while on /chat).
+		void chatUnread.refresh();
 		if (isSpicyPath(toPath)) {
 			if (awayExpired()) spicy.lock();
 			clearAwayTimer();
@@ -258,6 +270,7 @@
 		if (!session.loading && !session.me) {
 			clearAwayTimer();
 			spicy.resetState();
+			chatUnread.reset();
 		}
 	});
 </script>

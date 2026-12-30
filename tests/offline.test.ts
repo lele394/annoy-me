@@ -185,7 +185,8 @@ describe('chat queue statuses', () => {
 	it('labels every own-message status', () => {
 		expect(chatStatusLabel('sending')).toBe('Sending');
 		expect(chatStatusLabel('queued')).toBe('Queued — sends when online');
-		expect(chatStatusLabel('sent')).toBe('Received');
+		expect(chatStatusLabel('sent')).toBe('Received by relay');
+		expect(chatStatusLabel('delivered')).toBe('Delivered');
 		expect(chatStatusLabel('read')).toBe('Read');
 		expect(chatStatusLabel('failed')).toBe('Not sent');
 	});
@@ -194,9 +195,13 @@ describe('chat queue statuses', () => {
 		const statuses = (...values: ChatMessageStatus[]) => values;
 		expect(chatEntryStatus(statuses('queued'), false)).toBe('queued');
 		expect(chatEntryStatus(statuses('failed'), false)).toBe('failed');
+		expect(chatEntryStatus(statuses('delivered'), false)).toBe('delivered');
 		expect(chatEntryStatus(statuses('read', 'queued'), true)).toBe('queued');
 		expect(chatEntryStatus(statuses('failed', 'sending'), true)).toBe('sending');
 		expect(chatEntryStatus(statuses('read', 'read'), true)).toBe('read');
+		expect(chatEntryStatus(statuses('delivered', 'read'), true)).toBe('delivered');
+		expect(chatEntryStatus(statuses('delivered', 'delivered'), true)).toBe('delivered');
+		expect(chatEntryStatus(statuses('delivered', 'sent'), true)).toBe('sent');
 		expect(chatEntryStatus(statuses('read', 'sent'), true)).toBe('sent');
 		expect(chatEntryStatus(statuses('sent', 'read'), true)).toBe('sent');
 		expect(chatEntryStatus([], true)).toBe('sent');
@@ -207,6 +212,7 @@ describe('chat queue statuses', () => {
 		expect(chatMessageIsPending('queued')).toBe(true);
 		expect(chatMessageIsPending(undefined)).toBe(false);
 		expect(chatMessageIsPending('sent')).toBe(false);
+		expect(chatMessageIsPending('delivered')).toBe(false);
 		expect(chatMessageIsPending('read')).toBe(false);
 		expect(chatMessageIsPending('failed')).toBe(false);
 	});

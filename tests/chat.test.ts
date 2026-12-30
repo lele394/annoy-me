@@ -344,6 +344,10 @@ describe('chat wire payload validation + schemas', () => {
 		expect(
 			parseChatPayload({ v: 1, type: 'receipt', targetIds: ['msg_12345678', 'msg_abcdefgh', 'msg_12345678'], createdAt: 99 })
 		).toEqual({ v: 1, type: 'receipt', targetIds: ['msg_12345678', 'msg_abcdefgh'], createdAt: 99 });
+		// Encrypted delivery receipts share the same target-id shape and dedupe rules.
+		expect(
+			parseChatPayload({ v: 1, type: 'delivered', targetIds: ['msg_12345678', 'msg_abcdefgh', 'msg_12345678'], createdAt: 99 })
+		).toEqual({ v: 1, type: 'delivered', targetIds: ['msg_12345678', 'msg_abcdefgh'], createdAt: 99 });
 		expect(chatLocalBlobKeys('msg_x')).toEqual({ full: 'msg_x:full', thumb: 'msg_x:thumb' });
 	});
 
@@ -390,6 +394,13 @@ describe('chat wire payload validation + schemas', () => {
 		expect(parseChatPayload({ v: 1, type: 'receipt', targetIds: 'msg_12345678', createdAt: 99 })).toBeNull();
 		expect(
 			parseChatPayload({ v: 1, type: 'receipt', targetIds: Array.from({ length: 201 }, (_, i) => `msg_${String(i).padStart(8, '0')}`), createdAt: 99 })
+		).toBeNull();
+		expect(parseChatPayload({ v: 1, type: 'delivered', targetIds: [], createdAt: 99 })).toBeNull();
+		expect(parseChatPayload({ v: 1, type: 'delivered', targetIds: ['bad id!'], createdAt: 99 })).toBeNull();
+		expect(parseChatPayload({ v: 1, type: 'delivered', targetIds: 'msg_12345678', createdAt: 99 })).toBeNull();
+		expect(parseChatPayload({ v: 1, type: 'delivered', targetIds: ['msg_12345678'], createdAt: 0 })).toBeNull();
+		expect(
+			parseChatPayload({ v: 1, type: 'delivered', targetIds: Array.from({ length: 201 }, (_, i) => `msg_${String(i).padStart(8, '0')}`), createdAt: 99 })
 		).toBeNull();
 		expect(normalizeChatAudioMime('audio/mp4;codecs=mp4a.40.2')).toBe('audio/mp4');
 		expect(normalizeChatAudioMime('audio/x-m4a')).toBe('audio/mp4');

@@ -62,6 +62,7 @@
 
 	let resultTitle = $derived.by(() => {
 		if (resultStatus === 'sent') return 'Sent in Chat';
+		if (resultStatus === 'delivered') return 'Delivered in Chat';
 		if (resultStatus === 'read') return 'Read in Chat';
 		if (resultStatus === 'queued') return 'Queued in Chat';
 		if (resultStatus === 'failed') return "Couldn't send in Chat";
@@ -70,7 +71,7 @@
 
 	let resultDetail = $derived.by(() => {
 		if (resultStatus === 'queued') return `Sends when you're back online — already linked to this ${originalLabel}.`;
-		if (resultStatus === 'sent' || resultStatus === 'read') {
+		if (resultStatus === 'sent' || resultStatus === 'delivered' || resultStatus === 'read') {
 			return `Your answer is in Chat with this ${originalLabel} linked.`;
 		}
 		if (resultStatus === 'failed') return 'Open Chat to see it.';
