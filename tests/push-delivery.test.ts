@@ -120,7 +120,7 @@ describe('push delivery speed', () => {
 			timeout: 10_000,
 			contentEncoding: 'aes128gcm'
 		});
-		expect(push.PUSH_TTL_SECONDS).toBe(3600);
+		expect(push.PUSH_TTL_SECONDS).toBe(24 * 60 * 60);
 		expect(options.topic).toBeUndefined();
 	});
 

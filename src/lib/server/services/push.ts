@@ -372,10 +372,11 @@ function classifyError(err: unknown): PushErrorCode {
 }
 
 /**
- * How long the push service keeps an undelivered notification (seconds). 1 hour: if the phone is
- * offline for a while the notification is still delivered when it comes back (was 10 minutes).
+ * How long the push service keeps an undelivered notification (seconds). 24 hours: if the phone is
+ * offline for a while (overnight, no signal) the notification is still delivered when it comes
+ * back (was 1 hour, originally 10 minutes). Chat pushes are coalesced by their Topic header.
  */
-export const PUSH_TTL_SECONDS = 3600;
+export const PUSH_TTL_SECONDS = 86_400;
 /**
  * Web Push `Topic` for Chat doorbells: the push service replaces an older queued Chat
  * notification with the newest one instead of delivering a stale backlog one by one.
