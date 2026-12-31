@@ -412,7 +412,7 @@ Runs `fn` immediately, then every `intervalMs` **only while `document.visibility
 
 ### 6.4 API wrapper (`api.ts`)
 
-`fetch` with `credentials: 'same-origin'`, `Accept: application/json`, JSON encode/decode, 15 s default timeout via `AbortSignal.timeout` (60 s for uploads), maps error envelopes to a typed `ApiError { status, code, message, details?, retryAfter }` (`details` carries validation issues or endpoint-specific data like `duplicate_media.uploadedBy`), dispatches `am:unauthorized` on any `401` (the shell then calls `session.expire()`), and exposes `api.get/post/patch/del/upload`. Uploads are `fetch` + `FormData` with a spinner stage (no byte-level progress).
+`fetch` with `credentials: 'same-origin'`, `Accept: application/json`, JSON encode/decode, 15 s default timeout via `AbortSignal.timeout` (60 s for uploads), maps error envelopes to a typed `ApiError { status, code, message, details?, retryAfter }` (`details` carries validation issues or endpoint-specific data like `duplicate_media.uploadedBy`), dispatches `am:unauthorized` on any `401` (the shell then calls `session.expire()`), and exposes `api.get/post/patch/del/upload`. **`api.upload` uses XMLHttpRequest** (`uploadWithProgress`, 180 s timeout) so multipart uploads report byte-level progress via `xhr.upload.onprogress` as `{ loaded, total, percent }` (`api.upload(path, formData, { onProgress })`) while keeping the same `ApiError`/401/network handling as `apiFetch`. Every media upload surface shows a whole-percent indicator (`UploadProgressBar.svelte`, `data-upload-progress`): Send Picture/Draw/Voice (`data-upload-progress="picture-upload" | "voice-upload"` + `Uploading 42%…` button label), Trips (`trip-upload`), Chat attachments (per-bubble `data-chat-upload-progress` fed by `outbox.progress`), Spicy (`spicy-upload`), stickers (`sticker-upload`) and the Send queue (`Uploading 42%…` pill via `outbox.progress[id]`). `outbox.svelte.ts` keeps the reactive `progress` map (`setProgress/clearProgress`, cleared when the item settles).
 
 ---
 
@@ -428,18 +428,34 @@ Runs `fn` immediately, then every `intervalMs` **only while `document.visibility
 
 The helpers below live in `src/lib/client/images.ts` and are shared by the message composer (pictures) and Trips (trip photos); trip clustering lives in `src/lib/shared/trip-cluster.ts` and trip day grouping/ordering in `src/lib/shared/trip-order.ts`. The composer keeps its EXIF-first-then-device-location behaviour for messages; **Trips use only the file's own metadata** (`readTripImageMeta`: EXIF GPS + EXIF/file capture date; `readTripVideoMeta`: MP4/QuickTime `mvhd` recording date or file date, never `currentDeviceLocation` and never the upload time).
 
-**Trip videos (no server transcode, no ffmpeg):**
+**On-device video compression (all videos; 1080p/FHD box, no server transcode):** `client/video-compress.ts` (`prepareVideoForUpload`) + pure `shared/video-compress.ts` (`fitVideoBox`, `planVideoCompression`) run before **every** video upload — Send → Picture videos, Trips, Chat attachments and Spicy.
+```
+prepareVideoForUpload(file, { maxBytes, onProgress })
+  → probeVideo: <video> metadata → source width/height/duration (Infinity WebM duration resolved via seek)
+  → fitVideoBox(w, h): shortest side ≤ 1080 px, longest side ≤ 1920 px (1920×1080, 1440×1080, 1080×1920; never enlarged)
+  → planVideoCompression: target 3 Mbps at 1920×1080 scaled by pixel count (floor 150 kbps), ≤ 85% of the source
+    bitrate, and capped so 85% of maxBytes covers video + 96 kbps audio for the clip duration
+  → MediaRecorder (MP4/H.264+AAC when supported, else WebM VP9/VP8+Opus) records the video drawn frame-by-frame
+    onto a canvas + Web Audio audio track in real time; 2nd tighter pass if the output exceeds maxBytes
+  → createVideoPoster(compressed) captures the JPEG poster (≤ 1280 px) from the compressed result
+  → { blob, mime, fileName, width, height, durationSec, poster, compressed, originalBytes }
+  fallback: if MediaRecorder/canvas capture is unavailable, keep the original bytes + poster (Chat/Spicy throw
+  if that original is still > 60 MB); undecodable videos throw a user-facing error
+```
+- Applied limits/budgets: Send/Trips budget = `LIMITS.maxVideoUploadBytes` (90 MiB, fits under Cloudflare's 100 MB request cap); Chat/Spicy budget = `LIMITS.spicyMaxVideoBytes` (60 MiB output, encrypted in 4 MiB chunks); source files up to 90 MiB may be picked everywhere (Chat/Spicy accept up to 90 MiB before compression). `LIMITS.videoMaxShortEdge=1080`, `videoMaxLongEdge=1920`, `videoTargetBitrateBps=3_000_000`, `videoMinBitrateBps=150_000`, `videoAudioBitrateBps=96_000`.
+- **Trips pipeline:**
 ```
 <input type="file" accept="image/*,video/*" multiple>
   → isVideoFile(file) (MIME or .mp4/.m4v/.mov/.qt/.webm)
-  → readTripVideoMeta(file): parseMp4CreationTime reads moov/mvhd via File.slice (16 MB cap) → takenAt
-  → createVideoPoster(file): muted <video> (blob: URL) → loadeddata → seek ~5 % in → canvas (≤ 1280 px) → JPEG blob
-  → FormData { file: original video, poster: poster.jpg } → POST /api/v1/media
+  → readTripVideoMeta(file): parseMp4CreationTime reads moov/mvhd of the ORIGINAL via File.slice (16 MB cap) → takenAt
+  → prepareVideoForUpload(file, { maxBytes: maxVideoUploadBytes, onProgress }) → compressed video + poster
+  → FormData { file: compressed video, poster: poster.jpg, tripId } → POST /api/v1/media
   → POST /api/v1/trips/{id}/images { mediaId, takenAt }   (never a location)
 ```
-- Limits: `LIMITS.maxVideoUploadBytes` = 90 MiB (fits under Cloudflare's 100 MB request cap), poster ≤ 4 MB, `BODY_SIZE_LIMIT=100M` on adapter-node (installer/updater set it).
-- The server stores the video bytes untouched (`-full.mp4|mov|webm`) and a WebP poster (`-thumb.webp`); tiles, map-less wall, `Save video` and `<video poster>` all use the poster. `GET /api/v1/media/{id}` streams videos with `Range` support.
+  Trips show "Adding X of Y · Compressing video…" + a `trip-upload` percent bar (compress 0–99 %, then upload 0–100 %). Photo pipeline below is unchanged (trip photos are never compressed beyond the standard 2560 px master).
+- The server stores the uploaded (compressed) video bytes (`-full.mp4|mov|webm`) and a WebP poster (`-thumb.webp`); tiles, map-less wall, `Save video` and `<video poster>` all use the poster. `GET /api/v1/media/{id}` streams videos with `Range` support.
 - CSP includes `media-src 'self' blob:` (same-origin stream + the blob URL used for poster capture). No service-worker caching for `/api/*`, so videos are online-only like other media.
+- **Other video surfaces:** Send → Picture prepares the compressed blob before enabling "Send video" (overlay + `picture-compress` bar, `data-video-compress-hint` shows output dims/size from the original); Chat uses `prepareSpicyVideo` (compressed 1080p output, encrypted upload progress per bubble); Spicy uses `prepareSpicyVideo` (compressed ≤ 60 MB output, `spicy-upload` bar while compressing/uploading); `images.ts`'s `createVideoPoster` is now only the poster capture helper used by the compressor.
 
 ```
 <input type="file" accept="image/*">  or  <input type="file" accept="image/*" capture="environment">
@@ -470,7 +486,7 @@ The full visual system — **"Sticker & Ink"** (clean, minimalistic, cartoony, p
 - **Colour:** each person picks their own accent in Settings → Your color (defaults: owner sky, partner coral); it is applied inline where a person is shown (greeting name, status-card dot + map-pin tile, live-map pins/ground dots/accuracy circles/legend dots, message sender dots, **timeline upload-owner dots**, trip uploader dots, **like badges and like pills in that person's accent colour**, device icons). Semantic accents stay fixed: coral = notify / primary actions / your own active Favorite button, sky = kind tiles / info / sharing controls, butter (quiet / install / highlight), mint (positive / presence), cherry (danger / error); **ink text on every accent fill** (all pairs ≥ 4.5 : 1). Dark mode is a real theme with near-black sticker outlines and lighter accents.
 - **Type:** **Fredoka Variable** (self-hosted) for headings, buttons, pills, labels and eyebrows; system UI stack for body. 16 px base (no iOS focus zoom).
 - **Components:** `.card` / `.card-pop` / `.card-pop-sm`, `.btn` (primary/sky/butter/mint/danger/quiet; sm/lg/block; pressed physics), `.pill` tones, `.input`/`.textarea`, `Switch`, `KindTile`, `MessageListItem`, `MessageDetail` (includes the Saved location box + "Map ↗" link), `StatusCard` (the other person's card, both roles), `Composer`, `DrawingCanvas`, `MapView` (marker-only layers: You sky / the other person coral), `PhotoMap` (History thumbnail pins), `PushNotice`, `PushControls`, `Sheet`, `ToastHost`, floating `.nav-dock`.
-- **Feedback:** pressing Send shows a spinner in the button ("Uploading…", "Sending…"); success toasts appear top-centre; errors are inline cherry banners; destructive actions use `window.confirm` with an explicit sentence.
+- **Feedback:** pressing Send shows a spinner in the button plus whole-percent upload labels ("Uploading 42%…", "Sending…") and `UploadProgressBar` bars where there is room (Send Picture/Draw/Voice, Trips, Spicy, Chat composer/bubble, stickers, Send queue); video compression shows "Compressing video 45%…" (realtime 0–99 %) before the upload starts; success toasts appear top-centre; errors are inline cherry banners; destructive actions use `window.confirm` with an explicit sentence.
 - **Touch & safe areas:** ≥ 44×44 px targets, sticky/fixed chrome respects `env(safe-area-inset-*)`, `viewport-fit=cover`, no hover-only affordances.
 
 ### Accessibility checklist (WCAG 2.2 AA target)
