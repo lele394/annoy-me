@@ -371,6 +371,17 @@ function classifyError(err: unknown): PushErrorCode {
 	return 'network_error';
 }
 
+/**
+ * How long the push service keeps an undelivered notification (seconds). 1 hour: if the phone is
+ * offline for a while the notification is still delivered when it comes back (was 10 minutes).
+ */
+export const PUSH_TTL_SECONDS = 3600;
+/**
+ * Web Push `Topic` for Chat doorbells: the push service replaces an older queued Chat
+ * notification with the newest one instead of delivering a stale backlog one by one.
+ */
+export const CHAT_PUSH_TOPIC = 'chat';
+
 async function sendWebPush(sub: SubscriptionRow, hint: PushHint): Promise<void> {
 	// Defence in depth: even if a legacy/tampered row contains a foreign URL, never make an
 	// outbound request to anything but a known Web Push provider (SSRF guard).
@@ -382,7 +393,13 @@ async function sendWebPush(sub: SubscriptionRow, hint: PushHint): Promise<void> 
 		await sendNotification(
 			{ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
 			JSON.stringify(hint),
-			{ TTL: 600, urgency: 'high', timeout: 10_000, contentEncoding: 'aes128gcm' }
+			{
+				TTL: PUSH_TTL_SECONDS,
+				urgency: 'high',
+				timeout: 10_000,
+				contentEncoding: 'aes128gcm',
+				...(hint.type === 'chat' ? { topic: CHAT_PUSH_TOPIC } : {})
+			}
 		);
 	} catch (err) {
 		throw new PushSendError(classifyError(err), (err as Error).message || 'push failed');
@@ -440,8 +457,118 @@ function hintForJob(job: DueJobRow): PushHint {
 	);
 }
 
-/** Drain due push jobs. Safe to call repeatedly; returns number of jobs processed. */
-export async function processPushJobs(now = Date.now()): Promise<number> {
+const PUSH_JOB_BATCH = 20;
+/** Due jobs are sent concurrently (bounded) so one slow/unreachable device never delays others. */
+const PUSH_SEND_CONCURRENCY = 4;
+/** Coalesce bursts of enqueues into one drain pass a few milliseconds later. */
+const PUSH_KICK_DELAY_MS = 15;
+
+/** Process one due push job (send it, or cancel a Chat push if the recipient has Chat open). */
+async function processPushJob(job: DueJobRow): Promise<void> {
+	const sub: SubscriptionRow = {
+		id: job.subscription_id,
+		device_id: '',
+		user_id: '',
+		endpoint: job.endpoint,
+		p256dh: job.p256dh,
+		auth: job.auth,
+		failure_count: job.failure_count,
+		disabled_at: null
+	};
+	const hint = hintForJob(job);
+	if (hint.type === 'chat' && isChatPresenceActive(job.recipient_user_id)) {
+		// The recipient opened Chat after this job was queued — skip the notification.
+		db()
+			.prepare("UPDATE push_jobs SET status = 'cancelled', last_error = 'chat_active' WHERE id = ? AND status = 'pending'")
+			.run(job.job_id);
+		return;
+	}
+	try {
+		await sendWebPush(sub, hint);
+		const done = Date.now();
+		tx((database) => {
+			database
+				.prepare(
+					"UPDATE push_jobs SET status = 'sent', sent_at = ?, attempts = attempts + 1, last_error = NULL WHERE id = ?"
+				)
+				.run(done, job.job_id);
+			database
+				.prepare(
+					'UPDATE push_subscriptions SET last_success_at = ?, failure_count = 0 WHERE id = ?'
+				)
+				.run(done, job.subscription_id);
+		});
+	} catch (err) {
+		const code = err instanceof PushSendError ? err.code : 'network_error';
+		const done = Date.now();
+		tx((database) => {
+			if (code === 'gone') {
+				database
+					.prepare(
+						"UPDATE push_jobs SET status = 'failed', attempts = attempts + 1, last_error = 'gone' WHERE id = ?"
+					)
+					.run(job.job_id);
+				database
+					.prepare(
+						"UPDATE push_subscriptions SET disabled_at = ?, disabled_reason = 'gone', failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?"
+					)
+					.run(done, done, job.subscription_id);
+				database
+					.prepare(
+						"UPDATE push_jobs SET status = 'cancelled', last_error = 'subscription_disabled' WHERE subscription_id = ? AND status = 'pending'"
+					)
+					.run(job.subscription_id);
+				return;
+			}
+			if (code === 'unauthorized') {
+				database
+					.prepare(
+						"UPDATE push_jobs SET status = 'failed', attempts = attempts + 1, last_error = 'unauthorized' WHERE id = ?"
+					)
+					.run(job.job_id);
+				database
+					.prepare(
+						'UPDATE push_subscriptions SET failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?'
+					)
+					.run(done, job.subscription_id);
+				return;
+			}
+			const attempts = job.attempts + 1;
+			if (attempts >= MAX_ATTEMPTS) {
+				database
+					.prepare('UPDATE push_jobs SET status = ?, attempts = ?, last_error = ? WHERE id = ?')
+					.run('failed', attempts, code, job.job_id);
+			} else {
+				const delay = BACKOFF_MS[Math.min(attempts - 1, BACKOFF_MS.length - 1)];
+				database
+					.prepare(
+						"UPDATE push_jobs SET attempts = ?, next_attempt_at = ?, last_error = ? WHERE id = ?"
+					)
+					.run(attempts, done + delay, code, job.job_id);
+			}
+			database
+				.prepare(
+					'UPDATE push_subscriptions SET failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?'
+				)
+				.run(done, job.subscription_id);
+			if (job.failure_count + 1 >= MAX_FAILURES_BEFORE_DISABLE) {
+				database
+					.prepare(
+						"UPDATE push_subscriptions SET disabled_at = ?, disabled_reason = 'too_many_failures' WHERE id = ?"
+					)
+					.run(done, job.subscription_id);
+			}
+		});
+		logger.warn('push_job_failed', {
+			jobId: job.job_id,
+			messageSeq: job.message_seq,
+			code,
+			attempt: job.attempts + 1
+		});
+	}
+}
+
+async function runPushJobsBatch(now: number): Promise<number> {
 	if (!config.pushEnabled) return 0;
 	const due = db()
 		.prepare(
@@ -454,114 +581,88 @@ export async function processPushJobs(now = Date.now()): Promise<number> {
 			 LEFT JOIN users u ON u.id = m.sender_id
 			 JOIN push_subscriptions s ON s.id = j.subscription_id
 			 WHERE j.status = 'pending' AND j.next_attempt_at <= ?
-			 ORDER BY j.id ASC LIMIT 20`
+			 ORDER BY j.id ASC LIMIT ?`
 		)
-		.all(now) as unknown as DueJobRow[];
-
-	for (const job of due) {
-		const sub: SubscriptionRow = {
-			id: job.subscription_id,
-			device_id: '',
-			user_id: '',
-			endpoint: job.endpoint,
-			p256dh: job.p256dh,
-			auth: job.auth,
-			failure_count: job.failure_count,
-			disabled_at: null
-		};
-		const hint = hintForJob(job);
-		if (hint.type === 'chat' && isChatPresenceActive(job.recipient_user_id)) {
-			// The recipient opened Chat after this job was queued — skip the notification.
-			db()
-				.prepare("UPDATE push_jobs SET status = 'cancelled', last_error = 'chat_active' WHERE id = ? AND status = 'pending'")
-				.run(job.job_id);
-			continue;
+		.all(now, PUSH_JOB_BATCH) as unknown as DueJobRow[];
+	if (due.length === 0) return 0;
+	const queue = [...due];
+	const worker = async (): Promise<void> => {
+		for (;;) {
+			const job = queue.shift();
+			if (!job) return;
+			await processPushJob(job);
 		}
-		try {
-			await sendWebPush(sub, hint);
-			const done = Date.now();
-			tx((database) => {
-				database
-					.prepare(
-						"UPDATE push_jobs SET status = 'sent', sent_at = ?, attempts = attempts + 1, last_error = NULL WHERE id = ?"
-					)
-					.run(done, job.job_id);
-				database
-					.prepare(
-						'UPDATE push_subscriptions SET last_success_at = ?, failure_count = 0 WHERE id = ?'
-					)
-					.run(done, job.subscription_id);
-			});
-		} catch (err) {
-			const code = err instanceof PushSendError ? err.code : 'network_error';
-			const done = Date.now();
-			tx((database) => {
-				if (code === 'gone') {
-					database
-						.prepare(
-							"UPDATE push_jobs SET status = 'failed', attempts = attempts + 1, last_error = 'gone' WHERE id = ?"
-						)
-						.run(job.job_id);
-					database
-						.prepare(
-							"UPDATE push_subscriptions SET disabled_at = ?, disabled_reason = 'gone', failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?"
-						)
-						.run(done, done, job.subscription_id);
-					database
-						.prepare(
-							"UPDATE push_jobs SET status = 'cancelled', last_error = 'subscription_disabled' WHERE subscription_id = ? AND status = 'pending'"
-						)
-						.run(job.subscription_id);
-					return;
-				}
-				if (code === 'unauthorized') {
-					database
-						.prepare(
-							"UPDATE push_jobs SET status = 'failed', attempts = attempts + 1, last_error = 'unauthorized' WHERE id = ?"
-						)
-						.run(job.job_id);
-					database
-						.prepare(
-							'UPDATE push_subscriptions SET failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?'
-						)
-						.run(done, job.subscription_id);
-					return;
-				}
-				const attempts = job.attempts + 1;
-				if (attempts >= MAX_ATTEMPTS) {
-					database
-						.prepare('UPDATE push_jobs SET status = ?, attempts = ?, last_error = ? WHERE id = ?')
-						.run('failed', attempts, code, job.job_id);
-				} else {
-					const delay = BACKOFF_MS[Math.min(attempts - 1, BACKOFF_MS.length - 1)];
-					database
-						.prepare(
-							"UPDATE push_jobs SET attempts = ?, next_attempt_at = ?, last_error = ? WHERE id = ?"
-						)
-						.run(attempts, done + delay, code, job.job_id);
-				}
-				database
-					.prepare(
-						'UPDATE push_subscriptions SET failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?'
-					)
-					.run(done, job.subscription_id);
-				if (job.failure_count + 1 >= MAX_FAILURES_BEFORE_DISABLE) {
-					database
-						.prepare(
-							"UPDATE push_subscriptions SET disabled_at = ?, disabled_reason = 'too_many_failures' WHERE id = ?"
-						)
-						.run(done, job.subscription_id);
-				}
-			});
-			logger.warn('push_job_failed', {
-				jobId: job.job_id,
-				messageSeq: job.message_seq,
-				code,
-				attempt: job.attempts + 1
-			});
-		}
-	}
+	};
+	await Promise.all(
+		Array.from({ length: Math.min(PUSH_SEND_CONCURRENCY, queue.length) }, () => worker())
+	);
 	return due.length;
+}
+
+// Serialize every drain: overlapping ticks/kicks must never select the same pending job twice.
+let pushQueue: Promise<void> = Promise.resolve();
+
+/** Drain due push jobs. Safe to call repeatedly (calls are serialized); returns jobs processed. */
+export function processPushJobs(now = Date.now()): Promise<number> {
+	if (!config.pushEnabled) return Promise.resolve(0);
+	const run = pushQueue.then(() => runPushJobsBatch(now));
+	pushQueue = run.then(
+		() => undefined,
+		() => undefined
+	);
+	return run;
+}
+
+/**
+ * Drain every currently-due push job (batch after batch, serialized against other drains).
+ * Used by the worker timer and by the instant kick after a message/envelope is committed.
+ */
+export async function drainPushQueue(now = Date.now()): Promise<number> {
+	if (!config.pushEnabled) return 0;
+	let total = 0;
+	for (let round = 0; round < 25; round += 1) {
+		const processed = await processPushJobs(now);
+		total += processed;
+		if (processed < PUSH_JOB_BATCH) break;
+	}
+	return total;
+}
+
+let pushKickEnabled = false;
+let pushKickTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Enable immediate push draining. Called by the background worker at startup — unit tests call
+ * the services directly and keep jobs pending until they explicitly run `processPushJobs`.
+ */
+export function enablePushKick(): void {
+	pushKickEnabled = true;
+}
+
+/** Disable immediate draining and cancel a pending kick (tests / shutdown). */
+export function disablePushKick(): void {
+	pushKickEnabled = false;
+	if (pushKickTimer) {
+		clearTimeout(pushKickTimer);
+		pushKickTimer = null;
+	}
+}
+
+/**
+ * Wake the push worker right away after a job is committed, instead of waiting for the next
+ * safety-net timer tick. Bursts of enqueues coalesce into one drain a few milliseconds later. A
+ * no-op until the worker has enabled kicks (and while push is disabled / in unit tests).
+ */
+export function notifyPushQueued(): void {
+	if (!pushKickEnabled || !config.pushEnabled) return;
+	if (pushKickTimer) return;
+	pushKickTimer = setTimeout(() => {
+		pushKickTimer = null;
+		void drainPushQueue().catch((err) => {
+			logger.error('push_tick_failed', { error: (err as Error).message });
+		});
+	}, PUSH_KICK_DELAY_MS);
+	pushKickTimer.unref?.();
 }
 
 function subscriptionToTarget(row: SubscriptionRow) {

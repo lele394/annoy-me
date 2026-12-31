@@ -13,6 +13,8 @@
 		queueChatMessage,
 		withChatMessageLock
 	} from '#lib/client/chat-outbox.ts';
+	import { readLiveEvent } from '#lib/client/live-events.ts';
+	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 	import { online } from '#lib/client/online.svelte.ts';
 	import { outbox } from '#lib/client/outbox.svelte.ts';
 	import { formatBytes, formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
@@ -1818,9 +1820,12 @@
 					break;
 				}
 			}
-			if (!localMedia || !fullPlain) throw new Error('Missing attachment.');
-			await chatPutBlob(keys.full, fullPlain);
-			if (thumbPlain) await chatPutBlob(keys.thumb, thumbPlain);
+			// Text-only messages have no media blob — only voice/attachment sends need one.
+			if (voice || att) {
+				if (!localMedia || !fullPlain) throw new Error('Missing attachment.');
+				await chatPutBlob(keys.full, fullPlain);
+				if (thumbPlain) await chatPutBlob(keys.thumb, thumbPlain);
+			}
 
 			// 2) Save the message locally and queue it in the durable outbox. Online it flushes right
 			//    away (encrypt → upload ciphertext → relay); offline it waits as "queued" and sends
@@ -2938,6 +2943,12 @@
 		else if (data?.type === 'chat-received') void syncEnvelopes();
 	}
 
+	/** SSE doorbell: an envelope (message, reaction, edit, delete, receipt) was committed. */
+	function onLiveEvent(event: Event): void {
+		if (disposed || !spicy.chatReady) return;
+		if (readLiveEvent(event)?.type === 'chat') void syncEnvelopes();
+	}
+
 	function onVisibilityChange(): void {
 		if (document.visibilityState === 'visible') {
 			if (spicy.chatReady) {
@@ -3028,6 +3039,7 @@
 		window.addEventListener(CHAT_STATUS_EVENT, onChatStatusEvent);
 		window.addEventListener(CHAT_ACTION_FAILED_EVENT, onChatActionFailedEvent);
 		window.addEventListener('am:resumed', onResumed);
+		window.addEventListener(LIVE_EVENT_NAME, onLiveEvent);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage);
 		}
@@ -3097,6 +3109,7 @@
 		window.removeEventListener(CHAT_STATUS_EVENT, onChatStatusEvent);
 		window.removeEventListener(CHAT_ACTION_FAILED_EVENT, onChatActionFailedEvent);
 		window.removeEventListener('am:resumed', onResumed);
+		window.removeEventListener(LIVE_EVENT_NAME, onLiveEvent);
 		listEl?.removeEventListener('scroll', onScroll);
 		if ('serviceWorker' in navigator) {
 			navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage);

@@ -3,6 +3,8 @@
 	import { api, errorMessage } from '#lib/client/api.ts';
 	import { formatBytes, formatClock, dayLabel, formatDurationMs } from '#lib/client/format.ts';
 	import { isVideoFile } from '#lib/client/images.ts';
+	import { readLiveEvent } from '#lib/client/live-events.ts';
+	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { prepareSpicyImage, prepareSpicyVideo } from '#lib/client/spicy-images.ts';
 	import { spicy } from '#lib/client/spicy.svelte.ts';
@@ -177,6 +179,51 @@
 		} finally {
 			if (token === loadToken) itemsLoading = false;
 		}
+	}
+
+	/**
+	 * Content-free SSE doorbell: pull the newest page and prepend any new items (decrypting only
+	 * those) / refresh known items' like + rating fields, without resetting the whole list.
+	 */
+	async function refreshNewest(): Promise<void> {
+		if (disposed || adding || itemsLoading || !spicy.unlocked || addOpen) return;
+		const token = loadToken;
+		const filter = activeLikeFilter;
+		try {
+			const query = `limit=${LIMITS.spicyPageDefault}${filter ? `&likedBy=${filter}` : ''}`;
+			const res = await api.get<SpicyItemsResponse>(`/api/v1/spicy/items?${query}`);
+			if (disposed || token !== loadToken) return;
+			const known = new Set(items.map((item) => item.id));
+			const fresh = res.items.filter((item) => !known.has(item.id));
+			const byId = new Map(res.items.map((item) => [item.id, item]));
+			let changed = false;
+			const merged = items.map((item) => {
+				const next = byId.get(item.id);
+				if (!next) return item;
+				if (JSON.stringify(next) === JSON.stringify(item)) return item;
+				changed = true;
+				return next;
+			});
+			if (fresh.length > 0) {
+				items = [...fresh, ...merged];
+				itemsLoaded = true;
+				void decodeItems(fresh, token);
+			} else if (changed) {
+				items = merged;
+			}
+			if (detail) {
+				const freshDetail = byId.get(detail.id);
+				if (freshDetail && JSON.stringify(freshDetail) !== JSON.stringify(detail)) detail = freshDetail;
+			}
+		} catch {
+			// transient — the next doorbell or full reload retries
+		}
+	}
+
+	/** Content-free SSE doorbell: new Spicy content/note was committed by the other person. */
+	function onLiveEvent(event: Event): void {
+		if (disposed || readLiveEvent(event)?.type !== 'spicy') return;
+		void refreshNewest();
 	}
 
 	/** Toggle one of the timeline's like filters ("Liked by you" / "Liked by <name>"). */
@@ -766,12 +813,14 @@
 	let ticker: number | undefined;
 
 	onMount(() => {
+		window.addEventListener(LIVE_EVENT_NAME, onLiveEvent);
 		void loadItems(true);
 		ticker = window.setInterval(() => (nowMs = Date.now()), 60_000);
 	});
 
 	onDestroy(() => {
 		disposed = true;
+		window.removeEventListener(LIVE_EVENT_NAME, onLiveEvent);
 		tooBig.reset();
 		if (ticker) clearInterval(ticker);
 		for (const url of objectUrls) {

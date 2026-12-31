@@ -2,6 +2,8 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api.ts';
 	import { dayLabel, formatClock } from '#lib/client/format.ts';
+	import { readLiveEvent } from '#lib/client/live-events.ts';
+	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { spicy } from '#lib/client/spicy.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -170,13 +172,21 @@
 
 	let ticker: number | undefined;
 
+	/** Content-free SSE doorbell: new Spicy content/note was committed by the other person. */
+	function onLiveEvent(event: Event): void {
+		if (disposed || saving || deletingId) return;
+		if (readLiveEvent(event)?.type === 'spicy') void loadNotes();
+	}
+
 	onMount(() => {
+		window.addEventListener(LIVE_EVENT_NAME, onLiveEvent);
 		void loadNotes();
 		ticker = window.setInterval(() => (nowMs = Date.now()), 60_000);
 	});
 
 	onDestroy(() => {
 		disposed = true;
+		window.removeEventListener(LIVE_EVENT_NAME, onLiveEvent);
 		if (ticker) clearInterval(ticker);
 		notes = [];
 		texts = {};

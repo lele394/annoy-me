@@ -14,7 +14,8 @@ import type {
 } from '#lib/shared/types.ts';
 import type { AuthContext } from './auth.ts';
 import { deleteMediaIfUnreferenced, getMediaRow, mediaApiFromRow } from './media.ts';
-import { enqueuePushJobs } from './push.ts';
+import { publishLiveEvent } from './live-events.ts';
+import { enqueuePushJobs, notifyPushQueued } from './push.ts';
 
 const DRAWING_ENABLED = true;
 
@@ -389,6 +390,10 @@ export function createMessage(auth: AuthContext, input: CreateMessageInput): Cre
 			pruneOldInteractions(database);
 			return newSeq;
 		});
+		// Committed: wake the push worker immediately (no waiting for the timer tick) and tell
+		// every other open app (both people, other devices) to refresh its thread now.
+		notifyPushQueued();
+		publishLiveEvent({ v: 1, type: 'message', seq }, { sourceDeviceId: auth.device.id });
 		const row = getMessageRow(seq);
 		if (!row) throw new ApiError(500, 'internal_error', 'Message was not stored');
 		return { message: rowToMessage(row, auth.user.role), replayed: false };

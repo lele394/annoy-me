@@ -14,6 +14,7 @@
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import { chatUnread, startChatUnreadWatcher } from '#lib/client/chat-unread.svelte.ts';
+	import { dispatchLiveEvent, startLiveEvents } from '#lib/client/live-events.ts';
 	import { update } from '#lib/client/update.svelte.ts';
 	import { syncPush } from '#lib/client/push.ts';
 	import { APP_BUILD } from '#lib/shared/version.ts';
@@ -28,6 +29,18 @@
 	// Delayed UI connectivity: avoids flashing offline banners during startup/transient blips.
 	let showOffline = $derived(online.uiOffline || session.uiOffline);
 	let booting = $state(false);
+	/** Live doorbell SSE stream (`GET /api/v1/events`); open while signed in, closed on sign-out. */
+	let liveStop: (() => void) | null = null;
+
+	function ensureLiveEvents(): void {
+		if (liveStop || typeof EventSource === 'undefined') return;
+		liveStop = startLiveEvents();
+	}
+
+	function stopLiveEvents(): void {
+		liveStop?.();
+		liveStop = null;
+	}
 
 	// ---- Spicy auto-lock: a grace period instead of locking the instant the app is hidden (the
 	// camera picker leaves the app briefly!) or you hop to another tab. Chat is NOT auto-locked:
@@ -112,6 +125,8 @@
 			.loadMeta()
 			.catch(() => {})
 			.finally(() => void chatUnread.refresh());
+		// Content-free SSE doorbell: refreshes Home/Chat/History/Spicy the moment something changes.
+		ensureLiveEvents();
 		// Both people receive push notifications now (partner → owner's devices, owner → partner's),
 		// so both re-register their subscription on every launch.
 		if (!offline && me.config.pushEnabled && me.config.vapidPublicKey) {
@@ -156,11 +171,21 @@
 
 	onMount(() => {
 		const handleServiceWorkerMessage = (event: MessageEvent) => {
-			const data = event.data as { type?: string } | null;
+			const data = event.data as { type?: string; seq?: number | null } | null;
 			if (!data) return;
 			if (data.type === 'location-request') telemetry.refreshNow();
 			if (data.type === 'open-spicy') void goto('/spicy');
 			if (data.type === 'open-chat') void goto('/chat');
+			// A Web Push arrived: translate it into the same content-free live hint the SSE stream
+			// sends, so open pages that do not listen to the service worker refresh immediately too.
+			if (data.type === 'push-received') {
+				dispatchLiveEvent({
+					v: 1,
+					type: 'message',
+					...(typeof data.seq === 'number' ? { seq: data.seq } : {})
+				});
+			}
+			if (data.type === 'spicy-received') dispatchLiveEvent({ v: 1, type: 'spicy' });
 		};
 		// Any 401 while signed in (device removed, install reset, session revoked on the server) ends
 		// this session locally and sends the device to /join (which offers first-account setup on a
@@ -201,6 +226,7 @@
 		buildPoller.start();
 		return () => {
 			stopChatUnread();
+			stopLiveEvents();
 			buildPoller.stop();
 			clearAwayTimer();
 			document.removeEventListener('visibilitychange', handleVisibility);
@@ -271,6 +297,7 @@
 			clearAwayTimer();
 			spicy.resetState();
 			chatUnread.reset();
+			stopLiveEvents();
 		}
 	});
 </script>

@@ -3,10 +3,12 @@ import { db } from './db';
 import { cleanupChatRelay } from './services/chat';
 import { cleanupExpiredMediaCache, cleanupOrphanMedia } from './services/media';
 import { pruneOldInteractions } from './services/messages';
-import { processPushJobs } from './services/push';
+import { drainPushQueue, enablePushKick } from './services/push';
 import { purgeLocationRetention } from './services/telemetry';
 
-const FIVE_SECONDS = 5_000;
+// New jobs are drained immediately via `notifyPushQueued()`; this timer is only the safety net
+// for retries (backoff) and anything missed.
+const TWO_SECONDS = 2_000;
 const ONE_HOUR = 60 * 60 * 1000;
 const ONE_DAY = 24 * ONE_HOUR;
 
@@ -14,7 +16,7 @@ let started = false;
 
 async function pushTick(): Promise<void> {
 	try {
-		await processPushJobs();
+		await drainPushQueue();
 	} catch (err) {
 		logger.error('push_tick_failed', { error: (err as Error).message });
 	}
@@ -67,7 +69,8 @@ async function maintenanceTick(): Promise<void> {
 export function startJobs(): void {
 	if (started) return;
 	started = true;
-	const pushTimer = setInterval(() => void pushTick(), FIVE_SECONDS);
+	enablePushKick();
+	const pushTimer = setInterval(() => void pushTick(), TWO_SECONDS);
 	const maintenanceTimer = setInterval(() => void maintenanceTick(), ONE_HOUR);
 	pushTimer.unref?.();
 	maintenanceTimer.unref?.();

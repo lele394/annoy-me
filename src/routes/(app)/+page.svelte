@@ -10,7 +10,9 @@
 	import { online } from '#lib/client/online.svelte.ts';
 	import { freshInvites, inviteUrlForClient } from '#lib/client/invites.svelte.ts';
 	import { install } from '#lib/client/install.svelte.ts';
+	import { readLiveEvent } from '#lib/client/live-events.ts';
 	import { isIOS, isStandalone } from '#lib/client/push.ts';
+	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -647,7 +649,6 @@
 		const onServiceWorkerMessage = (event: MessageEvent) => {
 			const data = event.data as { type?: string; seq?: number | null } | null;
 			if (!data) return;
-			if (data.type === 'push-received') void sync();
 			if (data.type === 'open-message' && typeof data.seq === 'number') void openBySeq(data.seq);
 		};
 		const onResumed = () => {
@@ -656,8 +657,13 @@
 			void refreshStatus();
 			void refreshLatestMedia();
 		};
+		// Content-free live doorbell (SSE) / translated push hint: a new message was committed.
+		const onLive = (event: Event) => {
+			if (readLiveEvent(event)?.type === 'message') void sync();
+		};
 		navigator.serviceWorker?.addEventListener('message', onServiceWorkerMessage);
 		window.addEventListener('am:resumed', onResumed);
+		window.addEventListener(LIVE_EVENT_NAME, onLive);
 
 		const poller = createVisiblePoller(() => {
 			void sync();
@@ -682,6 +688,7 @@
 			clearInterval(ticker);
 			navigator.serviceWorker?.removeEventListener('message', onServiceWorkerMessage);
 			window.removeEventListener('am:resumed', onResumed);
+			window.removeEventListener(LIVE_EVENT_NAME, onLive);
 		};
 	});
 

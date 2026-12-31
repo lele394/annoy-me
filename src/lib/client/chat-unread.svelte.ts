@@ -11,7 +11,9 @@
 
 import { api } from './api.ts';
 import { chatAllMessages } from './idb.ts';
+import { readLiveEvent } from './live-events.ts';
 import { online } from './online.svelte.ts';
+import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 import { createVisiblePoller } from './poller.ts';
 import { session } from './session.svelte.ts';
 import { spicy } from './spicy.svelte.ts';
@@ -100,11 +102,16 @@ export function startChatUnreadWatcher(): () => void {
 		const type = (event.data as { type?: string } | null)?.type;
 		if (type === 'chat-received' || type === 'open-chat') refresh();
 	};
+	// Content-free SSE doorbell: a Chat envelope was committed somewhere → refresh right away.
+	const onLive = (event: Event): void => {
+		if (readLiveEvent(event)?.type === 'chat') refresh();
+	};
 	const poller = createVisiblePoller(refresh, UNREAD_POLL_MS);
 	document.addEventListener('visibilitychange', refresh);
 	window.addEventListener('am:resumed', refresh);
 	window.addEventListener('am:reconnected', refresh);
 	window.addEventListener('online', refresh);
+	window.addEventListener(LIVE_EVENT_NAME, onLive);
 	navigator.serviceWorker?.addEventListener('message', onServiceWorkerMessage);
 	poller.start();
 	refresh();
@@ -115,6 +122,7 @@ export function startChatUnreadWatcher(): () => void {
 		window.removeEventListener('am:resumed', refresh);
 		window.removeEventListener('am:reconnected', refresh);
 		window.removeEventListener('online', refresh);
+		window.removeEventListener(LIVE_EVENT_NAME, onLive);
 		navigator.serviceWorker?.removeEventListener('message', onServiceWorkerMessage);
 	};
 }

@@ -9,6 +9,8 @@
 	import { cacheHistoryPhotos } from '#lib/client/offline-cache.ts';
 	import { online } from '#lib/client/online.svelte.ts';
 	import { formatClock, formatCoords, formatDurationMs, timeAgo } from '#lib/client/format.ts';
+	import { readLiveEvent } from '#lib/client/live-events.ts';
+	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { waitForSheetHistory } from '#lib/client/sheet-history.ts';
@@ -951,7 +953,11 @@
 			if (view === 'trips') void loadTrips(false);
 			if (view === 'map') void ensureMapPhotos();
 		};
+		const onLive = (event: Event) => {
+			if (readLiveEvent(event)?.type === 'message') void sync();
+		};
 		window.addEventListener('am:resumed', onResumed);
+		window.addEventListener(LIVE_EVENT_NAME, onLive);
 		window.addEventListener('scroll', onTimelineScroll, { passive: true });
 		lastScrollY = window.scrollY;
 		const poller = createVisiblePoller(() => {
@@ -970,6 +976,7 @@
 			clearInterval(ticker);
 			if (rafId) cancelAnimationFrame(rafId);
 			window.removeEventListener('am:resumed', onResumed);
+			window.removeEventListener(LIVE_EVENT_NAME, onLive);
 			window.removeEventListener('scroll', onTimelineScroll);
 		};
 	});

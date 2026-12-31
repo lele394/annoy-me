@@ -9,7 +9,8 @@ import { CHAT_BLOB_ID_RE, CHAT_ENVELOPE_ID_RE } from '#lib/shared/chat.ts';
 import type { ChatEnvelope, ChatEnvelopeListResponse } from '#lib/shared/types.ts';
 import { SPICY_MIN_CIPHER_BYTES, isValidBase64Within } from '#lib/shared/spicy-crypto.ts';
 import type { AuthContext } from './auth.ts';
-import { enqueueChatPush } from './push.ts';
+import { publishLiveEvent } from './live-events.ts';
+import { enqueueChatPush, notifyPushQueued } from './push.ts';
 
 // Chat is end-to-end encrypted and its history lives on the devices (IndexedDB). The server is
 // only a short-lived encrypted relay: opaque envelopes + opaque encrypted media blobs are kept
@@ -313,6 +314,10 @@ export async function createChatEnvelope(
 		throw err;
 	}
 
+	// Committed: drain any Chat preview push right away and wake other open apps (the recipient's
+	// devices and the sender's other devices) so they fetch + decrypt + ack the envelope now.
+	notifyPushQueued();
+	publishLiveEvent({ v: 1, type: 'chat' }, { sourceDeviceId: auth.device.id });
 	await sweepDeliveredEnvelopes();
 	return { id, createdAt: iso(now), replayed: false };
 }

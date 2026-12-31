@@ -24,7 +24,8 @@ import type {
 	SpicyNote
 } from '#lib/shared/types.ts';
 import type { AuthContext } from './auth';
-import { enqueueSpicyPush } from './push';
+import { publishLiveEvent } from './live-events';
+import { enqueueSpicyPush, notifyPushQueued } from './push';
 
 // The server treats everything here as opaque ciphertext (photos, videos, posters, metadata and
 // notes). It never sniffs, decodes, normalises or logs Spicy content. The server cannot tell a
@@ -284,6 +285,8 @@ export async function createSpicyItem(
 		await removeItemFiles(id);
 		throw err;
 	}
+	notifyPushQueued();
+	publishLiveEvent({ v: 1, type: 'spicy' }, { sourceDeviceId: auth.device.id });
 	const row = db().prepare(`${SELECT_ITEM} WHERE i.id = ?`).get(id) as SpicyItemRow | undefined;
 	if (!row) throw new ApiError(500, 'internal_error', 'Could not save the Spicy item.');
 	return itemRowToApi(row, auth.user.role);
@@ -486,6 +489,8 @@ export function createSpicyNote(auth: AuthContext, body: string): SpicyNote {
 			.run(id, auth.user.id, body, now, now);
 		enqueueSpicyPush(database, { senderId: auth.user.id, senderName: auth.user.displayName }, now);
 	});
+	notifyPushQueued();
+	publishLiveEvent({ v: 1, type: 'spicy' }, { sourceDeviceId: auth.device.id });
 	const row = db().prepare(`${SELECT_NOTE} WHERE n.id = ?`).get(id) as SpicyNoteRow | undefined;
 	if (!row) throw new ApiError(500, 'internal_error', 'Could not save the Spicy note.');
 	return noteRowToApi(row);
