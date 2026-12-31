@@ -44,7 +44,7 @@ flowchart LR
 **Key properties**
 
 - **No inbound connection to either phone.** Both clients only open outbound HTTPS requests. No IP discovery, no dynamic DNS, no public ports on phones, no NAT traversal.
-- **No long-lived requests.** Everything is a short request/response. No WebSockets, no SSE, no long polling, so Cloudflare's proxy read timeout (which produces 524s) never matters. The only persistent connection anywhere is optional and lives between the self-hosted ntfy server and the ntfy Android app (future).
+- **Short requests, plus two content-free SSE streams.** Everything is request/response except Chat typing (`GET /api/v1/chat/typing`) and the live doorbell (`GET /api/v1/events`, v0.3.11): both are Server-Sent Events with a 10 s comment heartbeat that stay under Cloudflare's proxy idle timeout, reconnect automatically, and carry no stored message content (typing = opaque ciphertext; doorbell = a bare `message`/`chat`/`spicy` hint). No WebSockets, no long polling; a dropped stream just falls back to the pollers. The only other persistent connection is optional and lives between the self-hosted ntfy server and the ntfy Android app (future).
 - **Push is a doorbell.** The push services (Apple/Google, chosen by the browser) only ever carry an encrypted hint. Content is fetched from the Node server with the session cookie.
 - **One origin.** `https://annoy.example.com` serves the PWA and `/api/v1`. Optional ntfy uses a separate hostname (`push.example.com`) so its timeouts/streaming settings never touch the app.
 
@@ -244,7 +244,7 @@ Chosen in [ADR-0002](./adr/0002-node-sveltekit-sqlite-stack.md). Majors as of De
 | Deploy | `adapter-node` build (`node build`) as a systemd unit or Docker container behind Cloudflare Tunnel or Nginx/Caddy | Single small process |
 | Config | Env vars read in `src/lib/server/config.ts` (simple `.env` loader; existing env wins; media knobs `MEDIA_DERIVATIVE_MAX_EDGE` 1200, `MEDIA_CACHE_HITS_PER_DAY` 2, `MEDIA_CACHE_TTL_DAYS` 5); SvelteKit options in `vite.config.ts`; `#lib/*` subpath imports with explicit `.ts` for server/shared modules | SvelteKit 3 conventions (verified against installed 3.7.0) |
 
-**Deliberately not used:** FastAPI/Python (superseded), separate Express/Fastify server, WebSockets/SSE, Redis/queue service, Postgres, ORM (raw SQL + small repo modules are clearer at this size), `vite-plugin-pwa`/Workbox (optional; the hand-written worker is ~100 lines and we need custom push behaviour), CSS frameworks with runtime JS, icon fonts, Google Fonts, analytics.
+**Deliberately not used:** FastAPI/Python (superseded), separate Express/Fastify server, WebSockets (two SSE streams cover typing + live doorbells), Redis/queue service, Postgres, ORM (raw SQL + small repo modules are clearer at this size), `vite-plugin-pwa`/Workbox (optional; the hand-written worker is ~100 lines and we need custom push behaviour), CSS frameworks with runtime JS, icon fonts, Google Fonts, analytics.
 
 ## 5. Repository layout (planned)
 

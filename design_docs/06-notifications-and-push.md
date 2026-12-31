@@ -103,19 +103,27 @@ The service worker shows it and posts `{ type: "location-request" }` to open win
 await webpush.sendNotification(
   { endpoint, keys: { p256dh, auth } },
   JSON.stringify(payload),
-  { TTL: 600, urgency: 'high', timeout: 10000, contentEncoding: 'aes128gcm' }
+  {
+    TTL: 3600, // 1 hour
+    urgency: 'high',
+    timeout: 10000,
+    contentEncoding: 'aes128gcm',
+    ...(payload.type === 'chat' ? { topic: 'chat' } : {})
+  }
 );
 ```
-- `TTL: 600` — a hint older than 10 minutes is useless (the message is in the DB anyway).
+- `TTL: 3600` (`PUSH_TTL_SECONDS`, was 600) — if the phone is offline for a while the notification is still delivered when it comes back; 1 hour keeps stale hints bounded.
 - `urgency: 'high'` — only for user-visible message notifications (the only kind we send), per the Android guidance discussed in the chat.
 - `timeout: 10000` — never let a slow push service pin a worker tick.
-- The worker sends one job at a time per subscription (simple sequential loop); volume is tiny.
+- `topic: 'chat'` (`CHAT_PUSH_TOPIC`) for Chat doorbells only: the push service replaces an older still-queued Chat notification with the newest one instead of delivering a stale backlog one by one when the device reconnects. Message/Spicy pushes keep their per-item tags (no topic coalescing).
+- Due jobs within one batch are sent with bounded concurrency (**4** at a time) so one slow/unreachable device never delays the other devices' notifications.
 
 ### 2.5 Job queue & retries
 
 - On message insert (same transaction): for each non-disabled subscription **of the recipient** (the other user), `INSERT OR IGNORE INTO push_jobs (message_seq, subscription_id, provider, status, next_attempt_at) VALUES (?, ?, 'webpush', 'pending', now)`. Silent messages and messages whose recipient has no subscriptions create no jobs.
-- Worker (`services/push/worker.ts`) runs on an interval of **5 s** (and once at boot):
-  1. Claim due jobs: `UPDATE push_jobs SET status='pending' …` or simply `SELECT … WHERE status='pending' AND next_attempt_at <= now ORDER BY id LIMIT 20` and process sequentially (single Node process, no concurrent workers).
+- **Instant kick:** right after the transaction commits, the service calls `notifyPushQueued()` (`messages.createMessage`, `chat.createChatEnvelope`, `spicy.createSpicyItem`/`createSpicyNote`). Bursts coalesce for ~15 ms, then `drainPushQueue()` runs immediately — no waiting for a timer tick. `notifyPushQueued()` is a no-op until the background worker calls `enablePushKick()` in `startJobs()` (so unit tests calling services directly keep jobs pending until they run `processPushJobs`).
+- **Worker (`services/push.ts` + `jobs.ts`):** the timer is a **2 s safety net** (for backoff retries / anything missed) and runs once at boot. `drainPushQueue()` calls `processPushJobs()` in batches until fewer than 20 jobs are due; `processPushJobs` serializes every call through an in-process promise chain, so overlapping ticks/kicks can never SELECT the same pending job twice. Inside a batch, up to **4** due jobs are processed concurrently (one slow endpoint does not block the rest).
+  1. Due jobs: `SELECT … WHERE status='pending' AND next_attempt_at <= now ORDER BY id LIMIT 20`.
   2. For each: load subscription; if disabled → `cancelled`. Send via provider.
   3. On success → `status='sent', sent_at=now`; subscription `last_success_at=now, failure_count=0`.
   4. On `404`/`410` → job `failed` (`last_error='gone'`); subscription `disabled_at=now, disabled_reason='gone'`; future pending jobs for it become `cancelled` on next tick.
@@ -315,6 +323,10 @@ That is at most a few small requests per minute **only while a screen is on**, z
 - **Server (`push.ts` / `chat.ts`):** `enqueueChatPush` (inside envelope transaction) creates `push_jobs` rows (`message_seq = NULL`, `hint_json = {v:1,type:'chat',title:senderName,previews:[preview],tag:'chat',url:'/chat'}`) for the recipient's enabled subscriptions **only if** push is enabled and the recipient has no active Chat presence (in-memory per-device presence, 8 s ping, 20 s TTL; expired/missed pings count as away). `processPushJobs` re-checks presence before sending and cancels with `last_error='chat_active'` if the recipient opened Chat. `cancelPendingChatPushesForUser` cancels pending Chat jobs when a recipient's Chat tab becomes active (`POST /api/v1/chat/presence {active:true}`), returning `{active,cancelled}`. Chat push is enabled for all chat message envelopes from v0.2.21 (derived key available whenever Chat is ready). No server-side plaintext is ever available.
 - **Service worker (`service-worker.ts`):** `type:'chat'` pushes are serialized through a promise queue. `showChatNotification` loads the raw key from IDB `annoy-me-notify`, decrypts each base64 `[12-byte IV][ciphertext+tag]` preview locally (fallback line `New message` if key missing/wrong), reads the existing notification with `getNotifications({ tag: hint.tag || 'chat' })` (empty when dismissed/deleted → starts fresh), merges via `mergeChatNotificationBody(existingBody, lines, 12)` keeping the newest 12 lines, and calls `showNotification(title, { body, tag:'chat', renotify:true, icon, badge, data:{url:'/chat',kind:'chat'}, timestamp })` — so new messages append on new lines and replace the same notification; `renotify:true` re-alerts. Tapping opens/focuses `/chat` (`open-chat` message). The SW also posts `{type:'chat-received'}` to open pages, which triggers an immediate Chat sync.
 - **Presence / suppression:** Chat page sends presence heartbeat every 8 s while mounted, unlocked/ready and visible; `active:false` on visibility hidden, pagehide, unmount/lock. Presence is per device; any active device suppresses pushes for that user. While Chat is open+visible, queued Chat pushes are cancelled and the Chat notification is dismissed on open/unlock. Being on another page of the app (Home/Send/History/Spicy/Settings) or having Chat locked still notifies.
+
+### Live in-app doorbell (SSE, v0.3.11)
+
+While the app is open, pushes are not the only (or fastest) wake-up path: `GET /api/v1/events` is a content-free Server-Sent Events stream per signed-in device (`services/live-events.ts` in-memory pub/sub, same single-process model as Chat typing/presence; 10 s `: ping` heartbeat, `retry: 3000`, `x-accel-buffering: no`). Committing a Send message (`type:'message'`, with `seq`), a Chat envelope (`type:'chat'` — messages, reactions, edits, deletes, delivered/read receipts) or a new Spicy item/note (`type:'spicy'`) publishes a tiny hint to every connected device of both people **except the source device**; no content, ids or names are sent. The layout holds one `EventSource` while signed in (`client/live-events.ts`) and dispatches `am:live` CustomEvents: ChatPanel calls `syncEnvelopes()` immediately, the dock unread watcher refreshes, Home/History sync on `message`, and SpicyTimeline/SpicyNotes refresh on `spicy`. On reconnect it dispatches all three hints once; the service worker's `push-received` / `spicy-received` messages are translated into the same hints by the layout. Existing 2.5 s / 10 s / 30 s pollers stay as fallback.
 
 ### Limits / notes
 

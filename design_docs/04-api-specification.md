@@ -724,6 +724,10 @@ triggers: app mount, visibilitychange→visible, window online, SW postMessage({
 - **`POST /api/v1/chat/envelopes/ack`** — body `{ ids: string[] }` (1–200 valid envelope ids) → `{ acked }`; records this device's receipt and deletes envelopes (plus unreferenced blobs) once every active device of both people has a receipt.
 - **`POST /api/v1/chat/presence`** — body `{ active: boolean }` (rate limit `chat:presence:<user>` 7200/h/user); sets this device's ephemeral Chat-open presence (20 s TTL, in-memory), cancels pending Chat push jobs for the user when `active: true`; returns `{ active, cancelled }`.
 
+### Live doorbell stream (SSE)
+
+- **`GET /api/v1/events`** (signed-in, `text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-store, no-transform`, `X-Accel-Buffering: no`) — content-free live hint stream for the calling device (v0.3.11). Default `message` events carry `data: {"v":1,"type":"message","seq":n}`, `{"v":1,"type":"chat"}` or `{"v":1,"type":"spicy"}` when a Send message, Chat envelope or new Spicy item/note is committed by the other person or by another device of the same person; the device that made the change never receives its own echo. Nothing is replayed and nothing is stored (in-memory listeners; single-process like Chat typing/presence); a `retry: 3000` line + 10 s `: ping` comment heartbeat keep proxies from closing the idle stream, and clients refresh on reconnect. Events never contain message text, media, ciphertext, ids or names — clients still fetch/decrypt/ack through the normal endpoints. Invalid event shapes are dropped. The existing `GET/POST /api/v1/chat/typing` SSE stream is unchanged.
+
 ### Notifications / health / versions
 
 - No new push subscription endpoint; existing `/api/v1/push/*` and `/api/v1/health`, `/api/v1/version` unchanged. `/api/v1/health` still reports build info used by the update banner.
