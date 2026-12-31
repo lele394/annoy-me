@@ -196,13 +196,15 @@ class StickerStore {
 	}
 
 	/** Upload a cropped/compressed sticker; cache the server's normalised WebP copy and re-sort. */
-	async addSticker(blob: Blob): Promise<Sticker> {
+	async addSticker(blob: Blob, onProgress?: (percent: number) => void): Promise<Sticker> {
 		const role = this.role;
 		if (!role) throw new Error('Stickers are not ready yet.');
 		const form = new FormData();
 		const ext = blob.type === 'image/png' ? 'png' : blob.type === 'image/jpeg' ? 'jpg' : 'webp';
 		form.append('file', blob, `sticker.${ext}`);
-		const res = await api.upload<StickerResponse>('/api/v1/stickers', form);
+		const res = await api.upload<StickerResponse>('/api/v1/stickers', form, {
+			onProgress: onProgress ? ({ percent }) => onProgress(percent) : undefined
+		});
 		const sticker = res.sticker;
 		if (this.role !== role) return sticker;
 		let serverBlob: Blob;

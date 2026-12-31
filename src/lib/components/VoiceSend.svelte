@@ -17,8 +17,11 @@
 	import { newUuid } from '#lib/client/uuid.ts';
 	import Icon from './Icon.svelte';
 	import SendSuccess from './SendSuccess.svelte';
+	import UploadProgressBar from './UploadProgressBar.svelte';
 
 	let stage = $state<'idle' | 'uploading' | 'sending'>('idle');
+	/** 0–100 while the voice recording is uploading (null otherwise). */
+	let uploadPercent = $state<number | null>(null);
 	let error = $state<string | null>(null);
 	let pendingClientId = $state<string | null>(null);
 	let uploadedMediaId = $state<string | null>(null);
@@ -57,19 +60,14 @@
 			voiceDurationMs > 0 &&
 			voiceDurationMs <= LIMITS.maxVoiceDurationMs
 	);
-	let sendLabel = $derived(
-		stage === 'uploading'
-			? offline
-				? 'Queueing…'
-				: 'Uploading…'
-			: stage === 'sending'
-				? offline
-					? 'Queueing…'
-					: 'Sending…'
-				: offline
-					? 'Queue voice message'
-					: 'Send voice message'
-	);
+	let sendLabel = $derived.by(() => {
+		if (stage === 'uploading') {
+			if (offline) return 'Queueing…';
+			return uploadPercent !== null ? `Uploading ${uploadPercent}%…` : 'Uploading…';
+		}
+		if (stage === 'sending') return offline ? 'Queueing…' : 'Sending…';
+		return offline ? 'Queue voice message' : 'Send voice message';
+	});
 
 	function pickVoiceMime(): string | undefined {
 		if (typeof MediaRecorder === 'undefined') return undefined;
@@ -311,7 +309,13 @@
 				form.append('durationMs', String(durationMs));
 				const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
 				form.append('file', new File([blob], `voice.${ext}`, { type: blob.type || 'audio/webm' }));
-				const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
+				uploadPercent = null;
+				const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form, {
+					onProgress: ({ percent }) => {
+						uploadPercent = percent;
+					}
+				});
+				uploadPercent = null;
 				uploadedMediaId = uploaded.media.id;
 			}
 			stage = 'sending';
@@ -352,6 +356,7 @@
 		voiceError = null;
 		pendingClientId = null;
 		uploadedMediaId = null;
+		uploadPercent = null;
 	}
 </script>
 
@@ -423,6 +428,15 @@
 		</p>
 	{/if}
 
+	{#if stage === 'uploading' && uploadPercent !== null && !offline}
+		<UploadProgressBar
+			percent={uploadPercent}
+			label="Uploading voice message"
+			tone="bg-[var(--butter)]"
+			testid="voice-upload"
+			class="mt-4"
+		/>
+	{/if}
 	<button
 		type="button"
 		class="btn btn-primary btn-lg btn-block mt-4"

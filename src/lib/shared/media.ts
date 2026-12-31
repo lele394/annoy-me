@@ -23,6 +23,18 @@ export function mediaNoun(mime: string | null | undefined): 'photo' | 'video' {
 	return isVideoMime(mime) ? 'video' : 'photo';
 }
 
+/** Playable MIME for a chosen video file: trust the declared video type, else the extension. */
+export function videoMimeForFile(file: { name?: string; type?: string }): string {
+	const declared = (file.type || '').toLowerCase();
+	if (declared === 'video/mp4' || declared === 'video/quicktime' || declared === 'video/webm') {
+		return declared;
+	}
+	const ext = (file.name || '').toLowerCase().split('.').pop() ?? '';
+	if (ext === 'mov' || ext === 'qt') return 'video/quicktime';
+	if (ext === 'webm') return 'video/webm';
+	return 'video/mp4';
+}
+
 /** File extension for a video mime type ("mp4" | "mov" | "webm"). */
 export function videoExtension(mime: string | null | undefined): 'mp4' | 'mov' | 'webm' {
 	const value = (mime ?? '').toLowerCase();

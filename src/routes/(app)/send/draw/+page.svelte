@@ -42,6 +42,8 @@
 	let preview = $state(true);
 	let drawHasInk = $state(false);
 	let stage = $state<'idle' | 'uploading' | 'sending'>('idle');
+	/** 0–100 while the drawing PNG is uploading (null otherwise). */
+	let uploadPercent = $state<number | null>(null);
 	let error = $state<string | null>(null);
 	let pendingClientId = $state<string | null>(null);
 	let uploadedMediaId = $state<string | null>(null);
@@ -53,19 +55,14 @@
 	let busy = $derived(stage !== 'idle');
 	let trimmedCaption = $derived(caption.trim());
 	let valid = $derived(drawHasInk && trimmedCaption.length <= maxCaptionLength);
-	let sendLabel = $derived(
-		stage === 'uploading'
-			? offline
-				? 'Queueing…'
-				: 'Uploading…'
-			: stage === 'sending'
-				? offline
-					? 'Queueing…'
-					: 'Sending…'
-				: offline
-					? 'Queue drawing'
-					: 'Send drawing'
-	);
+	let sendLabel = $derived.by(() => {
+		if (stage === 'uploading') {
+			if (offline) return 'Queueing…';
+			return uploadPercent !== null ? `Uploading ${uploadPercent}%…` : 'Uploading…';
+		}
+		if (stage === 'sending') return offline ? 'Queueing…' : 'Sending…';
+		return offline ? 'Queue drawing' : 'Send drawing';
+	});
 
 	function onDrawChange(hasInk: boolean): void {
 		drawHasInk = hasInk;
@@ -151,7 +148,13 @@
 				}
 				const form = new FormData();
 				form.append('file', new File([imageBlob], 'drawing.png', { type: 'image/png' }));
-				const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
+				uploadPercent = null;
+				const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form, {
+					onProgress: ({ percent }) => {
+						uploadPercent = percent;
+					}
+				});
+				uploadPercent = null;
 				uploadedMediaId = uploaded.media.id;
 			}
 			stage = 'sending';
@@ -194,6 +197,7 @@
 		error = null;
 		pendingClientId = null;
 		uploadedMediaId = null;
+		uploadPercent = null;
 		drawHasInk = false;
 		canvasRef?.clear();
 	}

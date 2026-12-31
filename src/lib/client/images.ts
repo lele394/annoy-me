@@ -234,7 +234,8 @@ export async function readTripImageMeta(file: File): Promise<TripImageMeta> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Videos (Trips and Picture messages — original bytes are uploaded, a poster frame is captured)
+// Videos (Trips and Picture messages — compressed on the device by client/video-compress.ts, which
+// reuses createVideoPoster here; poster frames are captured from the compressed result)
 // ---------------------------------------------------------------------------------------------
 
 export interface VideoPoster {

@@ -214,10 +214,15 @@ function wireMedia(
 	};
 }
 
-async function uploadEncryptedBlob(blob: Blob): Promise<{ id: string }> {
+async function uploadEncryptedBlob(
+	blob: Blob,
+	onProgress?: (percent: number) => void
+): Promise<{ id: string }> {
 	const form = new FormData();
 	form.append('file', blob, 'blob.bin');
-	const res = await api.upload<{ blob: { id: string } }>('/api/v1/chat/blobs', form);
+	const res = await api.upload<{ blob: { id: string } }>('/api/v1/chat/blobs', form, {
+		onProgress: onProgress ? ({ percent }) => onProgress(percent) : undefined
+	});
 	return res.blob;
 }
 
@@ -225,24 +230,39 @@ async function encryptAndUploadMedia(
 	key: CryptoKey,
 	localMedia: ChatLocalMedia,
 	fullPlain: Blob,
-	thumbPlain: Blob | null
+	thumbPlain: Blob | null,
+	onProgress?: (percent: number) => void
 ): Promise<{ wire: ChatWireMedia; blobIds: string[] }> {
 	if (localMedia.kind === 'video' && thumbPlain) {
 		const [fullCipher, posterCipher] = await Promise.all([
 			encryptLargeBlob(key, fullPlain),
 			encryptBlob(key, thumbPlain)
 		]);
+		const totalCipher = Math.max(1, fullCipher.size + posterCipher.size);
+		const weightFull = fullCipher.size / totalCipher;
+		const weightPoster = posterCipher.size / totalCipher;
+		let fullPercent = 0;
+		let posterPercent = 0;
+		const report = () => onProgress?.(Math.round(fullPercent * weightFull + posterPercent * weightPoster));
 		const [fullUp, posterUp] = await Promise.all([
-			uploadEncryptedBlob(fullCipher),
-			uploadEncryptedBlob(posterCipher)
+			uploadEncryptedBlob(fullCipher, (percent) => {
+				fullPercent = percent;
+				report();
+			}),
+			uploadEncryptedBlob(posterCipher, (percent) => {
+				posterPercent = percent;
+				report();
+			})
 		]);
+		onProgress?.(100);
 		return {
 			wire: wireMedia(localMedia, fullUp.id, posterUp.id),
 			blobIds: [fullUp.id, posterUp.id]
 		};
 	}
 	const cipher = await encryptBlob(key, fullPlain);
-	const uploaded = await uploadEncryptedBlob(cipher);
+	const uploaded = await uploadEncryptedBlob(cipher, onProgress);
+	onProgress?.(100);
 	return { wire: wireMedia(localMedia, uploaded.id, null), blobIds: [uploaded.id] };
 }
 
@@ -316,7 +336,13 @@ async function handleChatOutboxItem(item: OutboxRecord): Promise<OutboxOutcome> 
 				thumbPlain = await chatGetBlob(keys.thumb);
 				if (!thumbPlain) throw new ChatOutboxPermanentError('The saved video poster is missing on this device.');
 			}
-			const uploaded = await encryptAndUploadMedia(key, snapshot.media, fullPlain, thumbPlain);
+			const uploaded = await encryptAndUploadMedia(
+				key,
+				snapshot.media,
+				fullPlain,
+				thumbPlain,
+				(percent) => outbox.setProgress(item.id, percent)
+			);
 			wire = uploaded.wire;
 			blobIds = uploaded.blobIds;
 		}

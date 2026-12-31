@@ -2,15 +2,18 @@
 //  - Photos: decode the chosen image once, re-encode it to plain canvas JPEGs (this also strips all
 //    EXIF/GPS and any other metadata), producing a full-size picture (≤ 2000 px) and a small
 //    thumbnail (≤ 480 px). Both blobs are then encrypted with the content key.
-//  - Videos: keep the chosen video bytes as they are (encrypted in 4 MiB AES-GCM chunks with
-//    `encryptLargeBlob`), and capture a clean JPEG poster frame from the video pixels on a canvas
-//    (no container metadata) to serve as the encrypted thumbnail. The video's own container
-//    metadata (e.g. creation time / device tags) never leaves the device in the clear: the server
-//    only ever receives ciphertext. Nothing is sniffed, resized or logged server-side.
+//  - Videos: compressed on the device first through the shared 1080p/FHD canvas pipeline
+//    (`prepareVideoForUpload`: rescaled into the 1920×1080 box, re-encoded at a resolution-scaled
+//    bitrate, kept ≤ 60 MB), then encrypted in 4 MiB AES-GCM chunks with `encryptLargeBlob` plus a
+//    clean JPEG poster frame captured from the compressed video pixels on a canvas (no container
+//    metadata) to serve as the encrypted thumbnail. The video's own container metadata (e.g.
+//    creation time / device tags) never leaves the device in the clear: the server only ever
+//    receives ciphertext. Nothing is sniffed or logged server-side.
 // No location, filename or original bytes ever leave the device in the clear.
 
-import { createVideoPoster } from '#lib/client/images.ts';
+import { prepareVideoForUpload } from '#lib/client/video-compress.ts';
 import { LIMITS } from '#lib/shared/constants.ts';
+import { videoMimeForFile } from '#lib/shared/media.ts';
 
 export const SPICY_FULL_MAX_EDGE = 2000;
 export const SPICY_THUMB_MAX_EDGE = 480;
@@ -136,52 +139,57 @@ export async function prepareSpicyImage(file: File): Promise<PreparedSpicyImage>
 }
 
 export interface PreparedSpicyVideo {
-	/** Original video bytes (to be encrypted in chunks with `encryptLargeBlob`). */
+	/** Compressed video bytes (to be encrypted in chunks with `encryptLargeBlob`). */
 	full: Blob;
-	/** Clean JPEG poster frame captured from the video pixels (to be encrypted as the thumbnail). */
+	/** Clean JPEG poster frame captured from the compressed video pixels (encrypted thumbnail). */
 	thumb: Blob;
+	/** Compressed output dimensions (inside the 1080p/FHD box). */
 	width: number;
 	height: number;
 	durationSec: number | null;
 	/** Playable MIME the decrypted blob is recreated with. */
 	mime: string;
+	/** True when the browser re-encoded the clip; false when the original bytes were kept. */
+	compressed: boolean;
+	originalBytes: number;
 }
 
 /** Playable MIME for a chosen video file: trust the declared video type, else the extension. */
 export function spicyVideoMime(file: Pick<File, 'name' | 'type'>): string {
-	const declared = (file.type || '').toLowerCase();
-	if (declared === 'video/mp4' || declared === 'video/quicktime' || declared === 'video/webm') {
-		return declared;
-	}
-	const ext = file.name.toLowerCase().split('.').pop() ?? '';
-	if (ext === 'mov' || ext === 'qt') return 'video/quicktime';
-	if (ext === 'webm') return 'video/webm';
-	return 'video/mp4';
+	return videoMimeForFile(file);
 }
 
 /**
- * Prepare a chosen video for Spicy: keep the original bytes and capture a clean poster frame in
- * the browser (same helper as Trips / Picture videos). Enforces the 60 MB source limit before any
- * heavy work; throws a user-facing error when the browser cannot decode the clip.
+ * Prepare a chosen video for Chat / Spicy: compress it on the device to the 1080p/FHD box and
+ * ≤ 60 MB (source files up to 90 MB may be picked) and capture a clean poster frame from the
+ * compressed result. Throws a user-facing error when the browser cannot decode the clip.
  */
-export async function prepareSpicyVideo(file: File): Promise<PreparedSpicyVideo> {
-	const maxMb = Math.round(LIMITS.spicyMaxVideoBytes / (1024 * 1024));
+export async function prepareSpicyVideo(
+	file: File,
+	options: { onProgress?: (fraction: number) => void } = {}
+): Promise<PreparedSpicyVideo> {
+	const maxMb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
 	if (file.size <= 0) throw new Error("That video file is empty — try another one.");
-	if (file.size > LIMITS.spicyMaxVideoBytes) {
-		throw new Error(`That video is too large — Spicy videos can be up to ${maxMb} MB.`);
+	if (file.size > LIMITS.maxVideoUploadBytes) {
+		throw new Error(`That video is too large — videos can be up to ${maxMb} MB.`);
 	}
-	let poster;
-	try {
-		poster = await createVideoPoster(file);
-	} catch {
-		throw new Error("Couldn't read that video — try another one (MP4, MOV or WebM).");
+	const prepared = await prepareVideoForUpload(file, {
+		maxBytes: LIMITS.spicyMaxVideoBytes,
+		onProgress: options.onProgress
+	});
+	if (!prepared.compressed && prepared.blob.size > LIMITS.spicyMaxVideoBytes) {
+		throw new Error(
+			"Couldn't compress that video on this device — try a shorter or smaller clip."
+		);
 	}
 	return {
-		full: file,
-		thumb: poster.blob,
-		width: poster.width,
-		height: poster.height,
-		durationSec: poster.durationSec,
-		mime: spicyVideoMime(file)
+		full: prepared.blob,
+		thumb: prepared.poster,
+		width: prepared.width,
+		height: prepared.height,
+		durationSec: prepared.durationSec,
+		mime: prepared.mime,
+		compressed: prepared.compressed,
+		originalBytes: prepared.originalBytes
 	};
 }

@@ -21,9 +21,9 @@ import { LIMITS } from '#lib/shared/constants.ts';
  *    SHA-256 of the normalised JPEG: a repeat upload (by either person) is skipped with
  *    `409 duplicate_media` and `details.uploadedBy` saying who already uploaded it. The app
  *    receives a smaller WebP derivative (≤ 1200 px, cached on the server) from `GET /media/{id}`;
- *  - videos (Trips and Picture messages): field `file` (MP4/MOV/WebM, ≤ 90 MiB) + field `poster`
- *    (a JPEG/PNG/WebP frame generated from the video by the browser) → original video bytes + WebP
- *    poster.
+ *  - videos (Trips and Picture messages): field `file` (MP4/MOV/WebM, ≤ 90 MiB; the browser
+ *    compresses the clip to the 1080p/FHD box before uploading) + field `poster` (a JPEG/PNG/WebP
+ *    frame generated from the compressed video by the browser) → video bytes + WebP poster.
  *  - trip uploads: optional field `tripId` (the caller must be allowed to add photos to that
  *    trip) stores the files in `DATA_DIR/trips/<tripId>/…` instead of `DATA_DIR/uploads/YYYY/MM/…`.
  *    Photos uploaded without it are still moved into the trip folder when attached.

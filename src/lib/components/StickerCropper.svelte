@@ -4,12 +4,16 @@
 	import { LIMITS } from '#lib/shared/constants.ts';
 	import Icon from './Icon.svelte';
 	import Sheet from './Sheet.svelte';
+	import UploadProgressBar from './UploadProgressBar.svelte';
 
 	interface Props {
 		file: File;
 		onclose: () => void;
-		/** Receives the cropped + resized + compressed image; may throw (shown inline as an error). */
-		onsave: (blob: Blob) => Promise<void>;
+		/**
+		 * Receives the cropped + resized + compressed image and an optional upload-progress callback;
+		 * may throw (shown inline as an error).
+		 */
+		onsave: (blob: Blob, onProgress?: (percent: number) => void) => Promise<void>;
 	}
 
 	let { file, onclose, onsave }: Props = $props();
@@ -37,6 +41,7 @@
 	/** Normalised crop rectangle (0..1) within the source image; starts as the whole image. */
 	let crop = $state<CropRect>({ x: 0, y: 0, w: 1, h: 1 });
 	let saving = $state(false);
+	let savePercent = $state<number | null>(null);
 	let saveError = $state<string | null>(null);
 	let drag: {
 		mode: HandleMode;
@@ -196,6 +201,7 @@
 	async function saveSticker(): Promise<void> {
 		if (saving || !ready || !imgEl) return;
 		saving = true;
+		savePercent = null;
 		saveError = null;
 		try {
 			const sx = clamp(Math.round(crop.x * imgW), 0, Math.max(0, imgW - 1));
@@ -220,11 +226,14 @@
 			if (blob.size > LIMITS.stickerMaxUploadBytes) {
 				throw new Error('That sticker is too large — select a smaller area.');
 			}
-			await onsave(blob);
+			await onsave(blob, (percent) => {
+				savePercent = Math.max(0, Math.min(100, Math.round(percent)));
+			});
 		} catch (err) {
 			saveError = errorMessage(err, "Couldn't save that sticker.");
 		} finally {
 			saving = false;
+			savePercent = null;
 		}
 	}
 
@@ -381,6 +390,15 @@
 				</p>
 			{/if}
 
+			{#if saving && savePercent !== null}
+				<UploadProgressBar
+					percent={savePercent}
+					label="Saving sticker"
+					tone="bg-[var(--mint)]"
+					testid="sticker-upload"
+					class="mt-3"
+				/>
+			{/if}
 			<div class="mt-3 flex gap-2">
 				<button type="button" class="btn flex-1" disabled={saving} onclick={requestClose}>Cancel</button>
 				<button
@@ -395,7 +413,7 @@
 							class="inline-block h-4 w-4 animate-spin rounded-full border-[3px] border-current border-t-transparent"
 							aria-hidden="true"
 						></span>
-						Saving…
+						{savePercent !== null ? `Saving… ${savePercent}%` : 'Saving…'}
 					{:else}
 						<Icon name="check" size={17} /> Save sticker
 					{/if}

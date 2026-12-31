@@ -55,6 +55,8 @@ class OutboxManager {
 	items = $state.raw<OutboxRecord[]>([]);
 	/** Id of the record currently being processed by a handler, or null. */
 	activeId = $state<string | null>(null);
+	/** Live upload progress (0–100) for the record currently uploading media, keyed by item id. */
+	progress = $state<Record<string, number>>({});
 	/** Waiting/sending items (failed items are excluded — they need a decision, not a retry). */
 	pendingCount = $derived(this.items.reduce((count, item) => count + (item.failedAt ? 0 : 1), 0));
 	/** Items a handler marked as permanently failed and are still shown until cancelled. */
@@ -72,6 +74,20 @@ class OutboxManager {
 
 	hasHandler(kind: string): boolean {
 		return this.handlers.has(kind);
+	}
+
+	/** Update the upload progress (0–100) shown by Send queue / Chat bubbles for one item. */
+	setProgress(id: string, percent: number): void {
+		const next = Math.max(0, Math.min(100, Math.round(percent)));
+		if (this.progress[id] === next) return;
+		this.progress = { ...this.progress, [id]: next };
+	}
+
+	clearProgress(id: string): void {
+		if (!(id in this.progress)) return;
+		const next = { ...this.progress };
+		delete next[id];
+		this.progress = next;
 	}
 
 	/** Number of waiting/sending items, optionally only one kind (Chat uses this for its banner). */
@@ -135,6 +151,7 @@ class OutboxManager {
 				} catch (err) {
 					outcome = { status: 'retry', error: err instanceof Error ? err.message : String(err) };
 				} finally {
+					this.clearProgress(next.id);
 					this.activeId = null;
 				}
 				if (outcome.status === 'done' || outcome.status === 'drop') {
@@ -178,6 +195,7 @@ class OutboxManager {
 		const item = this.items.find((entry) => entry.id === id);
 		if (!item || this.activeId === id) return false;
 		await sendOutboxDelete(id);
+		this.clearProgress(id);
 		await this.refresh();
 		const cleanup = this.cancelHandlers.get(item.kind);
 		if (cleanup) {

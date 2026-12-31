@@ -3,12 +3,8 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
-	import {
-		createVideoPoster,
-		isVideoFile,
-		prepareTripImage,
-		readTripVideoMeta
-	} from '#lib/client/images.ts';
+	import { isVideoFile, prepareTripImage, readTripVideoMeta } from '#lib/client/images.ts';
+	import { prepareVideoForUpload } from '#lib/client/video-compress.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import {
@@ -33,6 +29,7 @@
 	import Switch from '#lib/components/Switch.svelte';
 	import TripImageDetail from '#lib/components/TripImageDetail.svelte';
 	import TripMap from '#lib/components/TripMap.svelte';
+	import UploadProgressBar from '#lib/components/UploadProgressBar.svelte';
 	import { likesAriaSuffix } from '#lib/shared/likes.ts';
 	import { groupTripImagesByDay, tripDayLabel, tripTimeWindow } from '#lib/shared/trip-order.ts';
 	import type { PhotoLocation, Role, TripDetail, TripImage, TripPhotoOrder } from '#lib/shared/types.ts';
@@ -73,6 +70,9 @@
 	let uploading = $state(false);
 	let uploadDone = $state(0);
 	let uploadTotal = $state(0);
+	/** Current file's phase (compressing/uploading) + 0–100 progress while a batch uploads. */
+	let uploadLabel = $state('');
+	let uploadPercent = $state(0);
 	/** Popup after a batch: duplicate pictures that were skipped, and who already uploaded them. */
 	let duplicatePopup = $state<{
 		count: number;
@@ -379,27 +379,49 @@
 		let firstError = '';
 		try {
 			for (const file of files) {
+				uploadLabel = isVideoFile(file) ? 'Preparing video…' : 'Preparing photo…';
+				uploadPercent = 0;
 				try {
 					if (isVideoFile(file)) {
-						// Videos keep the original bytes; a poster frame is grabbed from the video in
-						// the browser. No location (browsers cannot read video GPS tags) and the date
-						// comes from the MP4/QuickTime header, else the file's own date — never "now".
+						// Videos are compressed on this device into the 1080p/FHD box (the poster is
+						// captured from the compressed result). No location (browsers cannot read video
+						// GPS tags) and the date comes from the ORIGINAL file's MP4/QuickTime header,
+						// else the file's own date — never "now".
 						if (file.size > LIMITS.maxVideoUploadBytes) {
 							const mb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
 							throw new ApiError(400, 'validation_error', `That video is too large (max ${mb} MB).`);
 						}
 						const meta = await readTripVideoMeta(file);
-						let poster;
+						uploadLabel = 'Compressing video…';
+						let prepared;
 						try {
-							poster = await createVideoPoster(file);
-						} catch {
-							throw new ApiError(400, 'validation_error', "Couldn't read that video — try another one (MP4, MOV or WebM).");
+							prepared = await prepareVideoForUpload(file, {
+								maxBytes: LIMITS.maxVideoUploadBytes,
+								onProgress: (fraction) => {
+									uploadPercent = Math.min(99, Math.round(fraction * 100));
+								}
+							});
+						} catch (err) {
+							const reason = err instanceof Error ? err.message : '';
+							throw new ApiError(
+								400,
+								'validation_error',
+								reason.startsWith('That video')
+									? reason
+									: "Couldn't read that video — try another one (MP4, MOV or WebM)."
+							);
 						}
+						uploadLabel = 'Uploading video…';
+						uploadPercent = 0;
 						const form = new FormData();
-						form.append('file', new File([file], file.name || 'video.mp4', { type: file.type || 'video/mp4' }));
-						form.append('poster', new File([poster.blob], 'poster.jpg', { type: 'image/jpeg' }));
+						form.append('file', new File([prepared.blob], prepared.fileName, { type: prepared.mime }));
+						form.append('poster', new File([prepared.poster], 'poster.jpg', { type: 'image/jpeg' }));
 						form.append('tripId', tripRef);
-						const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
+						const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form, {
+							onProgress: ({ percent }) => {
+								uploadPercent = percent;
+							}
+						});
 						const payload: Record<string, unknown> = {
 							mediaId: uploaded.media.id,
 							takenAt: meta.takenAt !== null ? new Date(meta.takenAt).toISOString() : null
@@ -421,10 +443,16 @@
 					if (keepLocation && meta.gps) {
 						location = { lat: meta.gps.lat, lon: meta.gps.lon, accuracyM: null, source: 'exif' };
 					}
+					uploadLabel = 'Uploading photo…';
+					uploadPercent = 0;
 					const form = new FormData();
 					form.append('file', new File([blob], 'upload.jpg', { type: 'image/jpeg' }));
 					form.append('tripId', tripRef);
-					const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
+					const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form, {
+						onProgress: ({ percent }) => {
+							uploadPercent = percent;
+						}
+					});
 					const payload: Record<string, unknown> = {
 						mediaId: uploaded.media.id,
 						// The photo's own capture date (EXIF, else the file's date); null when unknown.
@@ -459,6 +487,8 @@
 			}
 		} finally {
 			uploading = false;
+			uploadPercent = 0;
+			uploadLabel = '';
 		}
 		if (metaEntries.length > 0) photoMetaReport = { entries: metaEntries };
 		if (added > 0) await load(false);
@@ -736,9 +766,22 @@
 					/>
 				</div>
 				{#if uploading}
-					<p class="mt-2 text-center text-xs text-[var(--ink-soft)]" role="status" aria-live="polite">
-						Adding {Math.min(uploadDone + 1, uploadTotal)} of {uploadTotal}…
-					</p>
+					<div
+						class="mt-2.5 rounded-[16px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3 py-2.5"
+						role="status"
+						aria-live="polite"
+					>
+						<p class="text-xs font-medium leading-snug">
+							Adding {Math.min(uploadDone + 1, uploadTotal)} of {uploadTotal} · {uploadLabel || 'Preparing…'}
+						</p>
+						<UploadProgressBar
+							percent={uploadPercent}
+							label={uploadLabel || 'Uploading'}
+							tone="bg-[var(--sky)]"
+							testid="trip-upload"
+							class="mt-1.5"
+						/>
+					</div>
 				{/if}
 				{#if photoMetaReport && metaReportSummary}
 					<div

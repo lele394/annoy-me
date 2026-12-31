@@ -77,10 +77,13 @@
 		return `${entry.detail ? `${entry.detail} · ` : ''}queued ${clockOf(entry.createdAt)}`;
 	}
 
-	function statusLabel(status: QueueStatus): string {
-		if (status === 'sending') return 'Sending…';
-		if (status === 'failed') return 'Failed';
-		if (status === 'retry') return 'Waiting to retry';
+	function statusLabel(entry: QueueEntry): string {
+		if (entry.status === 'sending') {
+			const percent = outbox.progress[entry.id];
+			return percent !== undefined ? `Uploading ${percent}%…` : 'Sending…';
+		}
+		if (entry.status === 'failed') return 'Failed';
+		if (entry.status === 'retry') return 'Waiting to retry';
 		return 'Queued';
 	}
 
@@ -161,8 +164,11 @@
 						<div class="min-w-0 flex-1">
 							<div class="flex flex-wrap items-center gap-1.5">
 								<p class="break-words font-display text-[15px] font-semibold leading-tight">{entry.title}</p>
-								<span class="pill {statusPill(entry.status)} !px-2 !py-0.5 !text-[10px]">
-									{statusLabel(entry.status)}
+								<span
+									class="pill {statusPill(entry.status)} !px-2 !py-0.5 !text-[10px]"
+									data-send-queue-progress={outbox.progress[entry.id] ?? ''}
+								>
+									{statusLabel(entry)}
 								</span>
 							</div>
 							{#if entry.summary}

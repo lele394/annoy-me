@@ -120,7 +120,8 @@ export function describeSendQueueItem(item: Pick<OutboxRecord, 'kind' | 'payload
 
 async function uploadPreparedMedia(
 	kind: SendQueueKind,
-	payload: SendQueuePayload
+	payload: SendQueuePayload,
+	onProgress?: (percent: number) => void
 ): Promise<string> {
 	const file = payload.file;
 	if (!(file instanceof Blob)) {
@@ -144,7 +145,9 @@ async function uploadPreparedMedia(
 		form.append('file', file, payload.fileName || 'upload.jpg');
 		if (payload.preset === 'compact') form.append('preset', 'compact');
 	}
-	const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
+	const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form, {
+		onProgress: onProgress ? ({ percent }) => onProgress(percent) : undefined
+	});
 	return uploaded.media.id;
 }
 
@@ -162,7 +165,11 @@ async function executeSend(record: OutboxRecord): Promise<OutboxOutcome> {
 
 	try {
 		if (kind === 'picture' || kind === 'drawing' || kind === 'voice') {
-			if (!mediaId) mediaId = await uploadPreparedMedia(kind, payload);
+			if (!mediaId) {
+				mediaId = await uploadPreparedMedia(kind, payload, (percent) =>
+					outbox.setProgress(record.id, percent)
+				);
+			}
 		}
 		const body = typeof payload.body === 'string' ? payload.body.trim() : '';
 		const preview = payload.preview !== false;

@@ -1099,6 +1099,8 @@
 	let viewerMediaIds = new Set<string>();
 	let sending = $state(false);
 	let sendStage = $state<'idle' | 'preparing' | 'encrypting' | 'uploading'>('idle');
+	/** 0–100 while a picked video is being compressed on this device (null otherwise). */
+	let sendPercent = $state<number | null>(null);
 	let batchProgress = $state<{ index: number; total: number } | null>(null);
 	let composerError = $state<string | null>(null);
 
@@ -1129,7 +1131,9 @@
 	let sendStageLabel = $derived.by(() => {
 		const base =
 			sendStage === 'preparing'
-				? 'Preparing'
+				? sendPercent !== null
+					? `Compressing ${sendPercent}%`
+					: 'Preparing'
 				: sendStage === 'encrypting'
 					? 'Encrypting'
 					: sendStage === 'uploading'
@@ -1186,7 +1190,7 @@
 		if (files.length === 0) return;
 		composerError = null;
 		attachMenuOpen = false;
-		const maxMb = Math.round(LIMITS.spicyMaxVideoBytes / (1024 * 1024));
+		const maxMb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
 		const maxCount = LIMITS.chatMaxAttachmentsPerBatch;
 		const alreadyHave = attachments.length;
 		if (alreadyHave === 0 && voiceBlob) {
@@ -1205,8 +1209,8 @@
 				error = 'Pick photos or videos only.';
 				continue;
 			}
-			if (video && file.size > LIMITS.spicyMaxVideoBytes) {
-				error = `That video is too large — chat videos can be up to ${maxMb} MB.`;
+			if (video && file.size > LIMITS.maxVideoUploadBytes) {
+				error = `That video is too large — videos can be up to ${maxMb} MB.`;
 				continue;
 			}
 			next.push({
@@ -1425,13 +1429,16 @@
 		}
 	}
 
-	async function prepareAttachmentMedia(att: PendingAttachment): Promise<{
+	async function prepareAttachmentMedia(
+		att: PendingAttachment,
+		onProgress?: (fraction: number) => void
+	): Promise<{
 		localMedia: ChatLocalMedia;
 		fullPlain: Blob;
 		thumbPlain: Blob | null;
 	}> {
 		if (att.kind === 'video') {
-			const prepared = await prepareSpicyVideo(att.file);
+			const prepared = await prepareSpicyVideo(att.file, { onProgress });
 			return {
 				fullPlain: new Blob([prepared.full], { type: prepared.mime }),
 				thumbPlain: prepared.thumb,
@@ -1502,7 +1509,11 @@
 				let queued = false;
 				try {
 					sendStage = 'preparing';
-					const prepared = await prepareAttachmentMedia(att);
+					sendPercent = null;
+					const prepared = await prepareAttachmentMedia(att, (fraction) => {
+						sendPercent = Math.min(99, Math.round(fraction * 100));
+					});
+					sendPercent = null;
 					await chatPutBlob(keys.full, prepared.fullPlain);
 					if (prepared.thumbPlain) await chatPutBlob(keys.thumb, prepared.thumbPlain);
 					const optimistic: ChatLocalMessage = {
@@ -1567,6 +1578,7 @@
 		} finally {
 			sending = false;
 			sendStage = 'idle';
+			sendPercent = null;
 			batchProgress = null;
 		}
 	}
@@ -1627,7 +1639,11 @@
 				await chatPutBlob(keys.full, fullPlain);
 			} else if (att) {
 				sendStage = 'preparing';
-				const prepared = await prepareAttachmentMedia(att);
+				sendPercent = null;
+				const prepared = await prepareAttachmentMedia(att, (fraction) => {
+					sendPercent = Math.min(99, Math.round(fraction * 100));
+				});
+				sendPercent = null;
 				fullPlain = prepared.fullPlain;
 				thumbPlain = prepared.thumbPlain;
 				localMedia = prepared.localMedia;
@@ -1692,6 +1708,7 @@
 		} finally {
 			sending = false;
 			sendStage = 'idle';
+			sendPercent = null;
 		}
 	}
 
@@ -1745,8 +1762,8 @@
 	}
 
 	/** Cropper callback: upload the cropped/compressed image, cache it, and refresh the box. */
-	async function saveStickerBlob(blob: Blob): Promise<void> {
-		await stickerStore.addSticker(blob);
+	async function saveStickerBlob(blob: Blob, onProgress?: (percent: number) => void): Promise<void> {
+		await stickerStore.addSticker(blob, onProgress);
 		stickerCropFile = null;
 		if (!disposed) toasts.show('Sticker added', 'success');
 	}
@@ -3268,6 +3285,14 @@
 											<span>{clockOf(lastMessage.createdAt)}</span>
 											{#if primary.editedAt !== undefined && !deleted}
 												<span title={`Edited ${clockOf(primary.editedAt)}`}>· edited</span>
+											{/if}
+											{#if mine && outbox.progress[lastMessage.id] !== undefined && (status === 'sending' || status === 'queued')}
+												<span
+													class="text-[10px] font-semibold tabular-nums text-[var(--ink-soft)]"
+													data-chat-upload-progress={outbox.progress[lastMessage.id]}
+												>
+													{outbox.progress[lastMessage.id]}%
+												</span>
 											{/if}
 											{#if mine && pendingAction}
 												<span

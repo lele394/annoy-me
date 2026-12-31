@@ -38,6 +38,7 @@
 	import Icon from './Icon.svelte';
 	import LikeBadges from './LikeBadges.svelte';
 	import LikeSummary from './LikeSummary.svelte';
+	import UploadProgressBar from './UploadProgressBar.svelte';
 	import Pip from './Pip.svelte';
 	import Sheet from './Sheet.svelte';
 	import StorageFootprint from './StorageFootprint.svelte';
@@ -462,6 +463,8 @@
 	let caption = $state('');
 	let adding = $state(false);
 	let addProgress = $state('');
+	/** 0–100 while a video compresses / an item uploads (null during encryption). */
+	let addPercent = $state<number | null>(null);
 	let addError = $state<string | null>(null);
 
 	const pendingPreviewUrls = new Set<string>();
@@ -488,6 +491,7 @@
 	function openAdd(): void {
 		addError = null;
 		addProgress = '';
+		addPercent = null;
 		addOpen = true;
 	}
 
@@ -496,6 +500,7 @@
 		addOpen = false;
 		addError = null;
 		addProgress = '';
+		addPercent = null;
 		clearPending();
 		caption = '';
 	}
@@ -503,18 +508,18 @@
 	function addPickedFiles(incoming: File[]): void {
 		if (incoming.length === 0) return;
 		addError = null;
-		const maxVideoMb = Math.round(LIMITS.spicyMaxVideoBytes / (1024 * 1024));
+		const maxVideoMb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
 		const tooLargeVideo = incoming.some(
-			(file) => isVideoFile(file) && file.size > LIMITS.spicyMaxVideoBytes
+			(file) => isVideoFile(file) && file.size > LIMITS.maxVideoUploadBytes
 		);
-		// Oversized videos are skipped (they never reach encryption/upload); other files continue.
+		// Oversized videos are skipped (they never reach compression/encryption/upload); others continue.
 		const usable = incoming.filter(
-			(file) => !(isVideoFile(file) && (file.size <= 0 || file.size > LIMITS.spicyMaxVideoBytes))
+			(file) => !(isVideoFile(file) && (file.size <= 0 || file.size > LIMITS.maxVideoUploadBytes))
 		);
 		const room = MAX_BATCH - pending.length;
 		const accepted = usable.slice(0, Math.max(0, room));
 		if (tooLargeVideo) {
-			addError = `That video is too large — Spicy videos can be up to ${maxVideoMb} MB.`;
+			addError = `That video is too large — videos can be up to ${maxVideoMb} MB.`;
 		} else if (incoming.length > accepted.length) {
 			addError = `You can add up to ${MAX_BATCH} photos or videos at a time.`;
 		}
@@ -547,6 +552,7 @@
 		adding = true;
 		addError = null;
 		addProgress = '';
+		addPercent = null;
 		let added = 0;
 		try {
 			const key = requireKey();
@@ -554,15 +560,24 @@
 			while (pending.length > 0) {
 				const current = pending[0];
 				const total = added + pending.length;
-				addProgress = `Encrypting ${added + 1} of ${total}…`;
 				let meta: SpicyImageMeta;
 				let fullCipher: Blob;
 				let thumbCipher: Blob;
 				let metaPlain: Uint8Array;
 				let localThumb: Blob;
 				if (current.video) {
-					// Videos: original bytes in chunked AES-GCM + canvas poster JPEG + encrypted JSON meta.
-					const prepared = await prepareSpicyVideo(current.file);
+					// Videos: compressed to the 1080p/FHD box (≤ 60 MB output) in chunked AES-GCM + canvas
+					// poster JPEG + encrypted JSON meta.
+					addProgress = 'Compressing video…';
+					addPercent = 0;
+					const prepared = await prepareSpicyVideo(current.file, {
+						onProgress: (fraction) => {
+							addPercent = Math.min(99, Math.round(fraction * 100));
+							addProgress = `Compressing video ${addPercent}%…`;
+						}
+					});
+					addPercent = null;
+					addProgress = `Encrypting ${added + 1} of ${total}…`;
 					if (disposed) return;
 					meta = {
 						v: 1,
@@ -584,6 +599,8 @@
 					localThumb = prepared.thumb;
 				} else {
 					// Photos: re-encoded canvas JPEGs (metadata stripped) in single-shot AES-GCM.
+					addProgress = `Encrypting ${added + 1} of ${total}…`;
+					addPercent = null;
 					const prepared = await prepareSpicyImage(current.file);
 					if (disposed) return;
 					meta = {
@@ -604,11 +621,18 @@
 					localThumb = prepared.thumb;
 				}
 				addProgress = `Uploading ${added + 1} of ${total}…`;
+				addPercent = 0;
 				const form = new FormData();
 				form.append('full', fullCipher, 'full.bin');
 				form.append('thumb', thumbCipher, 'thumb.bin');
 				form.append('meta', bytesToBlob(metaPlain), 'meta.bin');
-				const res = await api.upload<{ item: SpicyItem }>('/api/v1/spicy/items', form);
+				const res = await api.upload<{ item: SpicyItem }>('/api/v1/spicy/items', form, {
+					onProgress: ({ percent }) => {
+						addPercent = percent;
+						addProgress = `Uploading ${added + 1} of ${total} — ${percent}%…`;
+					}
+				});
+				addPercent = null;
 				if (disposed) return;
 				// Show the item straight away from the local plaintext thumbnail/poster (no re-download).
 				const thumbUrl = trackUrl(URL.createObjectURL(localThumb));
@@ -622,6 +646,7 @@
 			}
 			addOpen = false;
 			addProgress = '';
+			addPercent = null;
 			caption = '';
 			toasts.show(
 				added === 1 ? 'Added 1 item to Spicy 🔒' : `Added ${added} items to Spicy 🔒`,
@@ -641,6 +666,7 @@
 		} finally {
 			adding = false;
 			addProgress = '';
+			addPercent = null;
 		}
 	}
 
@@ -1100,8 +1126,8 @@
 			</button>
 		</div>
 		<p class="mt-3 text-center text-xs leading-relaxed text-[var(--ink-soft)]">
-			Photos and videos are encrypted on this device before upload. Videos up to
-			{Math.round(LIMITS.spicyMaxVideoBytes / (1024 * 1024))} MB.
+			Photos and videos are encrypted on this device before upload. Videos are resized to 1080p
+			and compressed (source up to {Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024))} MB).
 		</p>
 	{:else}
 		<div class="mt-4 grid grid-cols-3 gap-2 min-[520px]:grid-cols-4" aria-label="Selected photos and videos">
@@ -1203,6 +1229,15 @@
 				{pending.length === 1 ? (pending[0].video ? 'video' : 'photo') : `${pending.length} items`}
 			{/if}
 		</button>
+		{#if adding && addPercent !== null}
+			<UploadProgressBar
+				percent={addPercent}
+				label={addProgress || 'Uploading'}
+				tone="bg-[var(--coral)]"
+				testid="spicy-upload"
+				class="mt-2.5"
+			/>
+		{/if}
 		<button type="button" class="btn btn-quiet btn-block mt-2" disabled={adding} onclick={closeAdd}>
 			Cancel
 		</button>

@@ -17,11 +17,22 @@ export const LIMITS = {
 	maxVoiceBytes: 10 * 1024 * 1024,
 	maxVoiceDurationMs: 5 * 60 * 1000,
 	/**
-	 * Videos (Trips and Picture messages) keep the original bytes — no server transcode. 90 MiB
-	 * leaves headroom for the poster + multipart overhead under Cloudflare's 100 MB per-request
-	 * limit.
+	 * Videos are always compressed on the device before upload (Send, Trips, Chat, Spicy): rescaled
+	 * into the 1080p/FHD box below and re-encoded at a resolution-scaled bitrate target, capped so
+	 * the result fits the destination's byte budget. 90 MiB is the largest source video that may be
+	 * picked; it leaves headroom for the poster + multipart overhead under Cloudflare's 100 MB
+	 * per-request limit.
 	 */
 	maxVideoUploadBytes: 90 * 1024 * 1024,
+	/** 1080p/FHD video box (same geometry as compact Send photos): 1920×1080, 1440×1080, 1080×1920. */
+	videoMaxShortEdge: 1080,
+	videoMaxLongEdge: 1920,
+	/** Target video bitrate at the full 1080p box (scaled down with the pixel count). */
+	videoTargetBitrateBps: 3_000_000,
+	/** Never drop the re-encoded video bitrate below this (unless the byte budget is even tighter). */
+	videoMinBitrateBps: 150_000,
+	/** Audio track bitrate kept by the on-device video encoder. */
+	videoAudioBitrateBps: 96_000,
 	/** Client-generated poster frame (JPEG) sent with a video; re-encoded to WebP ≤ this long edge. */
 	videoPosterLongEdge: 1280,
 	videoPosterMaxBytes: 4 * 1024 * 1024,
@@ -75,10 +86,11 @@ export const LIMITS = {
 	countdownHorizonDays: 3650,
 	/**
 	 * Spicy (E2E encrypted): sizes are for the ciphertext blobs the server accepts. Photos are
-	 * re-encoded to JPEG ≤ 8 MB before encryption; videos are encrypted as-is in 4 MiB chunks (the
-	 * original file can be up to 60 MB; `spicyMaxFullPartBytes` leaves room for the chunk framing
-	 * and GCM tags in the encrypted full part). The server cannot tell photos from videos, so its
-	 * hard cap on the full part is the video-sized one.
+	 * re-encoded to JPEG ≤ 8 MB before encryption; videos are compressed on the device to the 1080p
+	 * box and a ≤ 60 MB output, then encrypted in 4 MiB chunks (`spicyMaxFullPartBytes` leaves room
+	 * for the chunk framing and GCM tags in the encrypted full part; source videos up to
+	 * `maxVideoUploadBytes` may be picked). The server cannot tell photos from videos, so its hard
+	 * cap on the full part is the video-sized one.
 	 */
 	spicyMaxFullBytes: 8 * 1024 * 1024,
 	spicyMaxVideoBytes: 60 * 1024 * 1024,

@@ -20,12 +20,12 @@
 	import { LIMITS } from '#lib/shared/constants.ts';
 	import { formatBytes, formatCoords, formatDateTime } from '#lib/client/format.ts';
 	import {
-		createVideoPoster,
 		currentDeviceLocation,
 		isVideoFile,
 		prepareCompactImage,
 		prepareImage
 	} from '#lib/client/images.ts';
+	import { prepareVideoForUpload } from '#lib/client/video-compress.ts';
 	import { noteSent } from '#lib/client/send-state.svelte.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -34,6 +34,7 @@
 	import Pip from './Pip.svelte';
 	import SendSuccess from './SendSuccess.svelte';
 	import Switch from './Switch.svelte';
+	import UploadProgressBar from './UploadProgressBar.svelte';
 
 	let config = $derived(session.me?.config);
 	let maxCaptionLength = $derived(config?.maxCaptionLength ?? 500);
@@ -42,13 +43,21 @@
 	let picturePreview = $state(true);
 	let previewUrl = $state<string | null>(null);
 	let selectedFile = $state<File | null>(null);
-	/** True when the chosen file is a video (original bytes + poster instead of JPEG + EXIF). */
+	/** True when the chosen file is a video (compressed 1080p blob + poster instead of JPEG + EXIF). */
 	let selectedIsVideo = $state(false);
 	/** JPEG prepared for upload (photos only; null for videos). */
 	let preparedBlob = $state<Blob | null>(null);
+	/** Compressed 1080p video prepared for upload (videos only; null for photos). */
+	let preparedVideoBlob = $state<Blob | null>(null);
+	let preparedVideoName = $state('video.mp4');
+	let preparedVideoMime = $state('video/mp4');
 	/** Poster frame captured from the chosen video in the browser (videos only; null for photos). */
 	let videoPoster = $state<Blob | null>(null);
 	let preparing = $state(false);
+	/** 0–100 while the video is being re-encoded on this device (null otherwise). */
+	let preparePercent = $state<number | null>(null);
+	/** 0–100 while the media bytes are uploading (null otherwise). */
+	let uploadPercent = $state<number | null>(null);
 	/** GPS coordinates found in the chosen picture's EXIF tags on this phone (null = none). */
 	let exifGps = $state<{ lat: number; lon: number } | null>(null);
 	/** Capture date-time read from the picture's EXIF tags on this phone (ms; null = none). */
@@ -92,39 +101,38 @@
 	let valid = $derived.by(() => {
 		if (preparing || trimmedCaption.length > maxCaptionLength) return false;
 		if (selectedIsVideo) {
-			return (
-				selectedFile !== null &&
-				videoPoster !== null &&
-				selectedFile.size > 0 &&
-				selectedFile.size <= LIMITS.maxVideoUploadBytes
-			);
+			return selectedFile !== null && videoPoster !== null && preparedVideoBlob !== null;
 		}
 		return preparedBlob !== null;
 	});
 
-	let sendLabel = $derived(
-		stage === 'uploading'
-			? offline
-				? 'Queueing…'
-				: 'Uploading…'
-			: stage === 'sending'
-				? offline
-					? 'Queueing…'
-					: 'Sending…'
-				: stage === 'locating'
-					? 'Finding location…'
-					: preparing
-						? selectedIsVideo
-							? 'Preparing video…'
-							: 'Preparing photo…'
-						: offline
-							? selectedIsVideo
-								? 'Queue video'
-								: 'Queue picture'
-							: selectedIsVideo
-								? 'Send video'
-								: 'Send picture'
-	);
+	let sendLabel = $derived.by(() => {
+		if (stage === 'uploading') {
+			if (offline) return 'Queueing…';
+			return uploadPercent !== null ? `Uploading ${uploadPercent}%…` : 'Uploading…';
+		}
+		if (stage === 'sending') return offline ? 'Queueing…' : 'Sending…';
+		if (stage === 'locating') return 'Finding location…';
+		if (preparing) {
+			if (selectedIsVideo && preparePercent !== null) return `Compressing video ${preparePercent}%…`;
+			return selectedIsVideo ? 'Compressing video…' : 'Preparing photo…';
+		}
+		if (offline) return selectedIsVideo ? 'Queue video' : 'Queue picture';
+		return selectedIsVideo ? 'Send video' : 'Send picture';
+	});
+
+	/** What the video compressor is doing / just did (shown under the video preview). */
+	let videoCompressHint = $derived.by(() => {
+		if (preparing) {
+			return preparePercent !== null
+				? `Compressing video on this phone… ${preparePercent}%`
+				: 'Compressing video on this phone…';
+		}
+		if (preparedInfo) {
+			return `Ready: ${preparedInfo.width}×${preparedInfo.height} · ${formatBytes(preparedInfo.bytes)} (from ${formatBytes(preparedInfo.originalBytes)}) — resized on this phone to fit 1080p.`;
+		}
+		return 'Videos are always resized on this phone to fit 1080p and compressed before upload.';
+	});
 
 	/** Human-readable explanation of what the location toggle will do for the chosen photo. */
 	let locationHint = $derived.by(() => {
@@ -195,8 +203,9 @@
 	 * Prepare the chosen file. Photos: read EXIF (GPS + date) and build the JPEG together, so the
 	 * Send button only becomes enabled once both are ready and a quick tap can never send a
 	 * geotagged photo without its location (original EXIF re-attached; GPS removed when the
-	 * location switch is OFF). Videos: keep the original bytes and capture a poster frame in the
-	 * browser (`createVideoPoster`); videos never carry EXIF/location.
+	 * location switch is OFF). Videos: compress on this device into the 1080p/FHD box and capture
+	 * a poster frame from the compressed result (`prepareVideoForUpload`); videos never carry
+	 * EXIF/location.
 	 */
 	async function prepareChosen(file: File, token: number, video: boolean): Promise<void> {
 		try {
@@ -204,11 +213,25 @@
 				if (file.size > LIMITS.maxVideoUploadBytes) {
 					throw new Error('video too large');
 				}
-				const poster = await createVideoPoster(file);
+				preparePercent = 0;
+				const prepared = await prepareVideoForUpload(file, {
+					maxBytes: LIMITS.maxVideoUploadBytes,
+					onProgress: (fraction) => {
+						if (token === fileToken) preparePercent = Math.min(99, Math.round(fraction * 100));
+					}
+				});
 				if (token !== fileToken) return;
-				videoPoster = poster.blob;
+				preparedVideoBlob = prepared.blob;
+				preparedVideoName = prepared.fileName;
+				preparedVideoMime = prepared.mime;
+				videoPoster = prepared.poster;
 				preparedBlob = null;
-				preparedInfo = null;
+				preparedInfo = {
+					width: prepared.width,
+					height: prepared.height,
+					bytes: prepared.blob.size,
+					originalBytes: file.size
+				};
 				exifGps = null;
 				exifTakenAt = null;
 				uploadedMediaId = null;
@@ -231,20 +254,26 @@
 							originalBytes: file.size
 						}
 					: null;
+				preparedVideoBlob = null;
 				videoPoster = null;
 				exifGps = prepared.meta.gps;
 				exifTakenAt = prepared.meta.takenAt;
 				uploadedMediaId = null;
 			}
-		} catch {
+		} catch (err) {
 			if (token === fileToken) {
 				if (video) {
 					const mb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
+					const reason = err instanceof Error ? err.message : '';
 					error =
 						file.size > LIMITS.maxVideoUploadBytes
 							? `That video is too large (max ${mb} MB).`
-							: "Couldn't read that video — try another one (MP4, MOV or WebM).";
+							: reason.startsWith('That video')
+								? reason
+								: "Couldn't read that video — try another one (MP4, MOV or WebM).";
 					videoPoster = null;
+					preparedVideoBlob = null;
+					preparedInfo = null;
 				} else {
 					error = "Couldn't read that image — try another one.";
 					preparedBlob = null;
@@ -256,6 +285,7 @@
 		} finally {
 			if (token === fileToken) {
 				preparing = false;
+				preparePercent = null;
 				stage = 'idle';
 			}
 		}
@@ -274,12 +304,15 @@
 		selectedFile = file;
 		selectedIsVideo = video;
 		preparedBlob = null;
+		preparedVideoBlob = null;
 		preparedInfo = null;
 		videoPoster = null;
 		exifGps = null;
 		exifTakenAt = null;
 		uploadedMediaId = null;
 		pendingClientId = null;
+		uploadPercent = null;
+		preparePercent = null;
 		preparing = true;
 		stage = 'preparing';
 		const token = ++fileToken;
@@ -291,11 +324,16 @@
 		selectedFile = null;
 		selectedIsVideo = false;
 		preparedBlob = null;
+		preparedVideoBlob = null;
+		preparedVideoName = 'video.mp4';
+		preparedVideoMime = 'video/mp4';
 		preparedInfo = null;
 		videoPoster = null;
 		exifGps = null;
 		exifTakenAt = null;
 		uploadedMediaId = null;
+		preparePercent = null;
+		uploadPercent = null;
 		if (previewUrl) URL.revokeObjectURL(previewUrl);
 		previewUrl = null;
 	}
@@ -329,12 +367,12 @@
 	): SendQueuePayload {
 		const video = selectedIsVideo;
 		const title = video ? 'Video' : 'Photo';
-		const detail = video
-			? selectedFile
-				? `Video · ${formatBytes(selectedFile.size)}`
-				: 'Video'
-			: preparedInfo
-				? `${preparedInfo.width}×${preparedInfo.height} · ${formatBytes(preparedInfo.bytes)}`
+		const detail = preparedInfo
+			? `${preparedInfo.width}×${preparedInfo.height} · ${formatBytes(preparedInfo.bytes)}`
+			: video
+				? preparedVideoBlob
+					? `Video · ${formatBytes(preparedVideoBlob.size)}`
+					: 'Video'
 				: preparedBlob
 					? formatBytes(preparedBlob.size)
 					: 'Ready to send';
@@ -349,15 +387,16 @@
 		};
 		if (mediaId) return { ...base, mediaId };
 		if (video) {
+			const videoBlob = preparedVideoBlob ?? selectedFile;
 			return {
 				...base,
 				isVideo: true,
-				...(selectedFile
+				...(videoBlob
 					? {
-							file: selectedFile,
-							fileName: selectedFile.name || 'video.mp4',
-							fileType: selectedFile.type || 'video/mp4',
-							sizeBytes: selectedFile.size
+							file: videoBlob,
+							fileName: preparedVideoName || selectedFile?.name || 'video.mp4',
+							fileType: preparedVideoMime || selectedFile?.type || 'video/mp4',
+							sizeBytes: videoBlob.size
 						}
 					: {}),
 				poster: videoPoster,
@@ -433,7 +472,7 @@
 		}
 		// Validate the prepared draft before touching the network or the queue.
 		if (selectedIsVideo) {
-			if (!selectedFile || !videoPoster) {
+			if (!selectedFile || !videoPoster || !preparedVideoBlob) {
 				stage = 'idle';
 				error = 'Pick a video first.';
 				return;
@@ -455,14 +494,15 @@
 		}
 		try {
 			stage = 'uploading';
+			uploadPercent = null;
 			if (!uploadedMediaId) {
 				const form = new FormData();
-				if (selectedIsVideo && selectedFile && videoPoster) {
-					// Videos keep their original bytes; the browser-captured poster is the thumbnail.
+				if (selectedIsVideo && selectedFile && videoPoster && preparedVideoBlob) {
+					// Videos are already compressed to the 1080p box; the poster is the thumbnail.
 					form.append(
 						'file',
-						new File([selectedFile], selectedFile.name || 'video.mp4', {
-							type: selectedFile.type || 'video/mp4'
+						new File([preparedVideoBlob], preparedVideoName || 'video.mp4', {
+							type: preparedVideoMime || 'video/mp4'
 						})
 					);
 					form.append('poster', new File([videoPoster], 'poster.jpg', { type: 'image/jpeg' }));
@@ -471,8 +511,13 @@
 					// Tell the server to keep the stored master compact too (1080p box, ≤ 512 KB).
 					if (compressPhoto) form.append('preset', 'compact');
 				}
-				const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form);
+				const uploaded = await api.upload<{ media: { id: string } }>('/api/v1/media', form, {
+					onProgress: ({ percent }) => {
+						uploadPercent = percent;
+					}
+				});
 				uploadedMediaId = uploaded.media.id;
+				uploadPercent = null;
 			}
 			stage = 'sending';
 			const payload: Record<string, unknown> = {
@@ -574,14 +619,35 @@
 				{/if}
 				{#if preparing}
 					<div
-						class="absolute inset-0 flex items-center justify-center bg-[var(--scrim)] text-sm font-semibold text-white"
+						class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[var(--scrim)] px-6 text-sm font-semibold text-white"
 						role="status"
 						aria-live="polite"
 					>
-						{selectedIsVideo ? 'Preparing video…' : 'Preparing photo…'}
+						<span>
+							{selectedIsVideo ? 'Compressing video…' : 'Preparing photo…'}
+						</span>
+						{#if selectedIsVideo && preparePercent !== null}
+							<UploadProgressBar
+								percent={preparePercent}
+								label="Compressing video"
+								tone="bg-[var(--butter)]"
+								readoutClass="text-white"
+								testid="picture-compress"
+								class="w-44"
+							/>
+						{/if}
 					</div>
 				{/if}
 			</div>
+			{#if stage === 'uploading' && uploadPercent !== null && !offline}
+				<UploadProgressBar
+					percent={uploadPercent}
+					label={selectedIsVideo ? 'Uploading video' : 'Uploading photo'}
+					tone={selectedIsVideo ? 'bg-[var(--sky)]' : 'bg-[var(--coral)]'}
+					testid="picture-upload"
+					class="mt-2.5"
+				/>
+			{/if}
 			<div class="mt-3 grid grid-cols-2 gap-2">
 				<button
 					type="button"
@@ -667,7 +733,7 @@
 		{/if}
 
 		{#if selectedIsVideo}
-			<!-- Videos keep their original bytes and have no EXIF GPS; location stays a photo-only feature. -->
+			<!-- Videos are compressed to the 1080p box and have no EXIF GPS; location stays a photo-only feature. -->
 			<div
 				class="mt-3 flex items-start gap-3 rounded-[18px] border-2 border-dashed border-[var(--hairline)] bg-[var(--sunken)] px-3.5 py-3"
 			>
@@ -678,6 +744,13 @@
 					<p class="font-display text-[15px] leading-tight">Videos don't save a location</p>
 					<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">
 						Location is only attached to photos — this video will be sent without one.
+					</p>
+					<p
+						class="mt-1.5 text-xs leading-snug text-[var(--ink-soft)]"
+						data-video-compress-hint
+						aria-live="polite"
+					>
+						{videoCompressHint}
 					</p>
 				</div>
 			</div>

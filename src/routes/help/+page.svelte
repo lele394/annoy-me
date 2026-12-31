@@ -172,7 +172,7 @@
 			</div>
 			<div>
 				<dt class="font-semibold">The picture or video won't upload</dt>
-				<dd class="text-[var(--ink-soft)]">Photos are shrunk on your phone to keep them quick (max ~2560 px). Send photos are additionally compressed on your phone to 1080p and about 512 KB by default (switch "Compress photo for sending" off to send the full size); trip photos are never compressed. Videos keep their original size and must be MP4, MOV or WebM, up to 90 MB. If one still fails, try a screenshot, a smaller image or a shorter video.</dd>
+				<dd class="text-[var(--ink-soft)]">Photos are shrunk on your phone to keep them quick (max ~2560 px). Send photos are additionally compressed on your phone to 1080p and about 512 KB by default (switch "Compress photo for sending" off to send the full size); trip photos are never compressed. Videos are always compressed on your phone and rescaled to fit 1080p/FHD before upload (source up to 90 MB, MP4, MOV or WebM) — Chat/Spicy videos are kept at or below 60 MB after compression. If one still fails, try a screenshot, a smaller image or a shorter video.</dd>
 			</div>
 		</dl>
 	</section>
