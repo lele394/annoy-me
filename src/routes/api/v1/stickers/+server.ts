@@ -1,4 +1,4 @@
-import { api, json, ApiError } from '#lib/server/http.ts';
+import { api, json, ApiError, parseMultipartForm } from '#lib/server/http.ts';
 import { requireAuth } from '#lib/server/guards.ts';
 import { checkRateLimit } from '#lib/server/rate-limit.ts';
 import { createSticker, listStickers } from '#lib/server/services/stickers.ts';
@@ -22,12 +22,10 @@ export const GET = api(async (event) => {
 export const POST = api(async (event) => {
 	const auth = requireAuth(event);
 	checkRateLimit(`stickers:upload:${auth.user.id}`, LIMITS.stickerUploadsPerHour, 60 * 60 * 1000);
-	let form: FormData;
-	try {
-		form = await event.request.formData();
-	} catch {
-		throw new ApiError(400, 'validation_error', 'Send the sticker as multipart/form-data in a field named "file".');
-	}
+	const form = await parseMultipartForm(
+		event.request,
+		'Send the sticker as multipart/form-data in a field named "file".'
+	);
 	const file = form.get('file');
 	if (!(file instanceof File)) {
 		throw new ApiError(400, 'validation_error', 'No sticker image was uploaded.');

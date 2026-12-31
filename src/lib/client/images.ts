@@ -848,15 +848,24 @@ export async function prepareCompactImage(
 	}
 }
 
-/** Trip photos: same as `prepareImage`, plus the file-date fallback for `takenAt`. */
+/**
+ * Trip photos: same as `prepareImage`, plus the file-date fallback for `takenAt`. With
+ * `compact: true` the photo goes through the compact 1080p/≤ maxBytes pipeline instead — only
+ * used as an emergency "Increase compression" pass when the server's upload limit is too small
+ * for the normal trip photo.
+ */
 export async function prepareTripImage(
 	file: File,
-	opts: PrepareImageOptions = {}
-): Promise<{ blob: Blob; meta: TripImageMeta }> {
-	const prepared = await prepareImage(file, opts);
+	opts: PrepareImageOptions & { compact?: boolean } = {}
+): Promise<{ blob: Blob; meta: TripImageMeta; width: number; height: number }> {
+	const prepared = opts.compact
+		? await prepareCompactImage(file, { keepLocation: opts.keepLocation, maxBytes: opts.maxBytes })
+		: await prepareImage(file, opts);
 	const takenAt = tripTakenAt(prepared.meta.takenAt, file);
 	return {
 		blob: prepared.blob,
+		width: prepared.width,
+		height: prepared.height,
 		meta: {
 			gps: prepared.meta.gps,
 			takenAt,

@@ -1,4 +1,4 @@
-import { api, json, ApiError } from '#lib/server/http.ts';
+import { api, json, ApiError, parseMultipartForm } from '#lib/server/http.ts';
 import { requireAuth } from '#lib/server/guards.ts';
 import { checkRateLimit } from '#lib/server/rate-limit.ts';
 import {
@@ -70,16 +70,10 @@ export const GET = api(async (event) => {
 export const POST = api(async (event) => {
 	const auth = requireAuth(event);
 	checkRateLimit(`spicy:upload:${auth.user.id}`, 240, 60 * 60 * 1000);
-	let form: FormData;
-	try {
-		form = await event.request.formData();
-	} catch {
-		throw new ApiError(
-			400,
-			'validation_error',
-			'Send the encrypted item as multipart/form-data fields "full", "thumb" and "meta".'
-		);
-	}
+	const form = await parseMultipartForm(
+		event.request,
+		'Send the encrypted item as multipart/form-data fields "full", "thumb" and "meta".'
+	);
 	const full = form.get('full');
 	const thumb = form.get('thumb');
 	const meta = form.get('meta');

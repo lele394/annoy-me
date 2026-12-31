@@ -18,9 +18,17 @@
 	import type { Message, Role } from '#lib/shared/types.ts';
 	import DrawingCanvas from '#lib/components/DrawingCanvas.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import MediaTooBigDialog from '#lib/components/MediaTooBigDialog.svelte';
 	import OfflineNotice from '#lib/components/OfflineNotice.svelte';
 	import SendSuccess from '#lib/components/SendSuccess.svelte';
 	import Switch from '#lib/components/Switch.svelte';
+	import {
+		TooBigController,
+		isTooLargeApiError,
+		serverUploadLimit,
+		tooBigAskFromError
+	} from '#lib/client/upload-guard.svelte.ts';
+	import { multipartRequestBytes } from '#lib/shared/upload-limits.ts';
 
 	interface CanvasApi {
 		exportPng: (size?: number) => Promise<Blob | null>;
@@ -42,8 +50,10 @@
 	let preview = $state(true);
 	let drawHasInk = $state(false);
 	let stage = $state<'idle' | 'uploading' | 'sending'>('idle');
-	/** 0–100 while the drawing PNG is uploading (null otherwise). */
+	/** 0â€“100 while the drawing PNG is uploading (null otherwise). */
 	let uploadPercent = $state<number | null>(null);
+	/** "This media is too big" preflight dialog (server per-request body limit). */
+	const tooBig = new TooBigController();
 	let error = $state<string | null>(null);
 	let pendingClientId = $state<string | null>(null);
 	let uploadedMediaId = $state<string | null>(null);
@@ -57,10 +67,10 @@
 	let valid = $derived(drawHasInk && trimmedCaption.length <= maxCaptionLength);
 	let sendLabel = $derived.by(() => {
 		if (stage === 'uploading') {
-			if (offline) return 'Queueing…';
-			return uploadPercent !== null ? `Uploading ${uploadPercent}%…` : 'Uploading…';
+			if (offline) return 'Queueingâ€¦';
+			return uploadPercent !== null ? `Uploading ${uploadPercent}%â€¦` : 'Uploadingâ€¦';
 		}
-		if (stage === 'sending') return offline ? 'Queueing…' : 'Sending…';
+		if (stage === 'sending') return offline ? 'Queueingâ€¦' : 'Sendingâ€¦';
 		return offline ? 'Queue drawing' : 'Send drawing';
 	});
 
@@ -87,7 +97,7 @@
 			kind: 'drawing',
 			title: 'Drawing',
 			summary: shortQueueSummary(trimmedCaption, 'Doodle'),
-			detail: imageBlob ? `PNG · ${formatBytes(imageBlob.size)}` : 'Ready to send',
+			detail: imageBlob ? `PNG Â· ${formatBytes(imageBlob.size)}` : 'Ready to send',
 			body: trimmedCaption || undefined,
 			preview,
 			...(mediaId
@@ -111,11 +121,26 @@
 		uploadedMediaId = null;
 		sentQueued = true;
 		noteSent('Doodle queued', true);
-		toasts.show("Queued — sends when you're back online", 'success');
+		toasts.show("Queued â€” sends when you're back online", 'success');
 		sent = true;
 	}
 
-	async function send(): Promise<void> {
+	/** Preflight the drawing PNG against the server's per-request upload limit. */
+	async function confirmUploadSize(blob: Blob, ignoreLimit: boolean): Promise<boolean> {
+		if (ignoreLimit) return true;
+		const limit = serverUploadLimit();
+		const total = multipartRequestBytes(blob.size);
+		if (limit === null || total <= limit) return true;
+		const choice = await tooBig.ask({
+			label: 'drawing',
+			sizeBytes: total,
+			limitBytes: limit,
+			canCompress: false
+		});
+		return choice === 'ignore';
+	}
+
+	async function send(ignoreLimit = false): Promise<void> {
 		if (busy || !valid) return;
 		error = null;
 		if (!pendingClientId) pendingClientId = newUuid();
@@ -127,6 +152,10 @@
 				if (!imageBlob) {
 					stage = 'idle';
 					error = 'Draw something first.';
+					return;
+				}
+				if (!(await confirmUploadSize(imageBlob, ignoreLimit))) {
+					stage = 'idle';
 					return;
 				}
 				await queueAndFinish(clientId, imageBlob);
@@ -144,6 +173,10 @@
 				if (!imageBlob) {
 					stage = 'idle';
 					error = 'Draw something first.';
+					return;
+				}
+				if (!(await confirmUploadSize(imageBlob, ignoreLimit))) {
+					stage = 'idle';
 					return;
 				}
 				const form = new FormData();
@@ -171,9 +204,24 @@
 			uploadedMediaId = null;
 			sentQueued = false;
 			noteSent('Doodle sent');
-			toasts.show('Doodle sent ✏️', 'success');
+			toasts.show('Doodle sent âœï¸', 'success');
 			sent = true;
 		} catch (err) {
+			if (isTooLargeApiError(err)) {
+				stage = 'idle';
+				uploadPercent = null;
+				error = null;
+				const choice = await tooBig.ask(
+					tooBigAskFromError(
+						err,
+						'drawing',
+						multipartRequestBytes(imageBlob?.size ?? 0),
+						false
+					)
+				);
+				if (choice === 'ignore') void send(true);
+				return;
+			}
 			if (isQueueableSendError(err)) {
 				try {
 					await queueAndFinish(clientId, imageBlob);
@@ -279,7 +327,7 @@
 </script>
 
 <svelte:head>
-	<title>Draw · Annoy Me</title>
+	<title>Draw Â· Annoy Me</title>
 </svelte:head>
 
 <!--
@@ -380,7 +428,7 @@
 				id="draw-caption"
 				class="input !min-h-[46px] min-w-0 flex-1 !rounded-[16px] !px-3 !py-2 !text-[15px]"
 				type="text"
-				placeholder="Add a caption (optional)…"
+				placeholder="Add a caption (optional)â€¦"
 				maxlength={maxCaptionLength}
 				value={caption}
 				autocomplete="off"
@@ -407,7 +455,7 @@
 		</form>
 
 		{#if trimmedCaption.length > 0}
-			<!-- Only matters when there's a caption (no caption already falls back to "✏️ Sent you a drawing"). -->
+			<!-- Only matters when there's a caption (no caption already falls back to "âœï¸ Sent you a drawing"). -->
 			<div
 				class="draw-preview-row flex shrink-0 items-center justify-between gap-3 rounded-[16px] border-2 border-[var(--hairline)] bg-[var(--card)] px-3 py-1.5"
 			>
@@ -422,4 +470,5 @@
 			</div>
 		{/if}
 	{/if}
+	<MediaTooBigDialog controller={tooBig} oncompress={() => {}} />
 </main>

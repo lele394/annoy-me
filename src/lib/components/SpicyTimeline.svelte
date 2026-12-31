@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api.ts';
-	import { formatClock, dayLabel, formatDurationMs } from '#lib/client/format.ts';
+	import { formatBytes, formatClock, dayLabel, formatDurationMs } from '#lib/client/format.ts';
 	import { isVideoFile } from '#lib/client/images.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { prepareSpicyImage, prepareSpicyVideo } from '#lib/client/spicy-images.ts';
@@ -9,6 +9,15 @@
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
+	import {
+		budgetForEncryptedBlob,
+		budgetForEncryptedLarge,
+		encryptedBlobBytes,
+		encryptedLargeBytes,
+		formatLimitBytes,
+		multipartRequestBytes
+	} from '#lib/shared/upload-limits.ts';
+	import { TooBigController, serverUploadLimit } from '#lib/client/upload-guard.svelte.ts';
 	import { groupByDay } from '#lib/shared/day-group.ts';
 	import {
 		likeFilterValue,
@@ -38,6 +47,7 @@
 	import Icon from './Icon.svelte';
 	import LikeBadges from './LikeBadges.svelte';
 	import LikeSummary from './LikeSummary.svelte';
+	import MediaTooBigDialog from './MediaTooBigDialog.svelte';
 	import UploadProgressBar from './UploadProgressBar.svelte';
 	import Pip from './Pip.svelte';
 	import Sheet from './Sheet.svelte';
@@ -465,7 +475,25 @@
 	let addProgress = $state('');
 	/** 0–100 while a video compresses / an item uploads (null during encryption). */
 	let addPercent = $state<number | null>(null);
+	/** "This media is too big" preflight dialog (server per-request body limit). */
+	const tooBig = new TooBigController();
+	/** Re-compresses the pending item paused on the too-big dialog (set by submitAdd). */
+	let tooBigCompressHandler: (() => Promise<void>) | null = null;
 	let addError = $state<string | null>(null);
+
+	async function onTooBigCompress(): Promise<void> {
+		if (!tooBigCompressHandler) return;
+		tooBig.setBusy(true, null);
+		tooBig.setProgress(null);
+		try {
+			await tooBigCompressHandler();
+		} catch (err) {
+			tooBig.setBusy(
+				false,
+				err instanceof Error && err.message ? err.message : "Couldn't compress that item enough."
+			);
+		}
+	}
 
 	const pendingPreviewUrls = new Set<string>();
 
@@ -560,66 +588,128 @@
 			while (pending.length > 0) {
 				const current = pending[0];
 				const total = added + pending.length;
-				let meta: SpicyImageMeta;
+				let meta!: SpicyImageMeta;
 				let fullCipher: Blob;
 				let thumbCipher: Blob;
 				let metaPlain: Uint8Array;
-				let localThumb: Blob;
-				if (current.video) {
-					// Videos: compressed to the 1080p/FHD box (≤ 60 MB output) in chunked AES-GCM + canvas
-					// poster JPEG + encrypted JSON meta.
-					addProgress = 'Compressing video…';
-					addPercent = 0;
-					const prepared = await prepareSpicyVideo(current.file, {
-						onProgress: (fraction) => {
-							addPercent = Math.min(99, Math.round(fraction * 100));
-							addProgress = `Compressing video ${addPercent}%…`;
+				let fullPlain!: Blob;
+				let thumbPlain!: Blob;
+				let localThumb!: Blob;
+				/** Prepare (or re-prepare under a tighter budget) the plaintext blobs for this item. */
+				const preparePlain = async (
+					maxEdgesBytes: number | undefined,
+					onProgress?: (fraction: number) => void
+				): Promise<void> => {
+					if (current.video) {
+						// Videos: compressed to the 1080p/FHD box (≤ 60 MB / tighter budget) in chunked
+						// AES-GCM + canvas poster JPEG + encrypted JSON meta.
+						const prepared = await prepareSpicyVideo(current.file, {
+							...(maxEdgesBytes !== undefined ? { maxBytes: maxEdgesBytes } : {}),
+							onProgress:
+								onProgress ??
+								((fraction) => {
+									addPercent = Math.min(99, Math.round(fraction * 100));
+									addProgress = `Compressing video ${addPercent}%…`;
+								})
+						});
+						meta = {
+							v: 1,
+							caption: text,
+							width: prepared.width,
+							height: prepared.height,
+							kind: 'video',
+							mime: prepared.mime,
+							durationSec: prepared.durationSec
+						};
+						fullPlain = prepared.full;
+						thumbPlain = prepared.thumb;
+						localThumb = prepared.thumb;
+					} else {
+						// Photos: re-encoded canvas JPEGs (metadata stripped) in single-shot AES-GCM.
+						const prepared = await prepareSpicyImage(
+							current.file,
+							maxEdgesBytes !== undefined ? { maxBytes: maxEdgesBytes } : {}
+						);
+						meta = {
+							v: 1,
+							caption: text,
+							width: prepared.width,
+							height: prepared.height,
+							kind: 'image'
+						};
+						fullPlain = prepared.full;
+						thumbPlain = prepared.thumb;
+						localThumb = prepared.thumb;
+					}
+				};
+				addProgress = current.video ? 'Compressing video…' : 'Preparing photo…';
+				addPercent = current.video ? 0 : null;
+				await preparePlain(undefined);
+				addPercent = null;
+				if (disposed) return;
+				// Server upload limit preflight (one request carries full + thumb + meta ciphertext).
+				while (true) {
+					const limit = serverUploadLimit();
+					const metaBytes = new TextEncoder().encode(JSON.stringify(meta)).length + 28;
+					const estimateBytes = () =>
+						multipartRequestBytes(
+							current.video ? encryptedLargeBytes(fullPlain.size) : encryptedBlobBytes(fullPlain.size),
+							encryptedBlobBytes(thumbPlain.size) + metaBytes
+						);
+					const totalEstimate = estimateBytes();
+					if (limit === null || totalEstimate <= limit) break;
+					tooBigCompressHandler = async () => {
+						// Leave room for the thumbnail, encrypted meta and multipart overhead.
+						const metaNow = new TextEncoder().encode(JSON.stringify(meta)).length + 28;
+						const roomForFull =
+							limit - 64 * 1024 - encryptedBlobBytes(thumbPlain.size) - metaNow - 8192;
+						const budget = Math.max(
+							64 * 1024,
+							Math.min(
+								current.video ? budgetForEncryptedLarge(limit) : budgetForEncryptedBlob(limit),
+								roomForFull
+							)
+						);
+						await preparePlain(budget, (fraction) => tooBig.setProgress(fraction * 100));
+						const nextMeta = new TextEncoder().encode(JSON.stringify(meta)).length + 28;
+						const nextTotal = multipartRequestBytes(
+							current.video ? encryptedLargeBytes(fullPlain.size) : encryptedBlobBytes(fullPlain.size),
+							encryptedBlobBytes(thumbPlain.size) + nextMeta
+						);
+						if (nextTotal > limit) {
+							tooBig.setProgress(null);
+							tooBig.setBusy(
+								false,
+								`Still about ${formatBytes(nextTotal)} after compression — the server allows ${formatLimitBytes(limit)} per request. Try a shorter clip.`
+							);
+							return;
 						}
+						tooBig.finish('compressed');
+					};
+					const choice = await tooBig.ask({
+						label: current.video ? 'video' : 'photo',
+						sizeBytes: totalEstimate,
+						limitBytes: limit,
+						canCompress: true
 					});
-					addPercent = null;
-					addProgress = `Encrypting ${added + 1} of ${total}…`;
-					if (disposed) return;
-					meta = {
-						v: 1,
-						caption: text,
-						width: prepared.width,
-						height: prepared.height,
-						kind: 'video',
-						mime: prepared.mime,
-						durationSec: prepared.durationSec
-					};
-					const encrypted = await Promise.all([
-						encryptLargeBlob(key, prepared.full),
-						encryptBlob(key, prepared.thumb),
-						encryptString(key, JSON.stringify(meta))
-					]);
-					fullCipher = encrypted[0];
-					thumbCipher = encrypted[1];
-					metaPlain = encrypted[2];
-					localThumb = prepared.thumb;
-				} else {
-					// Photos: re-encoded canvas JPEGs (metadata stripped) in single-shot AES-GCM.
-					addProgress = `Encrypting ${added + 1} of ${total}…`;
-					addPercent = null;
-					const prepared = await prepareSpicyImage(current.file);
-					if (disposed) return;
-					meta = {
-						v: 1,
-						caption: text,
-						width: prepared.width,
-						height: prepared.height,
-						kind: 'image'
-					};
-					const encrypted = await Promise.all([
-						encryptBlob(key, prepared.full),
-						encryptBlob(key, prepared.thumb),
-						encryptString(key, JSON.stringify(meta))
-					]);
-					fullCipher = encrypted[0];
-					thumbCipher = encrypted[1];
-					metaPlain = encrypted[2];
-					localThumb = prepared.thumb;
+					tooBigCompressHandler = null;
+					if (choice === 'cancel') {
+						addProgress = '';
+						addPercent = null;
+						return;
+					}
+					if (choice === 'ignore') break;
 				}
+				addProgress = `Encrypting ${added + 1} of ${total}…`;
+				addPercent = null;
+				const encrypted = await Promise.all([
+					current.video ? encryptLargeBlob(key, fullPlain) : encryptBlob(key, fullPlain),
+					encryptBlob(key, thumbPlain),
+					encryptString(key, JSON.stringify(meta))
+				]);
+				fullCipher = encrypted[0];
+				thumbCipher = encrypted[1];
+				metaPlain = encrypted[2];
 				addProgress = `Uploading ${added + 1} of ${total}…`;
 				addPercent = 0;
 				const form = new FormData();
@@ -667,6 +757,8 @@
 			adding = false;
 			addProgress = '';
 			addPercent = null;
+			tooBigCompressHandler = null;
+			tooBig.reset();
 		}
 	}
 
@@ -680,6 +772,7 @@
 
 	onDestroy(() => {
 		disposed = true;
+		tooBig.reset();
 		if (ticker) clearInterval(ticker);
 		for (const url of objectUrls) {
 			try {
@@ -1243,3 +1336,5 @@
 		</button>
 	{/if}
 </Sheet>
+
+<MediaTooBigDialog controller={tooBig} oncompress={onTooBigCompress} />

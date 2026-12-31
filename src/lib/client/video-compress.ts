@@ -9,11 +9,7 @@
 import { createVideoPoster } from '#lib/client/images.ts';
 import { LIMITS } from '#lib/shared/constants.ts';
 import { videoExtension, videoMimeForFile } from '#lib/shared/media.ts';
-import {
-	fitVideoBox,
-	planVideoCompression,
-	type VideoCompressionPlan
-} from '#lib/shared/video-compress.ts';
+import { planVideoCompression, type VideoCompressionPlan } from '#lib/shared/video-compress.ts';
 
 export interface VideoCompressOptions {
 	/** Output byte budget (defaults to LIMITS.maxVideoUploadBytes). */
@@ -366,7 +362,17 @@ export async function prepareVideoForUpload(
 	const candidates = supportedRecorderCandidates();
 	let compressedBlob: Blob | null = null;
 	let outputMime = videoMimeForFile(file);
-	for (let round = 0; round < 2 && !compressedBlob && candidates.length > 0; round += 1) {
+	/** Plan that produced `compressedBlob` (may be smaller than the initial 1080p box). */
+	let chosenPlan: VideoCompressionPlan | null = null;
+	/** Last attempt that finished but overshot `maxBytes` (its plan is shrunk for the next try). */
+	let overshoot: { size: number; plan: VideoCompressionPlan } | null = null;
+	const MAX_ATTEMPTS = 3;
+	for (
+		let attempt = 0;
+		attempt < MAX_ATTEMPTS && !compressedBlob && candidates.length > 0;
+		attempt += 1
+	) {
+		let produced = false;
 		for (const candidate of candidates) {
 			if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 			try {
@@ -378,37 +384,52 @@ export async function prepareVideoForUpload(
 					options.onProgress,
 					options.signal
 				);
-				if (blob.size > maxBytes) {
-					// The encoder overshot the budget (or the duration was unknown): retry tighter once.
-					if (round === 0) {
-						plan = {
-							...plan,
-							videoBitsPerSecond: Math.max(100_000, Math.round(plan.videoBitsPerSecond * 0.55))
-						};
-						break;
-					}
-					throw new Error('That video is still too large after compression — try a shorter clip.');
+				produced = true;
+				if (blob.size <= maxBytes) {
+					compressedBlob = blob;
+					outputMime = candidate.mime;
+					chosenPlan = plan;
+					break;
 				}
-				compressedBlob = blob;
-				outputMime = candidate.mime;
+				// The encoder overshot the budget (detailed/noisy frames, or the bitrate hint was not
+				// honoured closely): remember it and retry with a smaller frame box + scaled bitrate.
+				overshoot = { size: blob.size, plan };
 				break;
 			} catch (err) {
 				if ((err as Error)?.name === 'AbortError' || options.signal?.aborted) throw err;
-				if (err instanceof Error && err.message.startsWith('That video is still too large')) throw err;
 				// Try the next recorder MIME candidate; if none works we fall back to the original.
 			}
 		}
+		if (compressedBlob || !produced || !overshoot) break;
+		if (attempt === MAX_ATTEMPTS - 1) {
+			throw new Error('That video is still too large after compression — try a shorter clip.');
+		}
+		// Output size roughly scales with pixel count: shrink both dimensions by the needed factor
+		// (15% safety margin) and scale the bitrate target by the new area (even dims for H.264).
+		const ratio = Math.max(0.2, Math.min(0.85, Math.sqrt((maxBytes / overshoot.size) * 0.85)));
+		const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+		const width = even(overshoot.plan.width * ratio);
+		const height = even(overshoot.plan.height * ratio);
+		if (width < 160 || height < 120) {
+			throw new Error('That video is still too large after compression — try a shorter clip.');
+		}
+		const areaRatio = (width * height) / Math.max(1, overshoot.plan.width * overshoot.plan.height);
+		plan = {
+			...overshoot.plan,
+			width,
+			height,
+			videoBitsPerSecond: Math.max(100_000, Math.round(overshoot.plan.videoBitsPerSecond * areaRatio))
+		};
 	}
 
 	let width = probe.width;
 	let height = probe.height;
-	let sourceWidth = probe.width;
-	let sourceHeight = probe.height;
-	if (compressedBlob) {
-		const fitted = fitVideoBox(probe.width, probe.height);
-		width = fitted.width;
-		height = fitted.height;
-	} else {
+	const sourceWidth = probe.width;
+	const sourceHeight = probe.height;
+	if (compressedBlob && chosenPlan) {
+		width = chosenPlan.width;
+		height = chosenPlan.height;
+	} else if (!compressedBlob) {
 		options.onProgress?.(1);
 	}
 

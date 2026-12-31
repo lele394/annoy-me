@@ -15,7 +15,7 @@
 	} from '#lib/client/chat-outbox.ts';
 	import { online } from '#lib/client/online.svelte.ts';
 	import { outbox } from '#lib/client/outbox.svelte.ts';
-	import { formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
+	import { formatBytes, formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
 	import { isVideoFile } from '#lib/client/images.ts';
 	import {
 		cachedMessages,
@@ -32,6 +32,15 @@
 	} from '#lib/client/idb.ts';
 	import { chatUnread } from '#lib/client/chat-unread.svelte.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
+	import { TooBigController, serverUploadLimit } from '#lib/client/upload-guard.svelte.ts';
+	import {
+		budgetForEncryptedBlob,
+		budgetForEncryptedLarge,
+		encryptedBlobBytes,
+		encryptedLargeBytes,
+		formatLimitBytes,
+		multipartRequestBytes
+	} from '#lib/shared/upload-limits.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { prepareSpicyImage, prepareSpicyVideo } from '#lib/client/spicy-images.ts';
 	import { spicy } from '#lib/client/spicy.svelte.ts';
@@ -85,6 +94,7 @@
 	} from '#lib/shared/types.ts';
 	import ChatSentQuote from './ChatSentQuote.svelte';
 	import Icon from './Icon.svelte';
+	import MediaTooBigDialog from './MediaTooBigDialog.svelte';
 	import MediaViewer from './MediaViewer.svelte';
 	import MessageDetail from './MessageDetail.svelte';
 	import Pip from './Pip.svelte';
@@ -1103,6 +1113,24 @@
 	let sendPercent = $state<number | null>(null);
 	let batchProgress = $state<{ index: number; total: number } | null>(null);
 	let composerError = $state<string | null>(null);
+	/** "This media is too big" preflight dialog (server per-request body limit). */
+	const tooBig = new TooBigController();
+	/** Re-compresses the attachment paused on the too-big dialog (set by sendMessage/sendAttachmentBatch). */
+	let tooBigCompressHandler: (() => Promise<void>) | null = null;
+
+	async function onTooBigCompress(): Promise<void> {
+		if (!tooBigCompressHandler) return;
+		tooBig.setBusy(true, null);
+		tooBig.setProgress(null);
+		try {
+			await tooBigCompressHandler();
+		} catch (err) {
+			tooBig.setBusy(
+				false,
+				err instanceof Error && err.message ? err.message : "Couldn't compress that attachment enough."
+			);
+		}
+	}
 
 	let textareaEl = $state<HTMLTextAreaElement | undefined>(undefined);
 	let libraryInput = $state<HTMLInputElement | undefined>(undefined);
@@ -1429,16 +1457,49 @@
 		}
 	}
 
+	/** Estimated single-request upload size + label + compressibility for one Chat attachment. */
+	function chatUploadEstimate(
+		media: ChatLocalMedia,
+		fullPlain: Blob,
+		thumbPlain: Blob | null
+	): { label: string; canCompress: boolean; sizeBytes: number } {
+		const label =
+			media.kind === 'video'
+				? 'video'
+				: media.kind === 'voice'
+					? 'voice message'
+					: media.kind === 'sticker'
+						? 'sticker'
+						: 'photo';
+		const canCompress = media.kind === 'video' || media.kind === 'image';
+		// Videos upload the encrypted full blob as its own request (the poster is a tiny second one).
+		const sizeBytes =
+			media.kind === 'video' && thumbPlain
+				? multipartRequestBytes(encryptedLargeBytes(fullPlain.size))
+				: multipartRequestBytes(encryptedBlobBytes(fullPlain.size));
+		return { label, canCompress, sizeBytes };
+	}
+
+	function chatCompressionBudget(media: ChatLocalMedia, limitBytes: number): number {
+		return media.kind === 'video'
+			? Math.max(64 * 1024, Math.floor(budgetForEncryptedLarge(limitBytes) * 0.95))
+			: Math.max(32 * 1024, Math.floor(budgetForEncryptedBlob(limitBytes) * 0.95));
+	}
+
 	async function prepareAttachmentMedia(
 		att: PendingAttachment,
-		onProgress?: (fraction: number) => void
+		onProgress?: (fraction: number) => void,
+		maxBytes?: number
 	): Promise<{
 		localMedia: ChatLocalMedia;
 		fullPlain: Blob;
 		thumbPlain: Blob | null;
 	}> {
 		if (att.kind === 'video') {
-			const prepared = await prepareSpicyVideo(att.file, { onProgress });
+			const prepared = await prepareSpicyVideo(att.file, {
+				onProgress,
+				...(maxBytes !== undefined ? { maxBytes } : {})
+			});
 			return {
 				fullPlain: new Blob([prepared.full], { type: prepared.mime }),
 				thumbPlain: prepared.thumb,
@@ -1452,7 +1513,10 @@
 				}
 			};
 		}
-		const prepared = await prepareSpicyImage(att.file);
+		const prepared = await prepareSpicyImage(
+			att.file,
+			maxBytes !== undefined ? { maxBytes } : {}
+		);
 		return {
 			fullPlain: prepared.full,
 			thumbPlain: null,
@@ -1510,10 +1574,66 @@
 				try {
 					sendStage = 'preparing';
 					sendPercent = null;
-					const prepared = await prepareAttachmentMedia(att, (fraction) => {
+					let prepared = await prepareAttachmentMedia(att, (fraction) => {
 						sendPercent = Math.min(99, Math.round(fraction * 100));
 					});
 					sendPercent = null;
+					// Server upload limit preflight: Increase compression / Ignore and upload anyway / Cancel.
+					let itemCancelled = false;
+					let ignoreLimit = false;
+					while (!ignoreLimit) {
+						const limit = serverUploadLimit();
+						const info = chatUploadEstimate(
+							prepared.localMedia,
+							prepared.fullPlain,
+							prepared.thumbPlain
+						);
+						if (limit === null || info.sizeBytes <= limit) break;
+						tooBigCompressHandler = async () => {
+							if (!info.canCompress) {
+								tooBig.setBusy(false, "This kind of file can't be compressed further here.");
+								return;
+							}
+							const budget = chatCompressionBudget(prepared.localMedia, limit);
+							const next = await prepareAttachmentMedia(
+								att,
+								(fraction) => tooBig.setProgress(fraction * 100),
+								budget
+							);
+							const nextInfo = chatUploadEstimate(next.localMedia, next.fullPlain, next.thumbPlain);
+							if (nextInfo.sizeBytes > limit) {
+								tooBig.setProgress(null);
+								tooBig.setBusy(
+									false,
+									`Still about ${formatBytes(nextInfo.sizeBytes)} after compression — the server allows ${formatLimitBytes(limit)} per request. Try a shorter clip.`
+								);
+								return;
+							}
+							prepared = next;
+							tooBig.finish('compressed');
+						};
+						const choice = await tooBig.ask({
+							label: info.label,
+							sizeBytes: info.sizeBytes,
+							limitBytes: limit,
+							canCompress: info.canCompress
+						});
+						tooBigCompressHandler = null;
+						if (choice === 'cancel') {
+							itemCancelled = true;
+							break;
+						}
+						if (choice === 'ignore') {
+							ignoreLimit = true;
+							break;
+						}
+					}
+					if (itemCancelled) {
+						// Put this attachment and all remaining ones back in the composer tray.
+						failed.push(att, ...items.slice(i + 1));
+						i = items.length;
+						continue;
+					}
 					await chatPutBlob(keys.full, prepared.fullPlain);
 					if (prepared.thumbPlain) await chatPutBlob(keys.thumb, prepared.thumbPlain);
 					const optimistic: ChatLocalMessage = {
@@ -1565,14 +1685,16 @@
 					if (!draft.trim()) draft = savedDraft;
 					if (!replyTarget) replyTarget = savedReply;
 				}
-				const reason =
-					firstError instanceof Error && !(firstError as { status?: number }).status
-						? firstError.message
-						: errorMessage(firstError, "Couldn't send those attachments.");
-				composerError =
-					failed.length === items.length
-						? reason
-						: `${failed.length} of ${items.length} couldn't be queued — ${reason}`;
+				if (firstError !== null) {
+					const reason =
+						firstError instanceof Error && !(firstError as { status?: number }).status
+							? firstError.message
+							: errorMessage(firstError, "Couldn't send those attachments.");
+					composerError =
+						failed.length === items.length
+							? reason
+							: `${failed.length} of ${items.length} couldn't be queued — ${reason}`;
+				}
 			}
 			await autoGrow();
 		} finally {
@@ -1580,6 +1702,8 @@
 			sendStage = 'idle';
 			sendPercent = null;
 			batchProgress = null;
+			tooBigCompressHandler = null;
+			tooBig.reset();
 		}
 	}
 
@@ -1636,7 +1760,6 @@
 					durationMs: Math.max(1, Math.round(voiceDurationMs)),
 					posterMime: null
 				};
-				await chatPutBlob(keys.full, fullPlain);
 			} else if (att) {
 				sendStage = 'preparing';
 				sendPercent = null;
@@ -1647,9 +1770,57 @@
 				fullPlain = prepared.fullPlain;
 				thumbPlain = prepared.thumbPlain;
 				localMedia = prepared.localMedia;
-				await chatPutBlob(keys.full, fullPlain);
-				if (thumbPlain) await chatPutBlob(keys.thumb, thumbPlain);
 			}
+
+			// Server upload limit preflight (before storing blobs / queueing): offers Increase
+			// compression, Ignore and upload anyway, or Cancel (leaves the draft + attachment intact).
+			let ignoreLimit = false;
+			while (!ignoreLimit) {
+				const limit = serverUploadLimit();
+				const info =
+					localMedia && fullPlain ? chatUploadEstimate(localMedia, fullPlain, thumbPlain) : null;
+				if (!info || limit === null || info.sizeBytes <= limit) break;
+				tooBigCompressHandler = async () => {
+					if (!att || !info.canCompress || !localMedia) {
+						tooBig.setBusy(false, "This kind of message can't be compressed further here.");
+						return;
+					}
+					const budget = chatCompressionBudget(localMedia, limit);
+					const next = await prepareAttachmentMedia(
+						att,
+						(fraction) => tooBig.setProgress(fraction * 100),
+						budget
+					);
+					const nextInfo = chatUploadEstimate(next.localMedia, next.fullPlain, next.thumbPlain);
+					if (nextInfo.sizeBytes > limit) {
+						tooBig.setProgress(null);
+						tooBig.setBusy(
+							false,
+							`Still about ${formatBytes(nextInfo.sizeBytes)} after compression — the server allows ${formatLimitBytes(limit)} per request. Try a shorter clip.`
+						);
+						return;
+					}
+					fullPlain = next.fullPlain;
+					thumbPlain = next.thumbPlain;
+					localMedia = next.localMedia;
+					tooBig.finish('compressed');
+				};
+				const choice = await tooBig.ask({
+					label: info.label,
+					sizeBytes: info.sizeBytes,
+					limitBytes: limit,
+					canCompress: info.canCompress && att !== null
+				});
+				tooBigCompressHandler = null;
+				if (choice === 'cancel') return;
+				if (choice === 'ignore') {
+					ignoreLimit = true;
+					break;
+				}
+			}
+			if (!localMedia || !fullPlain) throw new Error('Missing attachment.');
+			await chatPutBlob(keys.full, fullPlain);
+			if (thumbPlain) await chatPutBlob(keys.thumb, thumbPlain);
 
 			// 2) Save the message locally and queue it in the durable outbox. Online it flushes right
 			//    away (encrypt → upload ciphertext → relay); offline it waits as "queued" and sends
@@ -1709,6 +1880,8 @@
 			sending = false;
 			sendStage = 'idle';
 			sendPercent = null;
+			tooBigCompressHandler = null;
+			tooBig.reset();
 		}
 	}
 
@@ -1780,6 +1953,17 @@
 		if (!stickerBlob) {
 			toasts.show("Couldn't load that sticker yet — try again in a moment.", 'error');
 			return;
+		}
+		const stickerLimit = serverUploadLimit();
+		const stickerRequestBytes = multipartRequestBytes(encryptedBlobBytes(stickerBlob.size));
+		if (stickerLimit !== null && stickerRequestBytes > stickerLimit) {
+			const choice = await tooBig.ask({
+				label: 'sticker',
+				sizeBytes: stickerRequestBytes,
+				limitBytes: stickerLimit,
+				canCompress: false
+			});
+			if (choice !== 'ignore') return;
 		}
 		stopLocalTyping();
 		sending = true;
@@ -2900,6 +3084,8 @@
 
 	onDestroy(() => {
 		disposed = true;
+		tooBig.reset();
+		tooBigCompressHandler = null;
 		stopTypingStream();
 		stopLocalTyping();
 		sendChatPresence(false);
@@ -4027,4 +4213,6 @@
 	{#if viewer}
 		<MediaViewer items={viewer.items} index={viewer.index} onclose={closeViewer} />
 	{/if}
+
+	<MediaTooBigDialog controller={tooBig} oncompress={onTooBigCompress} />
 </div>

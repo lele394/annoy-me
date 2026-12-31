@@ -699,6 +699,7 @@ export function getMe(auth: AuthContext): Me {
 			maxTextLength: LIMITS.maxTextLength,
 			maxCaptionLength: LIMITS.maxCaptionLength,
 			maxUploadBytes: LIMITS.maxUploadBytes,
+			bodySizeLimitBytes: config.bodySizeLimitBytes,
 			serverTime: new Date().toISOString()
 		}
 	};

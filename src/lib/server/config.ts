@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { DEFAULT_BODY_SIZE_LIMIT, parseByteSizeLimit } from '#lib/shared/upload-limits.ts';
 
 let envFileLoaded = false;
 
@@ -41,6 +42,9 @@ const EnvSchema = z.object({
 	PORT: z.coerce.number().int().min(1).max(65535).default(3000),
 	HOST: z.string().default('127.0.0.1'),
 	ORIGIN: z.string().optional(),
+	// adapter-node's own request body cap (e.g. 100M, 13M, 512K). Exposed to clients via /me so the
+	// app can preflight oversized media instead of letting the server reject the request body.
+	BODY_SIZE_LIMIT: z.string().optional(),
 	DATA_DIR: z.string().optional(),
 	// Where `npm run backup` and the in-app "Reset install" put backup sets (default ./backups).
 	BACKUP_DIR: z.string().optional(),
@@ -66,6 +70,12 @@ export interface AppConfig {
 	port: number;
 	host: string;
 	origin: string;
+	/**
+	 * The per-request body cap adapter-node enforces (`BODY_SIZE_LIMIT`, default 512 KB in
+	 * production), parsed to bytes. `null` in dev/test when unset (vite dev / tests do not apply
+	 * adapter-node's limit), so the client skips the preflight warning there.
+	 */
+	bodySizeLimitBytes: number | null;
 	dataDir: string;
 	/** Regular uploads (Chat / Send / drawings / voice): `<DATA_DIR>/uploads`. */
 	uploadsDir: string;
@@ -104,6 +114,12 @@ function buildConfig(): AppConfig {
 	const env = parsed.data;
 	const isProd = env.NODE_ENV === 'production';
 	const isTest = env.NODE_ENV === 'test';
+	const bodyLimitRaw = env.BODY_SIZE_LIMIT?.trim();
+	const bodySizeLimitBytes = bodyLimitRaw
+		? parseByteSizeLimit(bodyLimitRaw, DEFAULT_BODY_SIZE_LIMIT)
+		: isProd
+			? DEFAULT_BODY_SIZE_LIMIT
+			: null;
 	let origin = (env.ORIGIN ?? (isProd ? '' : 'http://localhost:5173')).replace(/\/+$/, '');
 	if (!origin) throw new Error('ORIGIN must be set in production (e.g. https://annoy.example.com)');
 	if (isProd && /^https?:\/\/(0\.0\.0\.0|\[::\])(:|\/|$)/i.test(origin)) {
@@ -136,6 +152,7 @@ function buildConfig(): AppConfig {
 		port: env.PORT,
 		host: env.HOST,
 		origin,
+		bodySizeLimitBytes,
 		dataDir,
 		uploadsDir: path.join(dataDir, 'uploads'),
 		tripsDir: path.join(dataDir, 'trips'),

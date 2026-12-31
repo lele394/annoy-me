@@ -5,6 +5,16 @@
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
 	import { isVideoFile, prepareTripImage, readTripVideoMeta } from '#lib/client/images.ts';
 	import { prepareVideoForUpload } from '#lib/client/video-compress.ts';
+	import {
+		TooBigController,
+		isTooLargeApiError,
+		serverUploadLimit
+	} from '#lib/client/upload-guard.svelte.ts';
+	import {
+		formatLimitBytes,
+		mediaBudgetBytes,
+		multipartRequestBytes
+	} from '#lib/shared/upload-limits.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
 	import { DEFAULT_ACCENTS, resolveAccentColor } from '#lib/shared/accents.ts';
 	import {
@@ -18,7 +28,7 @@
 		slideWindowDown,
 		slideWindowUp
 	} from '#lib/shared/window.ts';
-	import { formatCoords, formatDateTime } from '#lib/client/format.ts';
+	import { formatBytes, formatCoords, formatDateTime } from '#lib/client/format.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
@@ -27,6 +37,7 @@
 	import Pip from '#lib/components/Pip.svelte';
 	import Sheet from '#lib/components/Sheet.svelte';
 	import Switch from '#lib/components/Switch.svelte';
+	import MediaTooBigDialog from '#lib/components/MediaTooBigDialog.svelte';
 	import TripImageDetail from '#lib/components/TripImageDetail.svelte';
 	import TripMap from '#lib/components/TripMap.svelte';
 	import UploadProgressBar from '#lib/components/UploadProgressBar.svelte';
@@ -73,6 +84,24 @@
 	/** Current file's phase (compressing/uploading) + 0–100 progress while a batch uploads. */
 	let uploadLabel = $state('');
 	let uploadPercent = $state(0);
+	/** "This media is too big" preflight dialog (server per-request body limit). */
+	const tooBig = new TooBigController();
+	/** Re-compresses the file currently paused on the too-big dialog (set by addFiles). */
+	let tooBigCompressHandler: (() => Promise<void>) | null = null;
+
+	async function onTooBigCompress(): Promise<void> {
+		if (!tooBigCompressHandler) return;
+		tooBig.setBusy(true, null);
+		tooBig.setProgress(null);
+		try {
+			await tooBigCompressHandler();
+		} catch (err) {
+			tooBig.setBusy(
+				false,
+				err instanceof Error && err.message ? err.message : "Couldn't compress that file enough."
+			);
+		}
+	}
 	/** Popup after a batch: duplicate pictures that were skipped, and who already uploaded them. */
 	let duplicatePopup = $state<{
 		count: number;
@@ -378,7 +407,9 @@
 		const duplicateCounts = new Map<string, number>();
 		let firstError = '';
 		try {
+			let stopBatch = false;
 			for (const file of files) {
+				if (stopBatch) break;
 				uploadLabel = isVideoFile(file) ? 'Preparing video…' : 'Preparing photo…';
 				uploadPercent = 0;
 				try {
@@ -411,6 +442,46 @@
 									: "Couldn't read that video — try another one (MP4, MOV or WebM)."
 							);
 						}
+						// Server upload limit preflight: Increase compression / Ignore and upload anyway / Cancel.
+						while (true) {
+							const limit = serverUploadLimit();
+							const total = multipartRequestBytes(prepared.blob.size, prepared.poster.size);
+							if (limit === null || total <= limit) break;
+							tooBigCompressHandler = async () => {
+								const budget = Math.max(
+									128 * 1024,
+									Math.floor(mediaBudgetBytes(limit, 256 * 1024) * 0.9)
+								);
+								const next = await prepareVideoForUpload(file, {
+									maxBytes: budget,
+									onProgress: (fraction) => tooBig.setProgress(fraction * 100)
+								});
+								const nextTotal = multipartRequestBytes(next.blob.size, next.poster.size);
+								if (nextTotal > limit) {
+									tooBig.setProgress(null);
+									tooBig.setBusy(
+										false,
+										`Still about ${formatBytes(nextTotal)} after compression — the server allows ${formatLimitBytes(limit)} per request. Try a shorter clip.`
+									);
+									return;
+								}
+								prepared = next;
+								tooBig.finish('compressed');
+							};
+							const choice = await tooBig.ask({
+								label: 'video',
+								sizeBytes: total,
+								limitBytes: limit,
+								canCompress: true
+							});
+							tooBigCompressHandler = null;
+							if (choice === 'cancel') {
+								stopBatch = true;
+								break;
+							}
+							if (choice === 'ignore') break;
+						}
+						if (stopBatch) continue;
 						uploadLabel = 'Uploading video…';
 						uploadPercent = 0;
 						const form = new FormData();
@@ -434,7 +505,48 @@
 					// Photos: read the image's own metadata from the original file, downscale to JPEG
 					// and re-attach its EXIF to that JPEG (so the stored/served file keeps its tags).
 					// With the location switch OFF the EXIF stays but its GPS tags are removed.
-					const prepared = await prepareTripImage(file, { maxBytes, keepLocation });
+					let prepared = await prepareTripImage(file, { maxBytes, keepLocation });
+					// Server upload limit preflight: compact re-encode / Ignore / Cancel.
+					while (true) {
+						const limit = serverUploadLimit();
+						const total = multipartRequestBytes(prepared.blob.size);
+						if (limit === null || total <= limit) break;
+						tooBigCompressHandler = async () => {
+							const budget = Math.min(
+								LIMITS.sendPhotoMaxBytes,
+								Math.max(32 * 1024, Math.floor(mediaBudgetBytes(limit) * 0.9))
+							);
+							const next = await prepareTripImage(file, {
+								maxBytes: budget,
+								keepLocation,
+								compact: true
+							});
+							const nextTotal = multipartRequestBytes(next.blob.size);
+							if (nextTotal > limit) {
+								tooBig.setProgress(null);
+								tooBig.setBusy(
+									false,
+									`Still about ${formatBytes(nextTotal)} after compression — the server allows ${formatLimitBytes(limit)} per request.`
+								);
+								return;
+							}
+							prepared = next;
+							tooBig.finish('compressed');
+						};
+						const choice = await tooBig.ask({
+							label: 'photo',
+							sizeBytes: total,
+							limitBytes: limit,
+							canCompress: true
+						});
+						tooBigCompressHandler = null;
+						if (choice === 'cancel') {
+							stopBatch = true;
+							break;
+						}
+						if (choice === 'ignore') break;
+					}
+					if (stopBatch) continue;
 					const meta = prepared.meta;
 					const blob = prepared.blob;
 					// Phone-extracted metadata (geotag + capture date) is sent as separate JSON fields
@@ -477,6 +589,12 @@
 								duplicateCounts.set(name, (duplicateCounts.get(name) ?? 0) + 1);
 							}
 						}
+					} else if (isTooLargeApiError(err)) {
+						// Server rejected the upload as too big (limit changed after the preflight, or
+						// "Ignore and upload anyway" was chosen): count it as failed with the server's
+						// clear limit message.
+						failed += 1;
+						if (failed === 1) firstError = err.message;
 					} else {
 						failed += 1;
 						if (failed === 1) firstError = errorMessage(err, "Couldn't add that file.");
@@ -489,6 +607,8 @@
 			uploading = false;
 			uploadPercent = 0;
 			uploadLabel = '';
+			tooBigCompressHandler = null;
+			tooBig.reset();
 		}
 		if (metaEntries.length > 0) photoMetaReport = { entries: metaEntries };
 		if (added > 0) await load(false);
@@ -1080,3 +1200,5 @@
 		</div>
 	{/if}
 </Sheet>
+
+<MediaTooBigDialog controller={tooBig} oncompress={onTooBigCompress} />

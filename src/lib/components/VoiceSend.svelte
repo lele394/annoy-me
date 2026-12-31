@@ -16,12 +16,22 @@
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { newUuid } from '#lib/client/uuid.ts';
 	import Icon from './Icon.svelte';
+	import MediaTooBigDialog from './MediaTooBigDialog.svelte';
 	import SendSuccess from './SendSuccess.svelte';
 	import UploadProgressBar from './UploadProgressBar.svelte';
+	import {
+		TooBigController,
+		isTooLargeApiError,
+		serverUploadLimit,
+		tooBigAskFromError
+	} from '#lib/client/upload-guard.svelte.ts';
+	import { multipartRequestBytes } from '#lib/shared/upload-limits.ts';
 
 	let stage = $state<'idle' | 'uploading' | 'sending'>('idle');
 	/** 0–100 while the voice recording is uploading (null otherwise). */
 	let uploadPercent = $state<number | null>(null);
+	/** "This media is too big" preflight dialog (server per-request body limit). */
+	const tooBig = new TooBigController();
 	let error = $state<string | null>(null);
 	let pendingClientId = $state<string | null>(null);
 	let uploadedMediaId = $state<string | null>(null);
@@ -280,7 +290,22 @@
 		toasts.show("Queued — sends when you're back online", 'success');
 	}
 
-	async function send(): Promise<void> {
+	/** Preflight the recorded audio against the server's per-request upload limit. */
+	async function confirmUploadSize(blob: Blob, ignoreLimit: boolean): Promise<boolean> {
+		if (ignoreLimit) return true;
+		const limit = serverUploadLimit();
+		const total = multipartRequestBytes(blob.size);
+		if (limit === null || total <= limit) return true;
+		const choice = await tooBig.ask({
+			label: 'voice message',
+			sizeBytes: total,
+			limitBytes: limit,
+			canCompress: false
+		});
+		return choice === 'ignore';
+	}
+
+	async function send(ignoreLimit = false): Promise<void> {
 		if (busy || !valid || voiceBusy) return;
 		error = null;
 		const blob = voiceBlob;
@@ -294,6 +319,10 @@
 		if (isOfflineNow()) {
 			stage = 'uploading';
 			try {
+				if (!(await confirmUploadSize(blob, ignoreLimit))) {
+					stage = 'idle';
+					return;
+				}
 				await queueAndFinish(clientId, blob, durationMs);
 			} catch {
 				stage = 'idle';
@@ -304,6 +333,10 @@
 		try {
 			stage = 'uploading';
 			if (!uploadedMediaId) {
+				if (!(await confirmUploadSize(blob, ignoreLimit))) {
+					stage = 'idle';
+					return;
+				}
 				const form = new FormData();
 				form.append('kind', 'voice');
 				form.append('durationMs', String(durationMs));
@@ -334,6 +367,16 @@
 			toasts.show('Voice message sent 🎤', 'success');
 			sentLabel = 'Voice sent';
 		} catch (err) {
+			if (isTooLargeApiError(err)) {
+				stage = 'idle';
+				uploadPercent = null;
+				error = null;
+				const choice = await tooBig.ask(
+					tooBigAskFromError(err, 'voice message', multipartRequestBytes(blob.size), false)
+				);
+				if (choice === 'ignore') void send(true);
+				return;
+			}
 			if (isQueueableSendError(err)) {
 				try {
 					await queueAndFinish(clientId, blob, durationMs);
@@ -441,7 +484,7 @@
 		type="button"
 		class="btn btn-primary btn-lg btn-block mt-4"
 		disabled={!valid || busy || voiceBusy}
-		onclick={send}
+		onclick={() => void send()}
 	>
 		{#if busy}
 			<span
@@ -454,3 +497,5 @@
 		{sendLabel}
 	</button>
 {/if}
+
+<MediaTooBigDialog controller={tooBig} oncompress={() => {}} />

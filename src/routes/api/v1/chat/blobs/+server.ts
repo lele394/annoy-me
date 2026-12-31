@@ -1,4 +1,4 @@
-import { api, json, ApiError } from '#lib/server/http.ts';
+import { api, json, ApiError, parseMultipartForm } from '#lib/server/http.ts';
 import { requireAuth } from '#lib/server/guards.ts';
 import { checkRateLimit } from '#lib/server/rate-limit.ts';
 import { createChatBlob } from '#lib/server/services/chat.ts';
@@ -12,12 +12,10 @@ import { LIMITS } from '#lib/shared/constants.ts';
 export const POST = api(async (event) => {
 	const auth = requireAuth(event);
 	checkRateLimit(`chat:blob:${auth.user.id}`, 300, 60 * 60 * 1000);
-	let form: FormData;
-	try {
-		form = await event.request.formData();
-	} catch {
-		throw new ApiError(400, 'validation_error', 'Send the encrypted file as multipart/form-data in a field named "file".');
-	}
+	const form = await parseMultipartForm(
+		event.request,
+		'Send the encrypted file as multipart/form-data in a field named "file".'
+	);
 	const file = form.get('file');
 	if (!(file instanceof File)) {
 		throw new ApiError(400, 'validation_error', 'No encrypted file was uploaded.');

@@ -48,6 +48,12 @@ export interface MeConfig {
 	maxTextLength: number;
 	maxCaptionLength: number;
 	maxUploadBytes: number;
+	/**
+	 * Server's per-request body limit in bytes (`BODY_SIZE_LIMIT`, adapter-node; 512 KB default in
+	 * production when unset) so media uploads can warn/compress before sending. Null when unknown
+	 * (development / tests without the env var).
+	 */
+	bodySizeLimitBytes?: number | null;
 	serverTime: string;
 }
 

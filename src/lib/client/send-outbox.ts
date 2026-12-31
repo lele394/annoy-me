@@ -6,6 +6,8 @@
 // outbox id, so retries are idempotent and never duplicate a message.
 
 import { api, ApiError, errorMessage } from './api.ts';
+import { serverUploadLimit } from './upload-guard.svelte.ts';
+import { formatLimitBytes, multipartRequestBytes } from '#lib/shared/upload-limits.ts';
 import { outbox, type OutboxOutcome } from './outbox.svelte.ts';
 import { session } from './session.svelte.ts';
 import {
@@ -128,6 +130,21 @@ async function uploadPreparedMedia(
 		throw new SendQueueInputError(
 			'The prepared file is missing on this device. Cancel this queued send and prepare it again.'
 		);
+	}
+	// Queued/offline flushes bypass the composer's too-big dialog: fail with the same clear limit
+	// message instead of sending a request the server's body limit will reject.
+	const limit = serverUploadLimit();
+	if (limit !== null) {
+		const extraBytes = payload.isVideo && payload.poster instanceof Blob ? payload.poster.size : 0;
+		const total = multipartRequestBytes(file.size, extraBytes);
+		if (total > limit) {
+			throw new ApiError(
+				413,
+				'request_too_large',
+				`That file is too big for the server's upload limit (${formatLimitBytes(limit)} per request) — cancel it and send again with more compression.`,
+				{ limitBytes: limit }
+			);
+		}
 	}
 	const form = new FormData();
 	if (kind === 'voice') {

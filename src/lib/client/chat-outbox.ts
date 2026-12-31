@@ -15,6 +15,8 @@ import {
 	chatPutMessage
 } from './idb.ts';
 import { online } from './online.svelte.ts';
+import { serverUploadLimit } from './upload-guard.svelte.ts';
+import { formatLimitBytes, multipartRequestBytes } from '#lib/shared/upload-limits.ts';
 import { outbox, type OutboxOutcome } from './outbox.svelte.ts';
 import { spicy } from './spicy.svelte.ts';
 import { stickerStore } from './stickers.svelte.ts';
@@ -218,6 +220,20 @@ async function uploadEncryptedBlob(
 	blob: Blob,
 	onProgress?: (percent: number) => void
 ): Promise<{ id: string }> {
+	// Queued/offline flushes bypass the composer's too-big dialog: fail with the same clear limit
+	// message instead of sending a request the server's body limit will reject.
+	const limit = serverUploadLimit();
+	if (limit !== null) {
+		const total = multipartRequestBytes(blob.size);
+		if (total > limit) {
+			throw new ApiError(
+				413,
+				'request_too_large',
+				`That attachment is too big for the server's upload limit (${formatLimitBytes(limit)} per request) — send it again with more compression.`,
+				{ limitBytes: limit }
+			);
+		}
+	}
 	const form = new FormData();
 	form.append('file', blob, 'blob.bin');
 	const res = await api.upload<{ blob: { id: string } }>('/api/v1/chat/blobs', form, {

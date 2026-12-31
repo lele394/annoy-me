@@ -26,11 +26,19 @@
 		prepareImage
 	} from '#lib/client/images.ts';
 	import { prepareVideoForUpload } from '#lib/client/video-compress.ts';
+	import {
+		TooBigController,
+		isTooLargeApiError,
+		serverUploadLimit,
+		tooBigAskFromError
+	} from '#lib/client/upload-guard.svelte.ts';
+	import { formatLimitBytes, mediaBudgetBytes, multipartRequestBytes } from '#lib/shared/upload-limits.ts';
 	import { noteSent } from '#lib/client/send-state.svelte.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { newUuid } from '#lib/client/uuid.ts';
 	import Icon from './Icon.svelte';
+	import MediaTooBigDialog from './MediaTooBigDialog.svelte';
 	import Pip from './Pip.svelte';
 	import SendSuccess from './SendSuccess.svelte';
 	import Switch from './Switch.svelte';
@@ -88,6 +96,25 @@
 	let duplicate = $state<{ headline: string; sentence: string } | null>(null);
 	let sentLabel = $state<string | null>(null);
 	let sentQueued = $state(false);
+	/** "This media is too big" preflight dialog (server per-request body limit). */
+	const tooBig = new TooBigController();
+
+	function currentUploadBytes(): number {
+		if (selectedIsVideo) {
+			return multipartRequestBytes(preparedVideoBlob?.size ?? 0, videoPoster?.size ?? 0);
+		}
+		return multipartRequestBytes(preparedBlob?.size ?? 0);
+	}
+
+	/** Shown under the preview when the prepared file exceeds the server's upload limit. */
+	let tooBigHint = $derived.by(() => {
+		if (preparing || sentLabel) return null;
+		const limit = serverUploadLimit();
+		if (limit === null) return null;
+		const total = currentUploadBytes();
+		if (total <= 0 || total <= limit) return null;
+		return `Too big for the server's ${formatLimitBytes(limit)} upload limit — tap ${selectedIsVideo ? 'Send video' : 'Send picture'} to compress more or upload anyway.`;
+	});
 
 	let offline = $derived(online.uiOffline || session.uiOffline);
 
@@ -446,10 +473,118 @@
 
 	onDestroy(() => {
 		fileToken += 1;
+		tooBig.reset();
 		if (previewUrl) URL.revokeObjectURL(previewUrl);
 	});
 
-	async function send(): Promise<void> {
+	/**
+	 * "Increase compression" from the too-big dialog: re-encode the chosen video/photo under the
+	 * server's upload limit (keeps the dialog open with an error if it still cannot fit).
+	 */
+	async function increaseCompression(): Promise<void> {
+		const prompt = tooBig.prompt;
+		if (!selectedFile || !prompt || prompt.busy) return;
+		const limit = prompt.limitBytes;
+		if (limit <= 0) {
+			tooBig.setBusy(false, "Couldn't tell the server's upload limit — raise BODY_SIZE_LIMIT or pick something smaller.");
+			return;
+		}
+		tooBig.setBusy(true, null);
+		tooBig.setProgress(0);
+		try {
+			const token = ++fileToken;
+			uploadedMediaId = null;
+			if (selectedIsVideo) {
+				// Reserve room for the fresh poster + multipart overhead, with a 10% safety margin.
+				const budget = Math.max(
+					128 * 1024,
+					Math.floor(mediaBudgetBytes(limit, 256 * 1024) * 0.9)
+				);
+				const prepared = await prepareVideoForUpload(selectedFile, {
+					maxBytes: budget,
+					onProgress: (fraction) => {
+						if (token === fileToken) tooBig.setProgress(Math.round(fraction * 100));
+					}
+				});
+				if (token !== fileToken) {
+					tooBig.finish('cancel');
+					return;
+				}
+				preparedVideoBlob = prepared.blob;
+				preparedVideoName = prepared.fileName;
+				preparedVideoMime = prepared.mime;
+				videoPoster = prepared.poster;
+				preparedInfo = {
+					width: prepared.width,
+					height: prepared.height,
+					bytes: prepared.blob.size,
+					originalBytes: selectedFile.size
+				};
+			} else {
+				const budget = Math.min(
+					LIMITS.sendPhotoMaxBytes,
+					Math.max(32 * 1024, Math.floor(mediaBudgetBytes(limit) * 0.9))
+				);
+				const prepared = await prepareCompactImage(selectedFile, { keepLocation, maxBytes: budget });
+				if (token !== fileToken) {
+					tooBig.finish('cancel');
+					return;
+				}
+				preparedBlob = prepared.blob;
+				preparedInfo = {
+					width: prepared.width,
+					height: prepared.height,
+					bytes: prepared.blob.size,
+					originalBytes: selectedFile.size
+				};
+				compressPhoto = true;
+				void kvSet(COMPRESS_PREF_KEY, true);
+			}
+			const total = currentUploadBytes();
+			if (total > limit) {
+				tooBig.setProgress(null);
+				tooBig.setBusy(
+					false,
+					`Still about ${formatBytes(total)} after compression — the server allows ${formatLimitBytes(limit)} per request. Try a shorter clip, or raise BODY_SIZE_LIMIT.`
+				);
+				return;
+			}
+			tooBig.finish('compressed');
+		} catch (err) {
+			tooBig.setProgress(null);
+			tooBig.setBusy(
+				false,
+				err instanceof Error && err.message
+					? err.message
+					: "Couldn't compress that media enough — try another file."
+			);
+		}
+	}
+
+	/** Preflight against the server body limit; returns false when the person cancelled. */
+	async function confirmUploadSize(): Promise<boolean> {
+		let bypass = false;
+		while (!bypass) {
+			const limit = serverUploadLimit();
+			const total = currentUploadBytes();
+			if (limit === null || total <= limit) return true;
+			const choice = await tooBig.ask({
+				label: selectedIsVideo ? 'video' : 'photo',
+				sizeBytes: total,
+				limitBytes: limit,
+				canCompress: true
+			});
+			if (choice === 'cancel') return false;
+			if (choice === 'ignore') {
+				bypass = true;
+				return true;
+			}
+			// 'compressed': increaseCompression() updated the prepared draft — re-check.
+		}
+		return true;
+	}
+
+	async function send(ignoreLimit = false): Promise<void> {
 		if (busy || !valid) return;
 		error = null;
 		duplicate = null;
@@ -480,6 +615,11 @@
 		} else if (!preparedBlob) {
 			stage = 'idle';
 			error = 'Pick a photo or video first.';
+			return;
+		}
+		// Server upload limit check: ask before sending if the request would exceed it.
+		if (!ignoreLimit && !(await confirmUploadSize())) {
+			stage = 'idle';
 			return;
 		}
 		if (isOfflineNow()) {
@@ -546,6 +686,19 @@
 				};
 				return;
 			}
+			if (isTooLargeApiError(err)) {
+				// The server rejected the upload as too big (limit changed / ignored anyway):
+				// offer compression or an explicit retry instead of a cryptic upload error.
+				stage = 'idle';
+				error = null;
+				uploadPercent = null;
+				const choice = await tooBig.ask(
+					tooBigAskFromError(err, selectedIsVideo ? 'video' : 'photo', currentUploadBytes(), true)
+				);
+				if (choice === 'ignore') void send(true);
+				else if (choice === 'compressed') void send();
+				return;
+			}
 			if (isQueueableSendError(err)) {
 				try {
 					await queueAndFinish(clientId, photoLocation);
@@ -561,6 +714,8 @@
 		}
 	}
 </script>
+
+<MediaTooBigDialog controller={tooBig} oncompress={increaseCompression} />
 
 {#if sentLabel}
 	<SendSuccess label={sentLabel} queued={sentQueued} onanother={sendAnother} />
@@ -647,6 +802,14 @@
 					testid="picture-upload"
 					class="mt-2.5"
 				/>
+			{/if}
+			{#if tooBigHint}
+				<p
+					class="mt-2.5 rounded-[16px] border-2 border-[var(--butter)] bg-[var(--butter-soft)] px-3.5 py-2.5 text-xs font-medium leading-snug"
+					data-too-big-hint
+				>
+					{tooBigHint}
+				</p>
 			{/if}
 			<div class="mt-3 grid grid-cols-2 gap-2">
 				<button
@@ -855,7 +1018,7 @@
 			type="button"
 			class="btn btn-primary btn-lg btn-block mt-4"
 			disabled={!valid || busy}
-			onclick={send}
+			onclick={() => void send()}
 		>
 			{#if busy || preparing}
 				<span

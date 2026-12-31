@@ -1,6 +1,8 @@
 import type { RequestEvent, RequestHandler } from '@sveltejs/kit';
 import type { z } from 'zod';
+import { config } from './config';
 import { logger } from './logger';
+import { formatLimitBytes } from '#lib/shared/upload-limits.ts';
 
 export class ApiError extends Error {
 	constructor(
@@ -35,6 +37,34 @@ export function errorResponse(err: ApiError): Response {
 	const body: Record<string, unknown> = { code: err.code, message: err.message };
 	if (err.details !== undefined) body.details = err.details;
 	return json({ error: body }, err.status, err.headers);
+}
+
+/**
+ * Parse multipart/form-data, turning adapter-node's body-size rejections (SvelteKit 413 stream
+ * error when Content-Length / received bytes exceed `BODY_SIZE_LIMIT`) into a clear ApiError with
+ * the limit attached. Other parse failures keep the route's "send the file as multipart" message.
+ */
+export async function parseMultipartForm(
+	request: Request,
+	missingMessage: string
+): Promise<FormData> {
+	try {
+		return await request.formData();
+	} catch (err) {
+		const status = (err as { status?: number } | null)?.status;
+		if (status === 413) {
+			const limit = config.bodySizeLimitBytes;
+			throw new ApiError(
+				413,
+				'request_too_large',
+				limit
+					? `That upload is too large for the server (max ${formatLimitBytes(limit)} per request — raise BODY_SIZE_LIMIT to allow bigger files).`
+					: 'That upload is too large for the server.',
+				limit ? { limitBytes: limit } : undefined
+			);
+		}
+		throw new ApiError(400, 'validation_error', missingMessage);
+	}
 }
 
 export async function parseJson<T extends z.ZodType>(

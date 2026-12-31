@@ -106,8 +106,30 @@ function encodeScaled(
 	});
 }
 
+export interface PrepareSpicyImageOptions {
+	/**
+	 * Tighter plaintext byte budget (used by "Increase compression" when the encrypted photo would
+	 * exceed the server's request limit). When set, the encoder steps down resolution/quality until
+	 * the JPEG fits; still capped at `LIMITS.spicyMaxFullBytes`.
+	 */
+	maxBytes?: number;
+}
+
+/** Tighter encode steps tried only when an explicit `maxBytes` budget requires it. */
+const SPICY_FULL_FALLBACK_STEPS: ReadonlyArray<{ edge: number; quality: number }> = [
+	{ edge: 1600, quality: 0.78 },
+	{ edge: 1280, quality: 0.7 },
+	{ edge: 1080, quality: 0.62 },
+	{ edge: 900, quality: 0.55 },
+	{ edge: 720, quality: 0.48 },
+	{ edge: 560, quality: 0.42 }
+];
+
 /** Decode a chosen image file and produce the plaintext full + thumbnail JPEGs to encrypt. */
-export async function prepareSpicyImage(file: File): Promise<PreparedSpicyImage> {
+export async function prepareSpicyImage(
+	file: File,
+	options: PrepareSpicyImageOptions = {}
+): Promise<PreparedSpicyImage> {
 	let decoded: DecodedImage;
 	try {
 		decoded = await decodeImage(file);
@@ -115,13 +137,34 @@ export async function prepareSpicyImage(file: File): Promise<PreparedSpicyImage>
 		throw new Error("Couldn't read that image — try another one.");
 	}
 	try {
-		const full = await encodeScaled(
+		const budget =
+			typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes)
+				? Math.max(16 * 1024, Math.min(LIMITS.spicyMaxFullBytes, Math.floor(options.maxBytes)))
+				: LIMITS.spicyMaxFullBytes;
+		let full = await encodeScaled(
 			decoded.source,
 			decoded.width,
 			decoded.height,
 			SPICY_FULL_MAX_EDGE,
 			FULL_QUALITY
 		);
+		if (options.maxBytes !== undefined && full.blob.size + 28 > budget) {
+			for (const step of SPICY_FULL_FALLBACK_STEPS) {
+				if (step.edge >= SPICY_FULL_MAX_EDGE) continue;
+				const attempt = await encodeScaled(
+					decoded.source,
+					decoded.width,
+					decoded.height,
+					step.edge,
+					step.quality
+				);
+				if (attempt.blob.size < full.blob.size) full = attempt;
+				if (attempt.blob.size + 28 <= budget) {
+					full = attempt;
+					break;
+				}
+			}
+		}
 		const thumb = await encodeScaled(
 			decoded.source,
 			decoded.width,
@@ -129,7 +172,7 @@ export async function prepareSpicyImage(file: File): Promise<PreparedSpicyImage>
 			SPICY_THUMB_MAX_EDGE,
 			THUMB_QUALITY
 		);
-		if (full.blob.size + 28 > LIMITS.spicyMaxFullBytes) {
+		if (full.blob.size + 28 > budget) {
 			throw new Error('That photo is too large — try a smaller one.');
 		}
 		return { full: full.blob, thumb: thumb.blob, width: full.width, height: full.height };
@@ -166,18 +209,22 @@ export function spicyVideoMime(file: Pick<File, 'name' | 'type'>): string {
  */
 export async function prepareSpicyVideo(
 	file: File,
-	options: { onProgress?: (fraction: number) => void } = {}
+	options: { onProgress?: (fraction: number) => void; maxBytes?: number } = {}
 ): Promise<PreparedSpicyVideo> {
 	const maxMb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
 	if (file.size <= 0) throw new Error("That video file is empty — try another one.");
 	if (file.size > LIMITS.maxVideoUploadBytes) {
 		throw new Error(`That video is too large — videos can be up to ${maxMb} MB.`);
 	}
+	const budget =
+		typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes)
+			? Math.max(64 * 1024, Math.min(LIMITS.spicyMaxVideoBytes, Math.floor(options.maxBytes)))
+			: LIMITS.spicyMaxVideoBytes;
 	const prepared = await prepareVideoForUpload(file, {
-		maxBytes: LIMITS.spicyMaxVideoBytes,
+		maxBytes: budget,
 		onProgress: options.onProgress
 	});
-	if (!prepared.compressed && prepared.blob.size > LIMITS.spicyMaxVideoBytes) {
+	if (!prepared.compressed && prepared.blob.size > budget) {
 		throw new Error(
 			"Couldn't compress that video on this device — try a shorter or smaller clip."
 		);
