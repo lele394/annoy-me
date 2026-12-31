@@ -104,7 +104,7 @@ await webpush.sendNotification(
   { endpoint, keys: { p256dh, auth } },
   JSON.stringify(payload),
   {
-    TTL: 3600, // 1 hour
+    TTL: 86400, // 24 hours
     urgency: 'high',
     timeout: 10000,
     contentEncoding: 'aes128gcm',
@@ -112,7 +112,7 @@ await webpush.sendNotification(
   }
 );
 ```
-- `TTL: 3600` (`PUSH_TTL_SECONDS`, was 600) — if the phone is offline for a while the notification is still delivered when it comes back; 1 hour keeps stale hints bounded.
+- `TTL: 86400` (`PUSH_TTL_SECONDS`, 24 hours; was 1 hour in v0.3.11, originally 600 s) — if the phone is offline for a while (overnight, no signal) the notification is still delivered when it comes back. Chat pushes are coalesced by their `chat` Topic so a long offline gap still produces at most one queued Chat notification; message/Spicy hints keep their per-item tags.
 - `urgency: 'high'` — only for user-visible message notifications (the only kind we send), per the Android guidance discussed in the chat.
 - `timeout: 10000` — never let a slow push service pin a worker tick.
 - `topic: 'chat'` (`CHAT_PUSH_TOPIC`) for Chat doorbells only: the push service replaces an older still-queued Chat notification with the newest one instead of delivering a stale backlog one by one when the device reconnects. Message/Spicy pushes keep their per-item tags (no topic coalescing).
