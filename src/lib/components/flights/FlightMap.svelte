@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import type { FlightLineCollection } from '#lib/client/map/mapkit.ts';
-	import { greatCirclePath, type FlightMapEntry } from '#lib/shared/flights.ts';
+	import { flightDisplayName, greatCirclePath, type FlightMapEntry } from '#lib/shared/flights.ts';
 	import type { Role } from '#lib/shared/types.ts';
 
 	// Types only — MapLibre GL + vector styles are imported dynamically on mount.
@@ -144,7 +144,7 @@
 		for (const flight of flights) {
 			if (flight.status !== 'active' || !flight.live) continue;
 			const color = colorOf(flight.addedBy);
-			const label = `${flight.flightNumber} · ${flight.origin.iata} → ${flight.destination.iata}`;
+			const label = `${flightDisplayName(flight)} · ${flight.origin.iata} → ${flight.destination.iata}`;
 			const element = kit.createFlightPlaneMarker(color, flight.live.headingDeg ?? 0, label);
 			const marker = new kit.Marker({ element, anchor: 'center' })
 				.setLngLat([flight.live.lon, flight.live.lat])

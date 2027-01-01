@@ -4,7 +4,7 @@
 	// flightsStore is kept fresh by the layout (boot, SSE flight hints, 60 s poller).
 	import { flightsStore } from '#lib/client/flights.svelte.ts';
 	import { formatTargetDateTime } from '#lib/client/format.ts';
-	import { flightStatusLabel, type Flight } from '#lib/shared/flights.ts';
+	import { flightDisplayName, flightStatusLabel, type Flight } from '#lib/shared/flights.ts';
 	import type { Role } from '#lib/shared/types.ts';
 	import HomeWidget from '../home/HomeWidget.svelte';
 	import Icon from '../Icon.svelte';
@@ -30,8 +30,8 @@
 	let summaryText = $derived.by(() => {
 		if (flightsStore.loading && !flightsStore.loaded) return '…';
 		if (primary) {
-			if (tracked.length > 1) return `${tracked.length} flights · ${primary.flightNumber}`;
-			return `${primary.flightNumber} · ${flightStatusLabel(primary.status, primary.live)}`;
+			if (tracked.length > 1) return `${tracked.length} flights · ${flightDisplayName(primary)}`;
+			return `${flightDisplayName(primary)} · ${flightStatusLabel(primary.status, primary.live)}`;
 		}
 		if (history.length > 0) return `${history.length} flight${history.length === 1 ? '' : 's'} logged`;
 		return 'No flights yet';
@@ -91,7 +91,7 @@
 					<div class="min-w-0 flex-1">
 						<div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
 							<span class="font-display text-[15px] font-semibold leading-tight">
-								{flight.flightNumber}
+								{flightDisplayName(flight)}
 							</span>
 							<span class="text-xs font-semibold text-[var(--ink-soft)]">
 								{flight.origin.iata} → {flight.destination.iata}

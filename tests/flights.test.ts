@@ -13,6 +13,7 @@ import {
 import {
 	MAX_TRACKED_FLIGHTS,
 	flightCallsignCandidates,
+	flightDisplayName,
 	flightStatusLabel,
 	formatFlightDuration,
 	greatCirclePath,
@@ -20,6 +21,7 @@ import {
 	normalizeFlightNumber,
 	simplifyFlightTrack
 } from '../src/lib/shared/flights.ts';
+import { resolveAirport, searchAirports } from '../src/lib/server/services/flight-airports.ts';
 import { USER_IDS } from '../src/lib/shared/constants.ts';
 import { authFor, seedPair } from './helpers.ts';
 
@@ -738,5 +740,220 @@ describe('flight tracker service', () => {
 		offOther();
 		offSelf();
 		offPartner();
+	});
+
+	it('searches and resolves bundled airports for manual origin/destination overrides', () => {
+		const lhr = resolveAirport('lhr');
+		expect(lhr).toMatchObject({
+			iata: 'LHR',
+			icao: 'EGLL',
+			name: 'London Heathrow Airport',
+			city: 'London',
+			country: 'GB'
+		});
+		expect(lhr?.lat).toBeCloseTo(51.47, 2);
+		expect(lhr?.lon).toBeCloseTo(-0.46, 2);
+		expect(resolveAirport('EGLL')?.iata).toBe('LHR');
+		expect(resolveAirport('LHR · London Heathrow Airport, London')?.iata).toBe('LHR');
+		expect(resolveAirport('JFK')?.icao).toBe('KJFK');
+		expect(resolveAirport('CDG')?.city).toContain('Paris');
+		expect(resolveAirport('ZZZZ')).toBeNull();
+		expect(resolveAirport('')).toBeNull();
+		expect(resolveAirport('   ')).toBeNull();
+
+		const byCode = searchAirports('LHR');
+		expect(byCode[0]).toMatchObject({ iata: 'LHR', icao: 'EGLL' });
+		expect(searchAirports('lhr', 3).length).toBeLessThanOrEqual(3);
+		const london = searchAirports('London', 8);
+		expect(london.length).toBeGreaterThan(0);
+		expect(london.some((a) => a.iata === 'LHR')).toBe(true);
+		expect(searchAirports('Heathrow').some((a) => a.iata === 'LHR')).toBe(true);
+		expect(searchAirports('JFK').some((a) => a.iata === 'JFK')).toBe(true);
+		expect(searchAirports('')).toEqual([]);
+		expect(searchAirports('zzzzzzzz-no-such-airport')).toEqual([]);
+		expect(flightDisplayName({ flightNumber: 'BA117', origin: lhr!, destination: lhr! })).toBe('BA117');
+		expect(flightDisplayName({ flightNumber: '', origin: lhr!, destination: lhr! })).toBe('Manual flight');
+	});
+
+	it('adds manual history flights with no flight number and no external API calls', async () => {
+		const owner = authFor('owner');
+		const state: MockState = {
+			routeError: new Error('should not be called'),
+			liveError: new Error('should not be called')
+		};
+		const manual = await flights.createFlight(
+			owner,
+			{
+				origin: 'lhr',
+				destination: 'CDG',
+				departureAt: '2026-11-05T09:15:00.000Z'
+			},
+			mockProvider(state),
+			T0
+		);
+		expect(state.routeCalls).toEqual([]);
+		expect(state.liveCalls).toEqual([]);
+		expect(manual).toMatchObject({
+			flightNumber: '',
+			callsignIcao: null,
+			callsignIata: null,
+			airline: null,
+			origin: { iata: 'LHR', icao: 'EGLL' },
+			destination: { iata: 'CDG', icao: 'LFPG' },
+			departureAt: '2026-11-05T09:15:00.000Z',
+			status: 'landed',
+			addedBy: 'owner',
+			takeoffAt: null,
+			landedAt: null,
+			live: null,
+			track: []
+		});
+		expect(flightDisplayName(manual)).toBe('Manual flight');
+
+		// Manual entries without a flight number are always history-only, even without alreadyLanded.
+		const explicit = await flights.createFlight(
+			owner,
+			{ flightNumber: '   ', origin: 'JFK', destination: 'LHR', alreadyLanded: false },
+			mockProvider({}),
+			T0
+		);
+		expect(explicit.status).toBe('landed');
+		expect(explicit.flightNumber).toBe('');
+
+		// Manual rows with no callsign are never polled.
+		flights.updateFlight(owner, manual.id, { status: 'active' });
+		const pollState: MockState = { liveAircraft: [aircraft()] };
+		const poll = await flights.pollTrackedFlights({
+			now: T0 + 60_000,
+			minIntervalMs: 0,
+			provider: mockProvider(pollState)
+		});
+		expect(poll.polled).toBe(false);
+		expect(pollState.liveCalls).toEqual([]);
+
+		await expectApiAsync(
+			() => flights.createFlight(owner, { origin: 'LHR' }, mockProvider({}), T0),
+			400,
+			'validation_error'
+		);
+		await expectApiAsync(
+			() => flights.createFlight(owner, { origin: 'LHR', destination: 'ZZZZ' }, mockProvider({}), T0),
+			400,
+			'validation_error'
+		);
+		await expectApiAsync(
+			() => flights.createFlight(owner, { flightNumber: 'BAD!', origin: 'LHR', destination: 'JFK' }, mockProvider({}), T0),
+			400,
+			'validation_error'
+		);
+	});
+
+	it('uses manual origin/destination overrides when a queried route is wrong or unavailable', async () => {
+		const owner = authFor('owner');
+		const wrongRouteProvider = mockProvider({
+			routeFor: (number) =>
+				route({
+					flightNumber: number,
+					callsignIcao: 'BAW117',
+					callsignIata: 'BA117',
+					origin: route().origin,
+					destination: route().origin // wrong destination from the lookup
+				}),
+			liveAircraft: []
+		});
+		const overridden = await flights.createFlight(
+			owner,
+			{
+				flightNumber: 'BA117',
+				origin: 'CDG',
+				destination: 'JFK',
+				departureAt: new Date(T0).toISOString()
+			},
+			wrongRouteProvider,
+			T0
+		);
+		expect(overridden.origin.iata).toBe('CDG');
+		expect(overridden.destination.iata).toBe('JFK');
+		expect(overridden.status).toBe('scheduled');
+		expect(overridden.callsignIcao).toBe('BAW117');
+		expect(overridden.airline?.name).toBe('British Airways');
+
+		// Lookup failure (old/unknown flight number) still works when both airports are manual.
+		const failingState: MockState = {
+			routeError: new FlightUpstreamError('unknown', 404),
+			liveAircraft: [aircraft({ flight: 'BA999' })]
+		};
+		const offlineLookup = await flights.createFlight(
+			owner,
+			{
+				flightNumber: 'BA999',
+				origin: 'LHR',
+				destination: 'JFK',
+				departureAt: new Date(T0 + 60_000).toISOString()
+			},
+			mockProvider(failingState),
+			T0
+		);
+		expect(offlineLookup.origin.iata).toBe('LHR');
+		expect(offlineLookup.destination.iata).toBe('JFK');
+		expect(offlineLookup.flightNumber).toBe('BA999');
+		expect(offlineLookup.callsignIcao).toBeNull();
+		expect(offlineLookup.status).toBe('active');
+		expect(offlineLookup.live?.lat).toBeCloseTo(51.2, 1);
+
+		// Without manual airports, a failed route lookup still errors clearly.
+		await expectApiAsync(
+			() =>
+				flights.createFlight(
+					owner,
+					{ flightNumber: 'BA999' },
+					mockProvider({ routeError: new FlightUpstreamError('unknown', 404) }),
+					T0
+				),
+			404,
+			'flight_not_found'
+		);
+		await expectApiAsync(
+			() => flights.createFlight(owner, { flightNumber: 'BA999' }, mockProvider({ routeResult: null }), T0),
+			404,
+			'flight_not_found'
+		);
+	});
+
+	it('edits origin, destination and departure date/time on existing flights', async () => {
+		const owner = authFor('owner');
+		const partner = authFor('partner');
+		const created = await flights.createFlight(
+			owner,
+			{ origin: 'LHR', destination: 'JFK', departureAt: '2026-01-01T10:00:00.000Z' },
+			mockProvider({}),
+			T0
+		);
+		const updated = flights.updateFlight(partner, created.id, {
+			origin: 'CDG',
+			destination: 'AMS',
+			departureAt: '2026-01-02T12:34:00.000Z'
+		});
+		expect(updated.origin).toMatchObject({ iata: 'CDG', icao: 'LFPG', country: 'FR' });
+		expect(updated.destination).toMatchObject({ iata: 'AMS', icao: 'EHAM', country: 'NL' });
+		expect(updated.departureAt).toBe('2026-01-02T12:34:00.000Z');
+		expect(updated.flightNumber).toBe('');
+		expect(updated.status).toBe('landed');
+
+		expectApi(
+			() => flights.updateFlight(owner, created.id, { origin: 'ZZZZ' }),
+			400,
+			'validation_error'
+		);
+		expectApi(
+			() => flights.updateFlight(owner, created.id, { destination: 'ZZZZ' }),
+			400,
+			'validation_error'
+		);
+		expectApi(
+			() => flights.updateFlight(owner, created.id, { departureAt: 'not-a-date' }),
+			400,
+			'validation_error'
+		);
 	});
 });

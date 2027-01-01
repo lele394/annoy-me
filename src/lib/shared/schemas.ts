@@ -351,24 +351,36 @@ export const GameMoveSchema = z.object({ move: z.unknown() });
 /** Mini-games: offer to stop the active game and start `gameId` (the other person must accept). */
 export const GameVoteCreateSchema = z.object({ gameId: z.enum(GAME_IDS) });
 
-/** Flight tracker: add a flight by number (IATA or ICAO callsign) with an optional departure time. */
+/**
+ * Flight tracker: add a flight. The flight number is optional — a manual override with
+ * origin + destination airports can be added without querying any external route API.
+ */
 export const FlightCreateSchema = z.object({
 	flightNumber: z
 		.string()
 		.trim()
-		.min(2)
 		.max(12)
-		.regex(/^[A-Za-z0-9 -]+$/, 'flightNumber must be letters and digits'),
+		.regex(/^[A-Za-z0-9 -]*$/, 'flightNumber must be letters and digits')
+		.optional(),
 	departureAt: z.iso.datetime({ offset: true }).optional(),
-	alreadyLanded: z.boolean().optional()
+	alreadyLanded: z.boolean().optional(),
+	origin: z.string().trim().min(2).max(80).optional(),
+	destination: z.string().trim().min(2).max(80).optional()
 });
 
-/** Flight tracker: edit departure date/time or manually set scheduled/active/landed. */
+/** Flight tracker: edit departure date/time, origin/destination override or status. */
 export const FlightUpdateSchema = z
 	.object({
 		departureAt: z.iso.datetime({ offset: true }).optional(),
-		status: z.enum(['scheduled', 'active', 'landed']).optional()
+		status: z.enum(['scheduled', 'active', 'landed']).optional(),
+		origin: z.string().trim().min(2).max(80).optional(),
+		destination: z.string().trim().min(2).max(80).optional()
 	})
-	.refine((value) => value.departureAt !== undefined || value.status !== undefined, {
-		message: 'Provide a departure date/time or status to update'
-	});
+	.refine(
+		(value) =>
+			value.departureAt !== undefined ||
+			value.status !== undefined ||
+			value.origin !== undefined ||
+			value.destination !== undefined,
+		{ message: 'Provide a departure date/time, origin/destination or status to update' }
+	);

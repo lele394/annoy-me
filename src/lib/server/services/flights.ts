@@ -22,6 +22,7 @@ import {
 } from '#lib/shared/flights.ts';
 import type { Role } from '#lib/shared/types.ts';
 import type { AuthContext } from './auth.ts';
+import { resolveAirport } from './flight-airports.ts';
 import { publishLiveEvent } from './live-events.ts';
 import {
 	FlightUpstreamError,
@@ -111,14 +112,19 @@ export interface PollFlightsResult {
 }
 
 export interface CreateFlightInput {
-	flightNumber: string;
+	/** Optional: leave empty for a manual history-only entry with origin/destination. */
+	flightNumber?: string;
 	departureAt?: string;
 	alreadyLanded?: boolean;
+	origin?: string;
+	destination?: string;
 }
 
 export interface UpdateFlightInput {
 	departureAt?: string;
 	status?: FlightStatus;
+	origin?: string;
+	destination?: string;
 }
 
 function iso(ms: number): string {
@@ -135,6 +141,36 @@ function requireFlightNumber(raw: string): string {
 		throw new ApiError(400, 'validation_error', 'Enter a flight number like BA117 or BAW117.');
 	}
 	return normalized;
+}
+
+function optionalFlightNumber(raw: string | undefined): string | null {
+	const trimmed = (raw ?? '').trim();
+	if (!trimmed) return null;
+	const normalized = normalizeFlightNumber(trimmed);
+	if (!isValidFlightNumber(normalized)) {
+		throw new ApiError(
+			400,
+			'validation_error',
+			'Enter a flight number like BA117 or BAW117, or leave it empty for a manual flight.'
+		);
+	}
+	return normalized;
+}
+
+function resolveAirportOverride(
+	raw: string | undefined,
+	label: 'origin' | 'destination'
+): FlightAirport | null {
+	if (raw === undefined || raw.trim() === '') return null;
+	const airport = resolveAirport(raw);
+	if (!airport) {
+		throw new ApiError(
+			400,
+			'validation_error',
+			`Unknown ${label} airport — pick one from the suggestions.`
+		);
+	}
+	return airport;
 }
 
 function parseDepartureAt(value: string | undefined, now: number): number {
@@ -561,9 +597,12 @@ function applyAircraftUpdate(
 }
 
 /**
- * Add a flight by number: route lookup (adsbdb) + optional current live state (adsb.lol), then
- * insert into the flight database. Enforces at most 4 live-tracked (scheduled/active) flights;
- * history-only flights (`alreadyLanded`) do not count.
+ * Add a flight: route lookup (adsbdb) + optional current live state (adsb.lol), then insert into
+ * the flight database. The flight number is optional — manual entries can supply origin and
+ * destination airports directly (no external lookup, history-only); manual origin/destination
+ * overrides also win over a queried route when the flight number is present. Enforces at most 4
+ * live-tracked (scheduled/active) flights; history-only flights (`alreadyLanded`, or no flight
+ * number) do not count.
  */
 export async function createFlight(
 	auth: AuthContext,
@@ -571,31 +610,50 @@ export async function createFlight(
 	provider: FlightProvider = defaultFlightProvider,
 	now = Date.now()
 ): Promise<FlightDetail> {
-	const number = requireFlightNumber(input.flightNumber);
+	const number = optionalFlightNumber(input.flightNumber);
 	const departureAt = parseDepartureAt(input.departureAt, now);
-	const alreadyLanded = input.alreadyLanded === true;
-
-	let route: FlightRouteResult | null;
-	try {
-		route = await provider.lookupRoute(number);
-	} catch (err) {
-		throw upstreamApiError(err);
+	const originOverride = resolveAirportOverride(input.origin, 'origin');
+	const destOverride = resolveAirportOverride(input.destination, 'destination');
+	if (!number && (!originOverride || !destOverride)) {
+		throw new ApiError(
+			400,
+			'validation_error',
+			'Enter a flight number, or set both the origin and destination airports for a manual flight.'
+		);
 	}
-	if (!route) {
+	// Manual entries without a flight number can't be live-tracked, so they always go to history.
+	const alreadyLanded = input.alreadyLanded === true || !number;
+
+	let route: FlightRouteResult | null = null;
+	let routeError: unknown = null;
+	if (number) {
+		try {
+			route = await provider.lookupRoute(number);
+		} catch (err) {
+			// With both airports entered manually an upstream route failure is not fatal.
+			routeError = err;
+		}
+	}
+	const origin = originOverride ?? route?.origin ?? null;
+	const destination = destOverride ?? route?.destination ?? null;
+	if (!origin || !destination) {
+		if (routeError) throw upstreamApiError(routeError);
 		throw new ApiError(
 			404,
 			'flight_not_found',
-			'No route found for that flight number. Try the airline code too (e.g. BA117 or BAW117).'
+			'No route found for that flight number. Set the origin and destination airports manually to add it.'
 		);
 	}
-
-	const candidates = flightCallsignCandidates(number, route.callsignIcao, route.callsignIata);
+	const airline = route?.airline ?? null;
+	const callsignIcao = route?.callsignIcao ?? null;
+	const callsignIata = route?.callsignIata ?? null;
+	const candidates = number ? flightCallsignCandidates(number, callsignIcao, callsignIata) : [];
 	let aircraft: LiveAircraft | null = null;
-	if (!alreadyLanded) {
+	if (!alreadyLanded && candidates.length > 0) {
 		try {
 			aircraft = pickAircraft(await provider.lookupLive(candidates), candidates);
 		} catch {
-			// Route is known; live feed hiccups shouldn't stop adding the flight.
+			// Live feed hiccups shouldn't stop adding the flight.
 		}
 	}
 
@@ -631,26 +689,26 @@ export async function createFlight(
 			)
 			.run(
 				id,
-				number,
-				route.callsignIcao,
-				route.callsignIata,
-				route.airline?.name ?? null,
-				route.airline?.iata ?? null,
-				route.airline?.icao ?? null,
-				route.origin.iata,
-				route.origin.icao,
-				route.origin.name,
-				route.origin.city,
-				route.origin.country,
-				route.origin.lat,
-				route.origin.lon,
-				route.destination.iata,
-				route.destination.icao,
-				route.destination.name,
-				route.destination.city,
-				route.destination.country,
-				route.destination.lat,
-				route.destination.lon,
+				number ?? '',
+				callsignIcao,
+				callsignIata,
+				airline?.name ?? null,
+				airline?.iata ?? null,
+				airline?.icao ?? null,
+				origin.iata,
+				origin.icao,
+				origin.name,
+				origin.city,
+				origin.country,
+				origin.lat,
+				origin.lon,
+				destination.iata,
+				destination.icao,
+				destination.name,
+				destination.city,
+				destination.country,
+				destination.lat,
+				destination.lon,
 				departureAt,
 				initialStatus,
 				auth.user.role,
@@ -666,7 +724,10 @@ export async function createFlight(
 	return getFlightDetail(id);
 }
 
-/** Edit departure date/time or manually move a flight between scheduled/active/landed. */
+/**
+ * Edit departure date/time, origin/destination overrides (manual correction when a queried route
+ * was wrong) or manually move a flight between scheduled/active/landed.
+ */
 export function updateFlight(auth: AuthContext, id: string, input: UpdateFlightInput): FlightDetail {
 	const database = db();
 	const row = getRow(database, id);
@@ -676,7 +737,27 @@ export function updateFlight(auth: AuthContext, id: string, input: UpdateFlightI
 	let status = row.status;
 	let takeoffAt = row.takeoff_at;
 	let landedAt = row.landed_at;
+	let origin = airportOfRow(row, 'origin');
+	let destination = airportOfRow(row, 'destination');
 	if (input.departureAt !== undefined) departureAt = parseDepartureAt(input.departureAt, now);
+	if (input.origin !== undefined) {
+		const resolved = resolveAirport(input.origin);
+		if (!resolved) {
+			throw new ApiError(400, 'validation_error', 'Unknown origin airport — pick one from the suggestions.');
+		}
+		origin = resolved;
+	}
+	if (input.destination !== undefined) {
+		const resolved = resolveAirport(input.destination);
+		if (!resolved) {
+			throw new ApiError(
+				400,
+				'validation_error',
+				'Unknown destination airport — pick one from the suggestions.'
+			);
+		}
+		destination = resolved;
+	}
 	if (input.status !== undefined) {
 		if (input.status !== 'scheduled' && input.status !== 'active' && input.status !== 'landed') {
 			throw new ApiError(400, 'validation_error', 'Choose a valid flight status.');
@@ -695,10 +776,35 @@ export function updateFlight(auth: AuthContext, id: string, input: UpdateFlightI
 	database
 		.prepare(
 			`UPDATE flights
-			 SET departure_at = ?, status = ?, takeoff_at = ?, landed_at = ?, updated_at = ?
+			 SET origin_iata = ?, origin_icao = ?, origin_name = ?, origin_city = ?, origin_country = ?,
+			     origin_lat = ?, origin_lon = ?,
+			     destination_iata = ?, destination_icao = ?, destination_name = ?, destination_city = ?,
+			     destination_country = ?, destination_lat = ?, destination_lon = ?,
+			     departure_at = ?, status = ?, takeoff_at = ?, landed_at = ?, updated_at = ?
 			 WHERE id = ?`
 		)
-		.run(departureAt, status, takeoffAt, landedAt, now, id);
+		.run(
+			origin.iata,
+			origin.icao,
+			origin.name,
+			origin.city,
+			origin.country,
+			origin.lat,
+			origin.lon,
+			destination.iata,
+			destination.icao,
+			destination.name,
+			destination.city,
+			destination.country,
+			destination.lat,
+			destination.lon,
+			departureAt,
+			status,
+			takeoffAt,
+			landedAt,
+			now,
+			id
+		);
 	publishFlightChanged(auth);
 	return getFlightDetail(id);
 }
@@ -715,8 +821,9 @@ function eligibleRows(database: DatabaseSync, now: number): FlightRow[] {
 	return database
 		.prepare(
 			`SELECT * FROM flights
-			 WHERE status = 'active'
-			    OR (status = 'scheduled' AND departure_at <= ? AND departure_at >= ?)
+			 WHERE flight_number != ''
+			   AND (status = 'active'
+			        OR (status = 'scheduled' AND departure_at <= ? AND departure_at >= ?))
 			 ORDER BY id`
 		)
 		.all(

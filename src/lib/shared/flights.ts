@@ -112,6 +112,17 @@ export interface FlightRefreshResponse {
 	polledAt: string | null;
 }
 
+export interface FlightAirportSearchResponse {
+	airports: FlightAirport[];
+}
+
+/** Display label for a flight: its number, or "Manual flight" when it has none. */
+export function flightDisplayName(
+	flight: Pick<Flight, 'flightNumber' | 'origin' | 'destination'>
+): string {
+	return flight.flightNumber || 'Manual flight';
+}
+
 const FLIGHT_NUMBER_RE = /^[A-Z0-9]{2,8}$/;
 
 /** Uppercase and strip spaces/hyphens: "ba 117" → "BA117". */
