@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import type { Snippet } from 'svelte';
 	import { afterNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -15,7 +15,8 @@
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import { chatUnread, startChatUnreadWatcher } from '#lib/client/chat-unread.svelte.ts';
 	import { gameStore } from '#lib/client/game.svelte.ts';
-	import { dispatchLiveEvent, startLiveEvents } from '#lib/client/live-events.ts';
+	import { dispatchLiveEvent, readLiveEvent, startLiveEvents } from '#lib/client/live-events.ts';
+	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 	import { update } from '#lib/client/update.svelte.ts';
 	import { syncPush } from '#lib/client/push.ts';
 	import { APP_BUILD } from '#lib/shared/version.ts';
@@ -139,6 +140,8 @@
 			.finally(() => void chatUnread.refresh());
 		// Content-free SSE doorbell: refreshes Home/Chat/History/Spicy the moment something changes.
 		ensureLiveEvents();
+		// Mini-game state is app-wide so the Home tab dot can show "your turn" from any tab.
+		void gameStore.refresh();
 		// Both people receive push notifications now (partner → owner's devices, owner → partner's),
 		// so both re-register their subscription on every launch.
 		if (!offline && me.config.pushEnabled && me.config.vapidPublicKey) {
@@ -181,6 +184,15 @@
 		}
 	}
 
+	/** Tapping a game notification: bring Home forward, then let the mini-game section open/show the vote. */
+	async function openGameFromNotification(): Promise<void> {
+		if (page.url.pathname !== '/') {
+			await goto('/');
+			await tick();
+		}
+		window.dispatchEvent(new CustomEvent('am:game-open'));
+	}
+
 	onMount(() => {
 		const handleServiceWorkerMessage = (event: MessageEvent) => {
 			const data = event.data as { type?: string; seq?: number | null } | null;
@@ -188,6 +200,8 @@
 			if (data.type === 'location-request') telemetry.refreshNow();
 			if (data.type === 'open-spicy') void goto('/spicy');
 			if (data.type === 'open-chat') void goto('/chat');
+			if (data.type === 'open-game') void openGameFromNotification();
+			if (data.type === 'game-received') dispatchLiveEvent({ v: 1, type: 'game' });
 			// A Web Push arrived: translate it into the same content-free live hint the SSE stream
 			// sends, so open pages that do not listen to the service worker refresh immediately too.
 			if (data.type === 'push-received') {
@@ -236,6 +250,10 @@
 		window.addEventListener('online', handlePushResume);
 		window.addEventListener('am:reconnected', handleReconnected);
 		window.addEventListener('am:unauthorized', handleUnauthorized);
+		const handleLiveGame = (event: Event) => {
+			if (readLiveEvent(event)?.type === 'game') void gameStore.refresh();
+		};
+		window.addEventListener(LIVE_EVENT_NAME, handleLiveGame);
 		navigator.serviceWorker?.addEventListener('message', handleServiceWorkerMessage);
 		void session.boot().then(afterBoot);
 		// Chat dock dot: watch for unread incoming Chat messages app-wide (visible poller + push).
@@ -244,6 +262,11 @@
 		const buildPoller = createVisiblePoller(() => void checkServerBuild(), 60_000);
 		void checkServerBuild();
 		buildPoller.start();
+		// App-wide mini-game refresh (Home tab turn dot + quick access on every tab).
+		const gamePoller = createVisiblePoller(() => {
+			if (session.me) void gameStore.refresh();
+		}, 30_000);
+		gamePoller.start();
 		// Safety-net push resync while the app stays open on screen (foreground resume handles most).
 		const pushPoller = createVisiblePoller(() => syncPushIfEnabled(), 15 * 60_000);
 		pushPoller.start();
@@ -252,6 +275,7 @@
 			stopLiveEvents();
 			buildPoller.stop();
 			pushPoller.stop();
+			gamePoller.stop();
 			clearAwayTimer();
 			document.removeEventListener('visibilitychange', handleVisibility);
 			window.removeEventListener('pagehide', handlePageHide);
@@ -259,6 +283,7 @@
 			window.removeEventListener('online', handlePushResume);
 			window.removeEventListener('am:reconnected', handleReconnected);
 			window.removeEventListener('am:unauthorized', handleUnauthorized);
+			window.removeEventListener(LIVE_EVENT_NAME, handleLiveGame);
 			navigator.serviceWorker?.removeEventListener('message', handleServiceWorkerMessage);
 		};
 	});

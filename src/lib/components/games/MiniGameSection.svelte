@@ -1,13 +1,11 @@
 <script lang="ts">
-	// Home "Mini-game" section: quick access to the pair's single active game, a game-library
-	// button (gamepad icon) opening the library sheet, and the game sheet with the board.
+	// Home "Mini-game" section: quick access to the pair's single active game (with a dot when it
+	// is your turn), a game-library button (gamepad icon) that also works while a game is running,
+	// the switch-vote card, and the game sheet with the board.
 	import { onMount } from 'svelte';
 	import { errorMessage } from '#lib/client/api.ts';
 	import { gameStore } from '#lib/client/game.svelte.ts';
-	import { readLiveEvent } from '#lib/client/live-events.ts';
-	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { waitForSheetHistory } from '#lib/client/sheet-history.ts';
-	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 	import {
 		GAME_LIST,
 		getGameModule,
@@ -21,6 +19,7 @@
 	import Sheet from '../Sheet.svelte';
 	import Icon from '../Icon.svelte';
 	import GameSheet from './GameSheet.svelte';
+	import GameVoteCard from './GameVoteCard.svelte';
 
 	interface Props {
 		myRole: Role;
@@ -38,7 +37,6 @@
 	let sheetGame = $state<MiniGameSnapshot | null>(null);
 	let busy = $state(false);
 	let actionError = $state<string | null>(null);
-	let confirming = $state<GameId | null>(null);
 	let libraryBusy = $state(false);
 	let libraryError = $state<string | null>(null);
 
@@ -53,9 +51,19 @@
 	let activeGame = $derived(gameStore.active);
 	let activeModule = $derived(activeGame ? getGameModule(activeGame.gameId) : null);
 	let sheetModule = $derived(sheetGame ? getGameModule(sheetGame.gameId) : null);
+	let vote = $derived(gameStore.vote);
+	let myTurn = $derived(
+		Boolean(activeGame && activeModule && activeModule.acceptsMove(activeGame.state as never, myRole))
+	);
 
 	let activeSummary = $derived.by(() => {
 		if (gameStore.loading && !gameStore.current) return '…';
+		const pendingVote = gameStore.vote;
+		if (pendingVote) {
+			return pendingVote.proposer === myRole
+				? `Waiting · ${pendingVote.targetTitle}`
+				: `Vote · ${pendingVote.targetTitle}`;
+		}
 		const active = gameStore.active;
 		if (!active) return 'No game';
 		const module = getGameModule(active.gameId);
@@ -95,7 +103,7 @@
 		return `${module.title} — ${result}`;
 	});
 
-	/** Keep the open sheet in sync with refreshed snapshots (never downgrade to an older one). */
+	/** Keep the open game sheet in sync with refreshed snapshots (never downgrade to an older one). */
 	function syncSheet(): void {
 		if (!sheetOpen || !sheetGame) return;
 		const current = gameStore.current;
@@ -119,6 +127,14 @@
 		}
 	}
 
+	// The layout keeps gameStore fresh app-wide (boot, SSE `game` hints, foreground, poll); react
+	// to those updates here so an open sheet follows opponent moves / accepted votes.
+	$effect(() => {
+		gameStore.current;
+		gameStore.vote;
+		syncSheet();
+	});
+
 	async function refresh(): Promise<void> {
 		if (offline) return;
 		await gameStore.refresh();
@@ -129,7 +145,6 @@
 		if (!game) return;
 		actionError = null;
 		libraryOpen = false;
-		confirming = null;
 		sheetGame = game;
 		sheetOpen = true;
 		void refresh();
@@ -137,7 +152,6 @@
 
 	function openLibrary(): void {
 		libraryError = null;
-		confirming = null;
 		libraryOpen = true;
 		void refresh();
 	}
@@ -145,7 +159,6 @@
 	function closeLibrary(): void {
 		if (libraryBusy) return;
 		libraryOpen = false;
-		confirming = null;
 		libraryError = null;
 	}
 
@@ -153,14 +166,12 @@
 		sheetOpen = false;
 		sheetGame = null;
 		actionError = null;
-		confirming = null;
 	}
 
 	function openLibraryFromSheet(): void {
 		sheetOpen = false;
 		sheetGame = null;
 		actionError = null;
-		confirming = null;
 		libraryError = null;
 		// Wait for the game sheet's history entry to pop before the library pushes its own.
 		void (async () => {
@@ -171,9 +182,9 @@
 	}
 
 	/** Close the library sheet, let its history entry settle, then open the game sheet. */
-	function openGameFromLibrary(game: MiniGameSnapshot): void {
+	function openGameFromLibrary(game: MiniGameSnapshot | null): void {
+		if (!game) return;
 		actionError = null;
-		confirming = null;
 		libraryOpen = false;
 		void (async () => {
 			await waitForSheetHistory();
@@ -182,48 +193,122 @@
 		})();
 	}
 
+	/** Show a newly started game: replace the open game sheet, or close the library then open it. */
+	async function showNewGame(game: MiniGameSnapshot): Promise<void> {
+		actionError = null;
+		libraryError = null;
+		if (libraryOpen) {
+			libraryOpen = false;
+			await waitForSheetHistory();
+			sheetGame = game;
+			sheetOpen = true;
+			return;
+		}
+		sheetGame = game;
+		sheetOpen = true;
+	}
+
+	/** No active game: start directly (challenge push goes to the other person). */
 	async function startGame(gameId: GameId): Promise<void> {
-		if (libraryBusy || offline) return;
+		if (libraryBusy || busy || offline) return;
 		libraryBusy = true;
 		libraryError = null;
 		try {
-			const snap = await gameStore.start(gameId);
-			confirming = null;
-			libraryOpen = false;
-			libraryError = null;
-			actionError = null;
-			// Let the library's history entry pop before the game sheet pushes its own.
-			await waitForSheetHistory();
-			if (!sheetOpen || !sheetGame) {
-				sheetGame = snap;
-				sheetOpen = true;
-			}
+			const res = await gameStore.start(gameId);
+			if (res.game) await showNewGame(res.game);
 		} catch (err) {
 			libraryError = errorMessage(err, 'Couldn’t start that game.');
+			void refresh();
 		} finally {
 			libraryBusy = false;
 		}
 	}
 
+	/** A game is running: clicking Play starts (or replaces) a switch vote for the other person. */
+	async function offerSwitch(targetGameId: GameId): Promise<void> {
+		const active = gameStore.active;
+		if (!active || libraryBusy || busy || offline) return;
+		libraryBusy = true;
+		libraryError = null;
+		try {
+			await gameStore.startVote(active.id, targetGameId);
+		} catch (err) {
+			libraryError = errorMessage(err, 'Couldn’t start that vote.');
+			void refresh();
+		} finally {
+			libraryBusy = false;
+		}
+	}
+
+	async function acceptVote(): Promise<void> {
+		const pending = gameStore.vote;
+		if (!pending || busy || libraryBusy || offline) return;
+		busy = true;
+		actionError = null;
+		libraryError = null;
+		try {
+			const res = await gameStore.acceptVote(pending.gameId);
+			if (res.game) await showNewGame(res.game);
+		} catch (err) {
+			const message = errorMessage(err, 'Couldn’t accept the switch.');
+			if (libraryOpen) libraryError = message;
+			else actionError = message;
+			void refresh();
+		} finally {
+			busy = false;
+		}
+	}
+
+	/** Decline the other person's offer, or cancel your own (server picks by proposer). */
+	async function declineVote(): Promise<void> {
+		const pending = gameStore.vote;
+		if (!pending || busy || libraryBusy || offline) return;
+		busy = true;
+		actionError = null;
+		libraryError = null;
+		try {
+			const res = await gameStore.declineVote(pending.gameId);
+			if (sheetGame && sheetGame.status === 'active' && res.game && res.game.id === sheetGame.id) {
+				sheetGame = res.game;
+			}
+		} catch (err) {
+			const message = errorMessage(err, 'Couldn’t update that vote.');
+			if (libraryOpen) libraryError = message;
+			else actionError = message;
+			void refresh();
+		} finally {
+			busy = false;
+		}
+	}
+
 	function chooseLibrary(gameId: GameId): void {
-		if (libraryBusy) return;
+		if (libraryBusy || busy) return;
 		libraryError = null;
 		const active = gameStore.active;
-		if (active && active.gameId === gameId) {
-			confirming = null;
-			openGameFromLibrary(active);
-			return;
-		}
-		if (active) {
-			// One game at a time: switching replaces the active game, so ask inline first.
-			if (confirming !== gameId) {
-				confirming = gameId;
-				return;
-			}
+		if (!active) {
 			void startGame(gameId);
 			return;
 		}
-		void startGame(gameId);
+		const pending = gameStore.vote;
+		if (pending && pending.targetGameId === gameId && pending.proposer !== myRole) {
+			void acceptVote();
+			return;
+		}
+		if (pending && pending.proposer === myRole && pending.targetGameId === gameId) return;
+		void offerSwitch(gameId);
+	}
+
+	/** Explicit restart of the running game (active card secondary action): also a vote. */
+	function restartRunningGame(): void {
+		const active = gameStore.active;
+		if (!active) return;
+		const pending = gameStore.vote;
+		if (pending && pending.targetGameId === active.gameId && pending.proposer !== myRole) {
+			void acceptVote();
+			return;
+		}
+		if (pending && pending.proposer === myRole && pending.targetGameId === active.gameId) return;
+		void offerSwitch(active.gameId);
 	}
 
 	async function handleMove(move: GameMove): Promise<void> {
@@ -232,8 +317,8 @@
 		busy = true;
 		actionError = null;
 		try {
-			const snap = await gameStore.move(game.id, move);
-			if (!sheetGame || sheetGame.id === snap.id) sheetGame = snap;
+			const res = await gameStore.move(game.id, move);
+			if (res.game && (!sheetGame || sheetGame.id === res.game.id)) sheetGame = res.game;
 		} catch (err) {
 			actionError = errorMessage(err, 'Couldn’t make that move.');
 			void refresh();
@@ -248,8 +333,8 @@
 		busy = true;
 		actionError = null;
 		try {
-			const snap = await gameStore.resign(game.id);
-			sheetGame = snap;
+			const res = await gameStore.resign(game.id);
+			if (res.game) sheetGame = res.game;
 		} catch (err) {
 			actionError = errorMessage(err, 'Couldn’t end that game.');
 		} finally {
@@ -257,35 +342,38 @@
 		}
 	}
 
-	function onLive(event: Event): void {
-		if (readLiveEvent(event)?.type === 'game') void refresh();
-	}
-
-	function onResume(): void {
-		void refresh();
-	}
-
-	function onVisibility(): void {
-		if (document.visibilityState === 'visible') void refresh();
+	function onGameOpenRequest(): void {
+		expanded = true;
+		void (async () => {
+			await refresh();
+			if (!gameStore.vote && gameStore.active) openGame(gameStore.active);
+		})();
 	}
 
 	onMount(() => {
 		void refresh();
-		window.addEventListener(LIVE_EVENT_NAME, onLive);
-		window.addEventListener('am:resumed', onResume);
-		window.addEventListener('online', onResume);
-		document.addEventListener('visibilitychange', onVisibility);
-		const poller = createVisiblePoller(() => void refresh(), 30_000);
-		poller.start();
-		return () => {
-			poller.stop();
-			window.removeEventListener(LIVE_EVENT_NAME, onLive);
-			window.removeEventListener('am:resumed', onResume);
-			window.removeEventListener('online', onResume);
-			document.removeEventListener('visibilitychange', onVisibility);
-		};
+		window.addEventListener('am:game-open', onGameOpenRequest);
+		return () => window.removeEventListener('am:game-open', onGameOpenRequest);
 	});
 </script>
+
+{#snippet voteCard(extraClass: string)}
+	{#if vote}
+		<div class={extraClass}>
+			<GameVoteCard
+				{vote}
+				activeGame={activeGame}
+				{myRole}
+				{otherName}
+				busy={busy || libraryBusy}
+				{offline}
+				onaccept={acceptVote}
+				ondecline={declineVote}
+				oncancel={declineVote}
+			/>
+		</div>
+	{/if}
+{/snippet}
 
 <HomeWidget
 	id="mini-game"
@@ -295,7 +383,12 @@
 	bind:expanded
 >
 	{#snippet summary()}
-		{activeSummary}
+		<span class="mini-game-summary">
+			{#if myTurn}
+				<span class="mini-game-turn-dot" data-mini-game-turn-dot aria-label="Your turn" title="Your turn"></span>
+			{/if}
+			<span class="mini-game-summary-text">{activeSummary}</span>
+		</span>
 	{/snippet}
 	{#snippet actions()}
 		<button
@@ -309,6 +402,8 @@
 			<Icon name="gamepad" size={18} />
 		</button>
 	{/snippet}
+
+	{@render voteCard('mb-3')}
 
 	{#if activeGame && activeModule}
 		<div class="flex items-start gap-3">
@@ -381,14 +476,18 @@
 	{/if}
 </HomeWidget>
 
-<!-- Game library -->
+<!-- Game library (always reachable, also while a game is running) -->
 <Sheet open={libraryOpen} title="Game library" onclose={closeLibrary}>
 	<p class="text-sm leading-relaxed text-[var(--ink-soft)]">
 		One game at a time — pick what you two play next.
 		{#if activeGame && activeModule}
-			Currently playing <span class="font-semibold text-[var(--ink)]">{activeModule.title}</span>.
+			Running: <span class="font-semibold text-[var(--ink)]">{activeModule.title}</span>. Starting
+			another game sends {otherName} a vote to accept first.
+		{:else}
+			No game is running — pick one to start.
 		{/if}
 	</p>
+	{@render voteCard('mt-3')}
 	{#if libraryError}
 		<p
 			class="mt-3 rounded-[12px] border-2 border-[var(--cherry)] bg-[var(--cherry-soft)] px-3 py-2 text-xs font-medium"
@@ -401,8 +500,16 @@
 	<div class="mt-4 space-y-3" data-game-library-list>
 		{#each GAME_LIST as game (game.id)}
 			{const isActive = $derived(activeGame?.gameId === game.id)}
-			{const isConfirming = $derived(confirming === game.id && Boolean(activeGame) && !isActive)}
-			<article class="game-library-card{isActive ? ' is-active' : ''}" data-library-game={game.id}>
+			{const pendingForMe = $derived(
+				Boolean(vote && vote.targetGameId === game.id && vote.proposer !== myRole)
+			)}
+			{const pendingByMe = $derived(
+				Boolean(vote && vote.targetGameId === game.id && vote.proposer === myRole)
+			)}
+			<article
+				class="game-library-card{isActive ? ' is-active' : ''}"
+				data-library-game={game.id}
+			>
 				<div class="flex items-start gap-3">
 					<span class="mini-game-chip {game.tone}" aria-hidden="true">
 						<Icon name={game.icon} size={20} />
@@ -411,68 +518,69 @@
 						<div class="flex flex-wrap items-center gap-2">
 							<h3 class="font-display text-[17px] leading-tight">{game.title}</h3>
 							{#if isActive}
-								<span class="game-active-pill" data-library-playing>Playing</span>
+								<span class="game-active-pill" data-library-playing>Running</span>
+							{/if}
+							{#if pendingByMe || pendingForMe}
+								<span class="game-vote-pill" data-library-vote-pill>{pendingByMe ? 'Vote sent' : 'Vote'}</span>
 							{/if}
 						</div>
 						<p class="mt-0.5 text-xs leading-snug text-[var(--ink-soft)]">{game.tagline}</p>
 					</div>
-					<button
-						type="button"
-						class="btn btn-sm shrink-0 {isActive ? 'btn-primary' : ''}"
-						data-library-play={game.id}
-						disabled={offline || libraryBusy}
-						onclick={() => chooseLibrary(game.id)}
-					>
+					<div class="flex shrink-0 flex-col items-stretch gap-2">
 						{#if isActive}
-							<Icon name="play" size={14} /> Resume
-						{:else if activeGame}
-							Switch
-						{:else}
-							<Icon name="play" size={14} /> Play
-						{/if}
-					</button>
-				</div>
-				{#if isConfirming && activeGame && activeModule}
-					<div class="game-library-confirm" data-library-confirm={game.id}>
-						<p class="text-xs leading-relaxed text-[var(--ink-soft)]">
-							Start <span class="font-semibold text-[var(--ink)]">{game.title}</span>? This ends your
-							current <span class="font-semibold text-[var(--ink)]">{activeModule.title}</span> game.
-						</p>
-						<div class="mt-2 flex flex-wrap gap-2">
 							<button
 								type="button"
-								class="btn btn-sm btn-coral"
-								data-library-confirm-start={game.id}
+								class="btn btn-sm btn-primary"
+								data-library-resume={game.id}
 								disabled={offline || libraryBusy}
-								onclick={() => void startGame(game.id)}
+								onclick={() => openGameFromLibrary(activeGame)}
 							>
-								{libraryBusy ? 'Starting…' : `Start ${game.title}`}
+								<Icon name="play" size={14} /> Resume
 							</button>
 							<button
 								type="button"
-								class="btn btn-sm btn-quiet"
-								disabled={libraryBusy}
-								onclick={() => (confirming = null)}
+								class="btn btn-sm"
+								data-library-restart={game.id}
+								disabled={offline || libraryBusy || busy || pendingByMe}
+								onclick={restartRunningGame}
 							>
-								Cancel
+								{pendingForMe ? 'Accept' : pendingByMe ? 'Waiting…' : 'New game'}
 							</button>
-						</div>
+						{:else}
+							<button
+								type="button"
+								class="btn btn-sm {pendingForMe ? 'btn-primary' : ''}"
+								data-library-play={game.id}
+								disabled={offline || libraryBusy || busy || pendingByMe}
+								onclick={() => chooseLibrary(game.id)}
+							>
+								{#if pendingForMe}
+									<Icon name="check" size={14} /> Accept
+								{:else if pendingByMe}
+									Waiting…
+								{:else}
+									<Icon name="play" size={14} /> Play
+								{/if}
+							</button>
+						{/if}
 					</div>
-				{/if}
+				</div>
 			</article>
 		{/each}
 	</div>
 	{#if offline}
-		<p class="mt-3 text-xs text-[var(--ink-soft)]">Starting or switching games needs a connection.</p>
+		<p class="mt-3 text-xs text-[var(--ink-soft)]">Starting games and voting need a connection.</p>
 	{/if}
 	<p class="mt-3 text-[11px] leading-snug text-[var(--ink-soft)]">
-		The last move is always highlighted on the board and shown above it, so you can pick up where you left
-		off.
+		While a game is running, {otherName} gets a notification that you offered to switch and must
+		accept the vote before the new game starts. The last move is always highlighted so you can pick
+		up where you left off.
 	</p>
 </Sheet>
 
-<!-- Active / just-finished game -->
+<!-- Active / just-finished game (plus any open switch vote on top) -->
 <Sheet open={sheetOpen && sheetGame !== null} title={sheetModule?.title ?? 'Mini-game'} onclose={closeGameSheet}>
+	{@render voteCard('mb-3')}
 	{#if sheetGame}
 		<GameSheet
 			game={sheetGame}
@@ -491,6 +599,30 @@
 </Sheet>
 
 <style>
+	.mini-game-summary {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+		max-width: 100%;
+	}
+
+	.mini-game-summary-text {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.mini-game-turn-dot {
+		flex: 0 0 auto;
+		width: 9px;
+		height: 9px;
+		border-radius: 999px;
+		border: 2px solid var(--pop-border);
+		background: var(--coral);
+		box-shadow: 0 0 0 2px color-mix(in srgb, var(--coral) 28%, transparent);
+	}
+
 	.mini-game-chip {
 		display: inline-flex;
 		flex: 0 0 auto;
@@ -540,11 +672,19 @@
 		text-transform: uppercase;
 	}
 
-	.game-library-confirm {
-		margin-top: 11px;
-		padding: 10px 11px;
-		border: 2px dashed var(--hairline);
-		border-radius: 14px;
-		background: var(--sunken);
+	.game-vote-pill {
+		display: inline-flex;
+		align-items: center;
+		padding: 2px 8px;
+		border: 2px solid var(--pop-border);
+		border-radius: 999px;
+		background: var(--butter);
+		color: var(--on-accent);
+		font-family: var(--font-display);
+		font-size: 10px;
+		font-weight: 700;
+		line-height: 1.2;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
 	}
 </style>

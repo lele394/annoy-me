@@ -180,40 +180,51 @@
 
 		<div class="mt-3 flex flex-wrap items-center justify-between gap-2">
 			{#if active}
-				{#if confirmResign}
-					<div class="flex flex-wrap items-center gap-2" data-game-resign-confirm>
-						<span class="text-xs leading-snug text-[var(--ink-soft)]">
-							End this game? {otherName} wins.
-						</span>
-						<button
-							type="button"
-							class="btn btn-sm btn-coral"
-							disabled={busy || resigning || offline}
-							data-game-resign-yes
-							onclick={() => void doResign()}
-						>
-							{resigning ? 'Ending…' : 'Resign'}
-						</button>
+				<div class="flex flex-wrap items-center gap-2">
+					{#if confirmResign}
+						<div class="flex flex-wrap items-center gap-2" data-game-resign-confirm>
+							<span class="text-xs leading-snug text-[var(--ink-soft)]">
+								End this game? {otherName} wins.
+							</span>
+							<button
+								type="button"
+								class="btn btn-sm btn-coral"
+								disabled={busy || resigning || offline}
+								data-game-resign-yes
+								onclick={() => void doResign()}
+							>
+								{resigning ? 'Ending…' : 'Resign'}
+							</button>
+							<button
+								type="button"
+								class="btn btn-sm btn-quiet"
+								disabled={resigning}
+								onclick={() => (confirmResign = false)}
+							>
+								Keep playing
+							</button>
+						</div>
+					{:else}
 						<button
 							type="button"
 							class="btn btn-sm btn-quiet"
-							disabled={resigning}
-							onclick={() => (confirmResign = false)}
+							disabled={busy || offline}
+							data-game-resign
+							onclick={() => (confirmResign = true)}
 						>
-							Keep playing
+							Resign
 						</button>
-					</div>
-				{:else}
+					{/if}
 					<button
 						type="button"
-						class="btn btn-sm btn-quiet"
-						disabled={busy || offline}
-						data-game-resign
-						onclick={() => (confirmResign = true)}
+						class="btn btn-sm"
+						data-game-library-from-sheet
+						disabled={busy || resigning}
+						onclick={onopenlibrary}
 					>
-						Resign
+						<Icon name="gamepad" size={15} /> Game library
 					</button>
-				{/if}
+				</div>
 				{#if busy}
 					<span class="inline-flex items-center gap-1.5 text-xs text-[var(--ink-soft)]" role="status">
 						<span

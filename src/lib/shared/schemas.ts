@@ -347,3 +347,6 @@ export const GameCreateSchema = z.object({ gameId: z.enum(GAME_IDS) });
 
 /** Mini-games: one move; each game module validates the move's shape and rules. */
 export const GameMoveSchema = z.object({ move: z.unknown() });
+
+/** Mini-games: offer to stop the active game and start `gameId` (the other person must accept). */
+export const GameVoteCreateSchema = z.object({ gameId: z.enum(GAME_IDS) });

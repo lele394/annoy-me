@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
 	SPICY_PUSH_BODY,
 	buildChatHint,
+	buildGameChallengeHint,
+	buildGameVoteHint,
 	buildLocationRequestHint,
 	buildMessageHint,
 	buildSpicyHint,
@@ -157,6 +159,36 @@ describe('buildChatHint', () => {
 		expect(Object.keys(hint).sort()).toEqual(['previews', 'tag', 'title', 'type', 'url', 'v']);
 		expect(hint.body).toBeUndefined();
 		expect(hint.previews).toEqual([preview]);
+	});
+});
+
+describe('game push hints', () => {
+	it('builds the challenge and switch-vote notifications with the requested wording', () => {
+		expect(buildGameChallengeHint('Alex', 'Tic-Tac-Toe')).toEqual({
+			v: 1,
+			type: 'game',
+			title: 'Alex',
+			body: 'Alex has challenged you to a game of Tic-Tac-Toe',
+			tag: 'game-challenge',
+			url: '/'
+		});
+		expect(buildGameVoteHint('Alex', 'Power 4')).toEqual({
+			v: 1,
+			type: 'game',
+			title: 'Alex',
+			body: 'Alex has offered to switch game to Power 4',
+			tag: 'game-vote',
+			url: '/'
+		});
+		// Empty/blank sender names fall back to neutral copy instead of an empty title.
+		expect(buildGameChallengeHint('  ', 'Checkers')).toMatchObject({
+			title: 'Annoy Me',
+			body: 'Someone has challenged you to a game of Checkers'
+		});
+		expect(buildGameVoteHint('', 'Battleship')).toMatchObject({
+			title: 'Annoy Me',
+			body: 'Someone has offered to switch game to Battleship'
+		});
 	});
 });
 

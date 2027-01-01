@@ -14,7 +14,7 @@ const PRECACHE = [...immutable.map((entry) => entry.path), ...assets.map((entry)
 
 interface PushHint {
 	v?: number;
-	type?: 'message' | 'test' | 'location_request' | 'spicy' | 'chat';
+	type?: 'message' | 'test' | 'location_request' | 'spicy' | 'chat' | 'game';
 	seq?: number;
 	kind?: string;
 	title?: string;
@@ -339,6 +339,7 @@ self.addEventListener('push', (event) => {
 	const isTest = hint.type === 'test';
 	const isLocationRequest = hint.type === 'location_request';
 	const isSpicy = hint.type === 'spicy';
+	const isGame = hint.type === 'game';
 	const title = isTest
 		? 'Annoy Me'
 		: hint.title || (isLocationRequest ? 'Location request' : isSpicy ? 'Spicy' : 'Annoy Me');
@@ -349,9 +350,12 @@ self.addEventListener('push', (event) => {
 				? 'has requested a location update'
 				: isSpicy
 					? 'Something spicy happened 🔥'
-					: 'Sent you something');
+					: isGame
+						? 'Game update'
+						: 'Sent you something');
 	const seq = typeof hint.seq === 'number' ? hint.seq : undefined;
-	const targetUrl = hint.url || (seq ? `/?m=${seq}` : isLocationRequest ? '/' : isSpicy ? '/spicy' : '/');
+	const targetUrl =
+		hint.url || (seq ? `/?m=${seq}` : isLocationRequest ? '/' : isSpicy ? '/spicy' : '/');
 
 	event.waitUntil(
 		(async () => {
@@ -359,13 +363,27 @@ self.addEventListener('push', (event) => {
 				body,
 				tag:
 					hint.tag ||
-					(isLocationRequest ? 'location-request' : isSpicy ? 'spicy' : seq ? `msg-${seq}` : 'annoy'),
+					(isLocationRequest
+						? 'location-request'
+						: isSpicy
+							? 'spicy'
+							: isGame
+								? 'game'
+								: seq
+									? `msg-${seq}`
+									: 'annoy'),
 				icon: '/icons/icon-192.png',
 				badge: '/icons/badge-72.png',
 				data: {
 					url: targetUrl,
 					seq,
-					kind: isLocationRequest ? 'location_request' : isSpicy ? 'spicy' : 'message'
+					kind: isLocationRequest
+						? 'location_request'
+						: isSpicy
+							? 'spicy'
+							: isGame
+								? 'game'
+								: 'message'
 				},
 				// Safari 18.4+ opens this deep link directly on tap (even when the WebKit
 				// notificationclick event is not delivered); other browsers ignore it.
@@ -379,7 +397,9 @@ self.addEventListener('push', (event) => {
 						? { type: 'location-request' }
 						: isSpicy
 							? { type: 'spicy-received' }
-							: { type: 'push-received', seq }
+							: isGame
+								? { type: 'game-received' }
+								: { type: 'push-received', seq }
 				);
 			}
 		})()
@@ -391,7 +411,7 @@ self.addEventListener('notificationclick', (event) => {
 	const data = (event.notification.data ?? {}) as {
 		url?: string;
 		seq?: number;
-		kind?: 'message' | 'location_request' | 'spicy' | 'chat';
+		kind?: 'message' | 'location_request' | 'spicy' | 'chat' | 'game';
 	};
 	const target = new URL(data.url || '/', self.location.origin).href;
 	event.waitUntil(
@@ -411,7 +431,9 @@ self.addEventListener('notificationclick', (event) => {
 							? { type: 'open-spicy' }
 							: data.kind === 'chat'
 								? { type: 'open-chat' }
-								: { type: 'open-message', seq: data.seq ?? null }
+								: data.kind === 'game'
+									? { type: 'open-game' }
+									: { type: 'open-message', seq: data.seq ?? null }
 				);
 				return;
 			}

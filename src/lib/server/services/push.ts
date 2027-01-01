@@ -24,7 +24,7 @@ export type PushErrorCode =
 
 export interface PushHint {
 	v: 1;
-	type: 'message' | 'test' | 'location_request' | 'spicy' | 'chat';
+	type: 'message' | 'test' | 'location_request' | 'spicy' | 'chat' | 'game';
 	seq?: number;
 	kind?: MessageKind;
 	title?: string;
@@ -119,6 +119,32 @@ export function buildChatHint(senderName: string, previews: string[]): PushHint 
 
 export function testHint(): PushHint {
 	return { v: 1, type: 'test' };
+}
+
+/** New game started: "{sender} has challenged you to a game of {gameTitle}". */
+export function buildGameChallengeHint(senderName: string, gameTitle: string): PushHint {
+	const name = senderName.trim() || 'Someone';
+	return {
+		v: 1,
+		type: 'game',
+		title: senderName.trim() || 'Annoy Me',
+		body: `${name} has challenged you to a game of ${gameTitle}`,
+		tag: 'game-challenge',
+		url: '/'
+	};
+}
+
+/** Offer to stop the running game and start another: "{sender} has offered to switch game to {gameTitle}". */
+export function buildGameVoteHint(senderName: string, gameTitle: string): PushHint {
+	const name = senderName.trim() || 'Someone';
+	return {
+		v: 1,
+		type: 'game',
+		title: senderName.trim() || 'Annoy Me',
+		body: `${name} has offered to switch game to ${gameTitle}`,
+		tag: 'game-vote',
+		url: '/'
+	};
 }
 
 /** "Alex has requested a location update" — sent to the other person's devices; their app takes a fresh fix on receipt. */
@@ -321,6 +347,40 @@ export function enqueueChatPush(
 }
 
 /**
+ * Enqueue a game notification for the other person's enabled subscriptions (transactional with the
+ * game/vote change): `challenge` when a new game starts, `vote` when someone offers to switch.
+ */
+export function enqueueGamePush(
+	database: DatabaseSync,
+	message: {
+		senderId: string;
+		senderName: string;
+		action: 'challenge' | 'vote';
+		gameTitle: string;
+	},
+	now = Date.now()
+): number {
+	if (!config.pushEnabled) return 0;
+	const recipientId = message.senderId === USER_IDS.owner ? USER_IDS.partner : USER_IDS.owner;
+	const subs = database
+		.prepare('SELECT id FROM push_subscriptions WHERE user_id = ? AND disabled_at IS NULL')
+		.all(recipientId) as Array<{ id: string }>;
+	if (subs.length === 0) return 0;
+	const hint =
+		message.action === 'challenge'
+			? buildGameChallengeHint(message.senderName, message.gameTitle)
+			: buildGameVoteHint(message.senderName, message.gameTitle);
+	const hintJson = JSON.stringify(hint);
+	const insert = database.prepare(
+		`INSERT INTO push_jobs
+		   (message_seq, subscription_id, provider, status, attempts, next_attempt_at, created_at, hint_json)
+		 VALUES (NULL, ?, 'webpush', 'pending', 0, ?, ?, ?)`
+	);
+	for (const sub of subs) insert.run(sub.id, now, now, hintJson);
+	return subs.length;
+}
+
+/**
  * Cancel still-pending Chat push jobs for a user (called when their Chat tab becomes active — they
  * are looking at the conversation, so a queued notification is no longer useful). Already-sent
  * notifications are left alone (opening Chat dismisses the Chat notification on the device).
@@ -461,6 +521,16 @@ export function buildDeclarativeNotification(hint: PushHint, origin: string): De
 			navigate: absolutePushUrl(origin, '/', '/'),
 			tag: hint.tag || 'annoy',
 			data: { url: '/', kind: 'message' }
+		};
+	}
+	if (type === 'game') {
+		const url = hint.url || '/';
+		return {
+			title: hint.title || 'Annoy Me',
+			body: hint.body || 'Game update',
+			navigate: absolutePushUrl(origin, url, '/'),
+			tag: hint.tag || 'game',
+			data: { url, kind: 'game' }
 		};
 	}
 	const url = hint.url || (seq ? `/?m=${seq}` : '/');

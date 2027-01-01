@@ -91,6 +91,24 @@ export interface MiniGameSnapshot<TState extends GameState = GameState> {
 	finishedAt: string | null;
 }
 
-export interface CurrentGameResponse {
-	game: MiniGameSnapshot | null;
+/**
+ * Open vote to stop the active game and start another one (must be accepted by the other person).
+ * `targetTitle` is the human game title for display/notifications.
+ */
+export interface GameVote {
+	id: string;
+	gameId: string;
+	proposer: Role;
+	targetGameId: GameId;
+	targetTitle: string;
+	createdAt: string;
 }
+
+/** Response shape for every game endpoint: latest snapshot (active or finished) + open vote. */
+export interface GameStateResponse {
+	game: MiniGameSnapshot | null;
+	vote: GameVote | null;
+}
+
+/** Alias kept for the GET current endpoint typing. */
+export type CurrentGameResponse = GameStateResponse;

@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { config } from '../src/lib/server/config.ts';
 import { db } from '../src/lib/server/db/index.ts';
 import { ApiError } from '../src/lib/server/http.ts';
+import * as push from '../src/lib/server/services/push.ts';
 import { authFor, seedPair } from './helpers.ts';
 import {
 	applyGameMove,
@@ -608,16 +610,20 @@ describe('mini-game server service', () => {
 		seedPair('Alex', 'Sam');
 	});
 
-	it('keeps at most one active game, abandons the previous one, and publishes a live hint', () => {
+	it('keeps one active game, requires the other person to accept a switch vote, and publishes live hints', () => {
 		const owner = authFor('owner');
 		const partner = authFor('partner');
 		const partnerInbox: unknown[] = [];
 		const ownerSelfInbox: unknown[] = [];
+		const ownerInbox: unknown[] = [];
 		const offPartner = live.subscribeLiveEvents(USER_IDS.partner, partner.device.id, (e) =>
 			partnerInbox.push(e)
 		);
 		const offSelf = live.subscribeLiveEvents(USER_IDS.owner, owner.device.id, (e) =>
 			ownerSelfInbox.push(e)
+		);
+		const offOwner = live.subscribeLiveEvents(USER_IDS.owner, 'dev_owner_second', (e) =>
+			ownerInbox.push(e)
 		);
 
 		const first = games.createGame(owner, 'tic-tac-toe');
@@ -632,22 +638,72 @@ describe('mini-game server service', () => {
 		expect(first.state.last_move).toBeNull();
 		expect(partnerInbox).toEqual([{ v: 1, type: 'game' }]);
 		expect(ownerSelfInbox).toEqual([]);
+		// Another device of the source person receives the hint too (only the source device is skipped).
+		expect(ownerInbox).toEqual([{ v: 1, type: 'game' }]);
 		const rawFirst = db().prepare('SELECT last_move_json, status FROM games WHERE id = ?').get(first.id) as {
 			last_move_json: string;
 			status: string;
 		};
 		expect(rawFirst).toEqual({ last_move_json: 'null', status: 'active' });
 
-		const second = games.createGame(partner, 'power-4');
-		expect(second.status).toBe('active');
-		expect(second.gameId).toBe('power-4');
+		// A second game cannot be started directly while one is active — a switch vote is required.
+		expectApi(() => games.createGame(partner, 'power-4'), 409, 'vote_required');
+
+		// Partner offers to switch to Power 4: both people see the open vote, the game keeps running.
+		const offered = games.createGameVote(partner, first.id, 'power-4');
+		expect(offered.game?.id).toBe(first.id);
+		expect(offered.vote).toMatchObject({
+			gameId: first.id,
+			proposer: 'partner',
+			targetGameId: 'power-4',
+			targetTitle: 'Power 4'
+		});
+		expect(games.getGameState(owner).vote?.id).toBe(offered.vote?.id);
+		expect(games.getCurrentGame(owner)?.id).toBe(first.id);
+		expect(ownerInbox).toHaveLength(2);
+		expect(ownerSelfInbox).toEqual([{ v: 1, type: 'game' }]);
+		// Repeating the same offer is idempotent (no extra live hint / vote row).
+		const inboxBefore = ownerInbox.length;
+		const repeated = games.createGameVote(partner, first.id, 'power-4');
+		expect(repeated.vote?.id).toBe(offered.vote?.id);
+		expect(ownerInbox.length).toBe(inboxBefore);
+		// The proposer cannot accept their own offer.
+		expectApi(() => games.acceptGameVote(partner, first.id), 400, 'invalid_vote');
+		// A different offer replaces the open one (still only one pending vote).
+		const replaced = games.createGameVote(owner, first.id, 'checkers');
+		expect(replaced.vote).toMatchObject({ proposer: 'owner', targetGameId: 'checkers' });
+		expect(
+			db().prepare("SELECT COUNT(*) AS n FROM game_votes WHERE status = 'pending'").get()
+		).toEqual({ n: 1 });
+
+		// Owner accepts partner's Power 4 offer: partner's offer was replaced, so create it again.
+		expectApi(() => games.acceptGameVote(owner, first.id), 400, 'invalid_vote'); // owner proposed checkers
+		games.createGameVote(partner, first.id, 'power-4');
+		const accepted = games.acceptGameVote(owner, first.id);
+		expect(accepted.vote).toBeNull();
+		expect(accepted.game).toMatchObject({
+			gameId: 'power-4',
+			status: 'active',
+			createdBy: 'owner',
+			last_move: null
+		});
 		const rows = db().prepare('SELECT id, status FROM games ORDER BY created_at, id').all() as Array<{
 			id: string;
 			status: string;
 		}>;
 		expect(rows.find((row) => row.id === first.id)?.status).toBe('abandoned');
-		expect(rows.filter((row) => row.status === 'active')).toEqual([{ id: second.id, status: 'active' }]);
-		expect(games.getCurrentGame(owner)?.id).toBe(second.id);
+		expect(rows.filter((row) => row.status === 'active')).toEqual([
+			{ id: accepted.game!.id, status: 'active' }
+		]);
+		expect(games.getCurrentGame(partner)?.id).toBe(accepted.game?.id);
+		const votes = db().prepare('SELECT status, resolved_by FROM game_votes ORDER BY created_at, id').all() as Array<{
+			status: string;
+			resolved_by: string | null;
+		}>;
+		expect(votes.filter((v) => v.status === 'accepted')).toEqual([
+			{ status: 'accepted', resolved_by: 'owner' }
+		]);
+		expect(votes.filter((v) => v.status === 'pending')).toEqual([]);
 
 		// The database itself refuses a second active row.
 		expect(() =>
@@ -661,6 +717,129 @@ describe('mini-game server service', () => {
 
 		offPartner();
 		offSelf();
+		offOwner();
+	});
+
+	it('declines or cancels switch votes without touching the game, and cancels votes when the game ends', () => {
+		const owner = authFor('owner');
+		const partner = authFor('partner');
+		const game = games.createGame(owner, 'tic-tac-toe');
+
+		expectApi(() => games.createGameVote(owner, 'gam_missing', 'power-4'), 404, 'not_found');
+		expectApi(
+			() => games.createGameVote(owner, game.id, 'nope' as never),
+			400,
+			'validation_error'
+		);
+		games.createGameVote(partner, game.id, 'checkers');
+		// The other person declines: vote disappears, the game is untouched.
+		const declined = games.declineGameVote(owner, game.id);
+		expect(declined.vote).toBeNull();
+		expect(declined.game?.id).toBe(game.id);
+		expect(declined.game?.status).toBe('active');
+		expect(
+			db().prepare('SELECT status, resolved_by FROM game_votes ORDER BY rowid DESC LIMIT 1').get()
+		).toEqual({ status: 'declined', resolved_by: 'owner' });
+		expectApi(() => games.declineGameVote(owner, game.id), 404, 'not_found');
+
+		// The proposer cancels their own offer.
+		games.createGameVote(partner, game.id, 'battleship');
+		const cancelled = games.declineGameVote(partner, game.id);
+		expect(cancelled.vote).toBeNull();
+		expect(
+			db().prepare('SELECT status, resolved_by FROM game_votes ORDER BY rowid DESC LIMIT 1').get()
+		).toEqual({ status: 'cancelled', resolved_by: 'partner' });
+
+		// Resigning cancels any open vote.
+		games.createGameVote(owner, game.id, 'power-4');
+		expect(games.getGameState(partner).vote?.targetTitle).toBe('Power 4');
+		const resigned = games.resignGame(partner, game.id);
+		expect(resigned.status).toBe('finished');
+		expect(games.getGameState(owner).vote).toBeNull();
+		expect(
+			db().prepare("SELECT COUNT(*) AS n FROM game_votes WHERE status = 'pending'").get()
+		).toEqual({ n: 0 });
+		expectApi(() => games.createGameVote(owner, game.id, 'power-4'), 409, 'game_over');
+
+		// A finished game no longer blocks starting a new one directly.
+		const next = games.createGame(partner, 'power-4');
+		expect(next.status).toBe('active');
+	});
+
+	it('enqueues challenge and switch-vote push notifications for the other person', () => {
+		const owner = authFor('owner');
+		const partner = authFor('partner');
+		const previousPush = config.pushEnabled;
+		const previousPublic = config.vapidPublicKey;
+		const previousPrivate = config.vapidPrivateKey;
+		config.pushEnabled = true;
+		config.vapidPublicKey = 'test-vapid-public-key';
+		config.vapidPrivateKey = 'test-vapid-private-key';
+		const made: string[] = [];
+		const addSub = (id: string, userId: string, deviceId: string, index: number) => {
+			const now = Date.now();
+			db()
+				.prepare(
+					`INSERT INTO push_subscriptions (id, device_id, user_id, endpoint, p256dh, auth, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+				)
+				.run(id, deviceId, userId, `https://fcm.googleapis.com/fcm/send/${id}-${index}`, 'p256dh-test', 'auth-test', now, now);
+			made.push(id);
+		};
+		const jobsFor = (subId: string) =>
+			db()
+				.prepare('SELECT hint_json FROM push_jobs WHERE subscription_id = ? ORDER BY id')
+				.all(subId) as Array<{ hint_json: string }>;
+		try {
+			addSub('ps_game_test_partner', USER_IDS.partner, partner.device.id, 1);
+			const game = games.createGame(owner, 'tic-tac-toe');
+			let jobs = jobsFor('ps_game_test_partner');
+			expect(jobs).toHaveLength(1);
+			const challenge = JSON.parse(jobs[0].hint_json);
+			expect(challenge).toEqual(push.buildGameChallengeHint('Alex', 'Tic-Tac-Toe'));
+			expect(challenge).toMatchObject({
+				v: 1,
+				type: 'game',
+				title: 'Alex',
+				body: 'Alex has challenged you to a game of Tic-Tac-Toe',
+				tag: 'game-challenge',
+				url: '/'
+			});
+
+			addSub('ps_game_test_owner', USER_IDS.owner, owner.device.id, 2);
+			games.createGameVote(partner, game.id, 'power-4');
+			const ownerJobs = jobsFor('ps_game_test_owner');
+			expect(ownerJobs).toHaveLength(1);
+			const voteHint = JSON.parse(ownerJobs[0].hint_json);
+			expect(voteHint).toEqual(push.buildGameVoteHint('Sam', 'Power 4'));
+			expect(voteHint).toMatchObject({
+				v: 1,
+				type: 'game',
+				title: 'Sam',
+				body: 'Sam has offered to switch game to Power 4',
+				tag: 'game-vote',
+				url: '/'
+			});
+
+			// Accepting the vote starts the new game and sends a challenge notification to the proposer.
+			games.acceptGameVote(owner, game.id);
+			jobs = jobsFor('ps_game_test_partner');
+			expect(jobs).toHaveLength(2);
+			expect(JSON.parse(jobs[1].hint_json)).toEqual(
+				push.buildGameChallengeHint('Alex', 'Power 4')
+			);
+
+			// Declining/cancelling a vote sends no extra push.
+			games.createGameVote(partner, games.getCurrentGame(owner)!.id, 'checkers');
+			const beforeDecline = jobsFor('ps_game_test_partner').length;
+			games.declineGameVote(owner, games.getCurrentGame(owner)!.id);
+			expect(jobsFor('ps_game_test_partner')).toHaveLength(beforeDecline);
+		} finally {
+			config.pushEnabled = previousPush;
+			config.vapidPublicKey = previousPublic;
+			config.vapidPrivateKey = previousPrivate;
+			for (const id of made) db().prepare('DELETE FROM push_subscriptions WHERE id = ?').run(id);
+		}
 	});
 
 	it('applies moves, rejects illegal ones with 400 invalid_move, finishes on a win and records last_move_json', () => {

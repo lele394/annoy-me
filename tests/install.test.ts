@@ -107,7 +107,7 @@ describe('install reset (backup + fresh state)', () => {
 			{ id: 'usr_partner', role: 'partner', display_name: 'Partner', claimed_at: null }
 		]);
 		expect(count('sharing_settings')).toBe(2);
-		expect(count('schema_migrations')).toBe(22);
+		expect(count('schema_migrations')).toBe(23);
 		expect(count('countdown')).toBe(0);
 		expect(count('spicy_items')).toBe(0);
 		expect(count('spicy_notes')).toBe(0);
