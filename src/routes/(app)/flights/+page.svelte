@@ -577,10 +577,7 @@
 			<button
 				type="button"
 				class="btn btn-primary btn-block"
-				disabled={addBusy ||
-					offline ||
-					(!historyOnly && atLimit) ||
-					(!flightNumber.trim() && (!originAirport || !destinationAirport))}
+				disabled={addBusy || offline || (!historyOnly && atLimit)}
 				onclick={() => void addFlight()}
 				data-flight-add
 			>

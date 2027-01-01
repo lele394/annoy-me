@@ -1,7 +1,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import type { FlightLineCollection } from '#lib/client/map/mapkit.ts';
-	import { flightDisplayName, greatCirclePath, type FlightMapEntry } from '#lib/shared/flights.ts';
+	import {
+		flightDisplayName,
+		greatCirclePath,
+		type FlightAirport,
+		type FlightMapEntry
+	} from '#lib/shared/flights.ts';
 	import type { Role } from '#lib/shared/types.ts';
 
 	// Types only — MapLibre GL + vector styles are imported dynamically on mount.
@@ -40,10 +45,52 @@
 		return colors[role] ?? (role === 'owner' ? '#6b9bff' : '#ff6b5c');
 	}
 
-	function routePoints(flight: FlightMapEntry): Array<[number, number]> {
+	interface AirportPoint {
+		code: string;
+		color: string;
+		lat: number;
+		lon: number;
+	}
+
+	/**
+	 * One shared coordinate per airport code — used by BOTH the airport markers and the route line
+	 * endpoints so points and lines always meet exactly, even if two stored flights came from
+	 * different data sources.
+	 */
+	function buildAirportMap(): Map<string, AirportPoint> {
+		const airports = new Map<string, AirportPoint>();
+		for (const flight of flights) {
+			const color = colorOf(flight.addedBy);
+			for (const airport of [flight.origin, flight.destination]) {
+				const key = `${airport.iata}|${airport.icao}`;
+				if (!airports.has(key)) {
+					airports.set(key, {
+						code: airport.iata || airport.icao,
+						color,
+						lat: airport.lat,
+						lon: airport.lon
+					});
+				}
+			}
+		}
+		return airports;
+	}
+
+	function airportPosition(
+		airport: FlightAirport,
+		airports: Map<string, AirportPoint>
+	): { lat: number; lon: number } {
+		const point = airports.get(`${airport.iata}|${airport.icao}`);
+		return point ? { lat: point.lat, lon: point.lon } : { lat: airport.lat, lon: airport.lon };
+	}
+
+	function routePoints(
+		flight: FlightMapEntry,
+		airports: Map<string, AirportPoint>
+	): Array<[number, number]> {
 		const coords = greatCirclePath(
-			{ lat: flight.origin.lat, lon: flight.origin.lon },
-			{ lat: flight.destination.lat, lon: flight.destination.lon },
+			airportPosition(flight.origin, airports),
+			airportPosition(flight.destination, airports),
 			72
 		);
 		const extra: Array<[number, number]> = [];
@@ -52,7 +99,7 @@
 		return coords.concat(extra);
 	}
 
-	function buildLines(): FlightLineCollection {
+	function buildLines(airports: Map<string, AirportPoint>): FlightLineCollection {
 		const features: FlightLineCollection['features'] = [];
 		for (const flight of flights) {
 			const color = colorOf(flight.addedBy);
@@ -62,8 +109,8 @@
 			const trackCoords: Array<[number, number]> = flight.track.map((p) => [p.lon, p.lat]);
 			const hasTrack = trackCoords.length >= 2;
 			const route = greatCirclePath(
-				{ lat: flight.origin.lat, lon: flight.origin.lon },
-				{ lat: flight.destination.lat, lon: flight.destination.lon },
+				airportPosition(flight.origin, airports),
+				airportPosition(flight.destination, airports),
 				72
 			);
 			const baseOpacity = selected
@@ -112,26 +159,16 @@
 
 	function renderLines(): void {
 		if (!map || !kit || !ready) return;
-		kit.syncFlightLayers(map, buildLines());
+		kit.syncFlightLayers(map, buildLines(buildAirportMap()));
 	}
 
 	function renderMarkers(forceFit = false): void {
 		if (!map || !kit) return;
 		for (const marker of markers) marker.remove();
 		markers = [];
+		const airports = buildAirportMap();
 
-		// Airport dots + labels (one per unique airport code).
-		const airports = new Map<string, { code: string; color: string; lat: number; lon: number }>();
-		for (const flight of flights) {
-			const color = colorOf(flight.addedBy);
-			for (const airport of [flight.origin, flight.destination]) {
-				const code = airport.iata || airport.icao;
-				const key = `${airport.iata}|${airport.icao}`;
-				if (!airports.has(key)) {
-					airports.set(key, { code, color, lat: airport.lat, lon: airport.lon });
-				}
-			}
-		}
+		// Airport dots + labels (one per unique airport code, same shared coordinates as lines).
 		for (const airport of airports.values()) {
 			const element = kit.createFlightAirportMarker(airport.code, airport.color);
 			const marker = new kit.Marker({ element, anchor: 'center' })
@@ -157,7 +194,7 @@
 		const scope = focus ? [focus] : flights;
 		const points: Array<[number, number]> = [];
 		for (const flight of scope) {
-			for (const point of routePoints(flight)) points.push(point);
+			for (const point of routePoints(flight, airports)) points.push(point);
 		}
 		const fitKey = `${focus ? focus.id : 'all'}:${scope.map((f) => f.id).join(',')}`;
 		if (points.length === 0) {

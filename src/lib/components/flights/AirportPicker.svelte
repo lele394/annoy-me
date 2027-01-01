@@ -60,6 +60,14 @@
 			if (seq !== requestSeq) return;
 			results = res.airports;
 			open = true;
+			// Typing/selecting an exact IATA or ICAO code ("ARN", "ESSA") selects it immediately —
+			// no extra click needed.
+			const upper = q.trim().toUpperCase();
+			const exact = res.airports.find((a) => a.iata === upper || a.icao === upper);
+			if (exact) {
+				choose(exact);
+				return;
+			}
 		} catch {
 			if (seq !== requestSeq) return;
 			results = [];
@@ -120,11 +128,37 @@
 		if (!disabled && query.trim().length >= 2 && results.length > 0) open = true;
 	}
 
+	function onKeyDown(event: KeyboardEvent): void {
+		if (event.key !== 'Enter' || disabled) return;
+		if (value) return;
+		const q = query.trim().toUpperCase();
+		const pick = results.find((a) => a.iata === q || a.icao === q) ?? results[0];
+		if (pick) {
+			event.preventDefault();
+			choose(pick);
+		} else if (q.length >= 2) {
+			event.preventDefault();
+			if (searchTimer !== undefined) window.clearTimeout(searchTimer);
+			void search(q);
+		}
+	}
+
 	function onFocusOut(event: FocusEvent): void {
 		const next = event.relatedTarget as Node | null;
-		if (!next || !(event.currentTarget as HTMLElement).contains(next)) {
-			open = false;
+		if (next && (event.currentTarget as HTMLElement).contains(next)) return;
+		if (!value) {
+			const q = query.trim().toUpperCase();
+			const exact = results.find((a) => a.iata === q || a.icao === q);
+			if (exact) {
+				choose(exact);
+				return;
+			}
+			if (results.length === 1) {
+				choose(results[0]);
+				return;
+			}
 		}
+		open = false;
 	}
 </script>
 
@@ -142,6 +176,7 @@
 			bind:value={query}
 			oninput={onInput}
 			onfocus={onFocus}
+			onkeydown={onKeyDown}
 			data-flight-airport-input={field}
 			role="combobox"
 			aria-expanded={open}
@@ -183,6 +218,7 @@
 						data-flight-airport-option
 						data-airport-field={field}
 						data-airport-code={airport.iata}
+						onmousedown={(event) => event.preventDefault()}
 						onclick={() => choose(airport)}
 					>
 						<span class="mt-0.5 inline-flex min-w-[42px] shrink-0 justify-center rounded-full border-2 border-[var(--pop-border)] bg-[var(--butter-soft)] px-1.5 py-0.5 font-display text-[11px] font-bold leading-none">

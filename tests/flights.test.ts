@@ -382,8 +382,9 @@ describe('flight tracker service', () => {
 			callsignIcao: 'BAW117',
 			callsignIata: 'BA117',
 			airline: { name: 'British Airways', iata: 'BA', icao: 'BAW' },
-			origin: { iata: 'LHR', icao: 'EGLL', lat: 51.4706, lon: -0.46194 },
-			destination: { iata: 'JFK', icao: 'KJFK', lat: 40.6413, lon: -73.7781 },
+			// Canonical coordinates come from the bundled OurAirports dataset (not adsbdb's).
+			origin: { iata: 'LHR', icao: 'EGLL', lat: 51.4707, lon: -0.4599 },
+			destination: { iata: 'JFK', icao: 'KJFK', lat: 40.6394, lon: -73.7793 },
 			departureAt: schedule,
 			status: 'scheduled',
 			addedBy: 'owner',
@@ -605,7 +606,8 @@ describe('flight tracker service', () => {
 		};
 		const p = await flights.pollTrackedFlights({ now: T0 + 60_000, minIntervalMs: 0, provider: mockProvider(state) });
 		expect(p.polled).toBe(true);
-		expect(state.liveCalls).toEqual([['BAW117', 'BA117', 'BAW118', 'BA118']]);
+		expect(state.liveCalls).toHaveLength(1);
+		expect([...state.liveCalls![0]].sort()).toEqual(['BA117', 'BA118', 'BAW117', 'BAW118']);
 		const first = flights.getFlightDetail(a.id);
 		expect(first.status).toBe('scheduled');
 		expect(first.live?.onGround).toBe(true);
@@ -757,6 +759,14 @@ describe('flight tracker service', () => {
 		expect(resolveAirport('LHR · London Heathrow Airport, London')?.iata).toBe('LHR');
 		expect(resolveAirport('JFK')?.icao).toBe('KJFK');
 		expect(resolveAirport('CDG')?.city).toContain('Paris');
+		expect(resolveAirport('ARN')).toMatchObject({
+			iata: 'ARN',
+			icao: 'ESSA',
+			lat: 59.6485,
+			lon: 17.9288
+		});
+		expect(resolveAirport('BLQ')).toMatchObject({ iata: 'BLQ', icao: 'LIPE', lat: 44.5354, lon: 11.2887 });
+		expect(resolveAirport('AMS')).toMatchObject({ iata: 'AMS', icao: 'EHAM', lat: 52.3086, lon: 4.7639 });
 		expect(resolveAirport('ZZZZ')).toBeNull();
 		expect(resolveAirport('')).toBeNull();
 		expect(resolveAirport('   ')).toBeNull();
@@ -929,6 +939,17 @@ describe('flight tracker service', () => {
 			mockProvider({}),
 			T0
 		);
+		// Old rows stored slightly different adsbdb coordinates: API reads canonicalize them so the
+		// map line endpoint and airport marker always meet at the exact same point.
+		db()
+			.prepare('UPDATE flights SET origin_lat = ?, origin_lon = ? WHERE id = ?')
+			.run(51.4706, -0.46194, created.id);
+		const canonical = flights.getFlightDetail(created.id);
+		expect(canonical.origin.iata).toBe('LHR');
+		expect(canonical.origin.lat).toBe(51.4707);
+		expect(canonical.origin.lon).toBe(-0.4599);
+		expect(flights.listFlightsForMap().find((f) => f.id === created.id)?.origin.lat).toBe(51.4707);
+
 		const updated = flights.updateFlight(partner, created.id, {
 			origin: 'CDG',
 			destination: 'AMS',

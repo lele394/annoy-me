@@ -195,6 +195,15 @@ function upstreamApiError(err: unknown): ApiError {
 	return new ApiError(502, 'flight_upstream_unavailable', 'Flight data is unreachable right now.');
 }
 
+/**
+ * Use one canonical coordinate/snapshot source (the bundled OurAirports dataset) whenever an
+ * airport code is known, so a flight endpoint and its map marker always share the exact same point
+ * even when the route originally came from adsbdb (which has slightly different coordinates).
+ */
+function canonicalAirport(airport: FlightAirport): FlightAirport {
+	return resolveAirport(airport.iata) ?? resolveAirport(airport.icao) ?? airport;
+}
+
 function airlineOfRow(row: FlightRow): Flight['airline'] {
 	if (!row.airline_name) return null;
 	return { name: row.airline_name, iata: row.airline_iata, icao: row.airline_icao };
@@ -202,7 +211,7 @@ function airlineOfRow(row: FlightRow): Flight['airline'] {
 
 function airportOfRow(row: FlightRow, prefix: 'origin' | 'destination'): FlightAirport {
 	if (prefix === 'origin') {
-		return {
+		return canonicalAirport({
 			iata: row.origin_iata,
 			icao: row.origin_icao,
 			name: row.origin_name,
@@ -210,9 +219,9 @@ function airportOfRow(row: FlightRow, prefix: 'origin' | 'destination'): FlightA
 			country: row.origin_country,
 			lat: row.origin_lat,
 			lon: row.origin_lon
-		};
+		});
 	}
-	return {
+	return canonicalAirport({
 		iata: row.destination_iata,
 		icao: row.destination_icao,
 		name: row.destination_name,
@@ -220,7 +229,7 @@ function airportOfRow(row: FlightRow, prefix: 'origin' | 'destination'): FlightA
 		country: row.destination_country,
 		lat: row.destination_lat,
 		lon: row.destination_lon
-	};
+	});
 }
 
 function liveOfRow(row: FlightRow): FlightLive | null {
@@ -386,8 +395,8 @@ export async function lookupFlight(
 		callsignIcao: route.callsignIcao,
 		callsignIata: route.callsignIata,
 		airline: route.airline,
-		origin: route.origin,
-		destination: route.destination,
+		origin: canonicalAirport(route.origin),
+		destination: canonicalAirport(route.destination),
 		live
 	};
 }
@@ -634,9 +643,9 @@ export async function createFlight(
 			routeError = err;
 		}
 	}
-	const origin = originOverride ?? route?.origin ?? null;
-	const destination = destOverride ?? route?.destination ?? null;
-	if (!origin || !destination) {
+	const originRaw = originOverride ?? route?.origin ?? null;
+	const destinationRaw = destOverride ?? route?.destination ?? null;
+	if (!originRaw || !destinationRaw) {
 		if (routeError) throw upstreamApiError(routeError);
 		throw new ApiError(
 			404,
@@ -644,6 +653,8 @@ export async function createFlight(
 			'No route found for that flight number. Set the origin and destination airports manually to add it.'
 		);
 	}
+	const origin = canonicalAirport(originRaw);
+	const destination = canonicalAirport(destinationRaw);
 	const airline = route?.airline ?? null;
 	const callsignIcao = route?.callsignIcao ?? null;
 	const callsignIata = route?.callsignIata ?? null;
