@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { USER_IDS } from '../src/lib/shared/constants.ts';
 import { parseLiveEvent } from '../src/lib/shared/live-events.ts';
 import * as live from '../src/lib/server/services/live-events.ts';
+import { CHAT_TYPING_EVENT_NAME, readChatTypingEvent } from '../src/lib/client/live-events.ts';
 import * as chat from '../src/lib/server/services/chat.ts';
 import * as messages from '../src/lib/server/services/messages.ts';
 import * as spicy from '../src/lib/server/services/spicy.ts';
@@ -79,6 +80,40 @@ describe('live event pub/sub', () => {
 		expect(live.publishLiveEvent({ v: 1, type: 'spicy' })).toBe(0);
 	});
 
+	it('caps simultaneous streams per user and evicts the oldest stream first', () => {
+		const evicted: number[] = [];
+		const offs: Array<() => void> = [];
+		for (let i = 0; i < live.MAX_LIVE_STREAMS_PER_USER; i += 1) {
+			offs.push(
+				live.subscribeLiveEvents(USER_IDS.owner, `dev_${i}`, () => {}, () => evicted.push(i))
+			);
+		}
+		expect(evicted).toEqual([]);
+		expect(live.liveEventSubscriberCount(USER_IDS.owner)).toBe(live.MAX_LIVE_STREAMS_PER_USER);
+
+		const received: unknown[] = [];
+		const offNew = live.subscribeLiveEvents(
+			USER_IDS.owner,
+			'dev_new',
+			(event) => received.push(event),
+			() => evicted.push(999)
+		);
+		// The oldest stream was evicted to make room; the newest is registered.
+		expect(evicted).toEqual([0]);
+		expect(live.liveEventSubscriberCount(USER_IDS.owner)).toBe(live.MAX_LIVE_STREAMS_PER_USER);
+		expect(live.publishLiveEvent({ v: 1, type: 'message', seq: 1 })).toBe(
+			live.MAX_LIVE_STREAMS_PER_USER
+		);
+		expect(received).toEqual([{ v: 1, type: 'message', seq: 1 }]);
+
+		// Unsubscribing the already-evicted stream is harmless; the rest clean up normally.
+		offs[0]!();
+		expect(live.liveEventSubscriberCount(USER_IDS.owner)).toBe(live.MAX_LIVE_STREAMS_PER_USER);
+		offNew();
+		for (const off of offs.slice(1)) off();
+		expect(live.liveEventSubscriberCount(USER_IDS.owner)).toBe(0);
+	});
+
 	it('isolates a throwing listener so healthy devices still get the hint', () => {
 		const received: unknown[] = [];
 		const offBroken = live.subscribeLiveEvents(USER_IDS.partner, 'dev_broken', () => {
@@ -92,6 +127,20 @@ describe('live event pub/sub', () => {
 		offBroken();
 		offHealthy();
 		expect(live.liveEventSubscriberCount(USER_IDS.partner)).toBe(0);
+	});
+});
+
+describe('chat typing carried on the same live stream', () => {
+	it('reads only a plausible opaque typing ciphertext from the window event', () => {
+		const event = (detail: unknown) => ({ detail }) as unknown as Event;
+		const cipher = 'A'.repeat(60);
+		expect(readChatTypingEvent(event(cipher))).toBe(cipher);
+		expect(readChatTypingEvent(event('too-short'))).toBeNull();
+		expect(readChatTypingEvent(event('A'.repeat(4097)))).toBeNull();
+		expect(readChatTypingEvent(event(123))).toBeNull();
+		expect(readChatTypingEvent(event(null))).toBeNull();
+		expect(readChatTypingEvent(event(undefined))).toBeNull();
+		expect(CHAT_TYPING_EVENT_NAME).toBe('am:chat-typing');
 	});
 });
 

@@ -14,7 +14,11 @@
 		queueChatMessage,
 		withChatMessageLock
 	} from '#lib/client/chat-outbox.ts';
-	import { readLiveEvent } from '#lib/client/live-events.ts';
+	import {
+		CHAT_TYPING_EVENT_NAME,
+		readChatTypingEvent,
+		readLiveEvent
+	} from '#lib/client/live-events.ts';
 	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 	import { online } from '#lib/client/online.svelte.ts';
 	import { outbox } from '#lib/client/outbox.svelte.ts';
@@ -281,7 +285,7 @@
 	// ---- typing indicator (ephemeral encrypted signals over SSE; see ChatPanel typing section) ---
 	let partnerTyping = $state(false);
 	let partnerTypingTimer: number | undefined;
-	let typingSource: EventSource | null = null;
+	let typingListenerAttached = false;
 	let localTypingIdleTimer: number | undefined;
 	let typingPostInFlight = false;
 	let lastTypingPostAt = 0;
@@ -1033,41 +1037,29 @@
 		}
 	}
 
+	/** One shared SSE stream (opened by the app layout) forwards typing signals as window events. */
+	function onTypingEvent(event: Event): void {
+		const ciphertext = readChatTypingEvent(event);
+		if (ciphertext) void onTypingCiphertext(ciphertext);
+	}
+
 	function stopTypingStream(): void {
-		if (typingSource) {
-			typingSource.close();
-			typingSource = null;
+		if (typingListenerAttached) {
+			typingListenerAttached = false;
+			window.removeEventListener(CHAT_TYPING_EVENT_NAME, onTypingEvent);
 		}
 		clearPartnerTyping();
 	}
 
 	/**
-	 * Open the live typing stream (visible Chat only). SSE delivers the other person's encrypted
-	 * typing signals immediately (the regular 2.5 s envelope poll is far too slow for this); the
-	 * browser reconnects automatically if the stream drops.
+	 * Listen for the live typing signal (visible Chat only). The app-wide SSE stream (`/api/v1/events`)
+	 * carries it as a named `typing` event, so Chat does not open a second EventSource; the regular
+	 * 2.5 s envelope poll is far too slow for this. Reconnect handling lives in `client/live-events.ts`.
 	 */
 	function startTypingStream(): void {
-		if (typingSource || disposed || !spicy.chatReady || online.offline || document.visibilityState !== 'visible') return;
-		if (typeof EventSource === 'undefined') return;
-		const source = new EventSource('/api/v1/chat/typing');
-		typingSource = source;
-		source.addEventListener('typing', (event) => {
-			if (typingSource !== source) return;
-			try {
-				const data = JSON.parse((event as MessageEvent<string>).data) as { ciphertext?: unknown };
-				if (typeof data.ciphertext === 'string') void onTypingCiphertext(data.ciphertext);
-			} catch {
-				// ignore malformed SSE data
-			}
-		});
-		source.onerror = () => {
-			// EventSource retries automatically while CONNECTING; if it closed for good, the next
-			// visibility/foreground event reopens it.
-			if (typingSource === source && source.readyState === EventSource.CLOSED) {
-				typingSource = null;
-				clearPartnerTyping();
-			}
-		};
+		if (typingListenerAttached || disposed || !spicy.chatReady || online.offline || document.visibilityState !== 'visible') return;
+		typingListenerAttached = true;
+		window.addEventListener(CHAT_TYPING_EVENT_NAME, onTypingEvent);
 	}
 
 	/** Stop signalling after sending a message (there is nothing left to report). */

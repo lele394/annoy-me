@@ -267,15 +267,17 @@
 		const buildPoller = createVisiblePoller(() => void checkServerBuild(), 60_000);
 		void checkServerBuild();
 		buildPoller.start();
-		// App-wide mini-game refresh (Home tab turn dot + quick access on every tab).
+		// App-wide mini-game refresh (Home tab turn dot + quick access on every tab). The SSE
+		// `game` hint refreshes immediately; this poller is only the fallback when SSE is down.
 		const gamePoller = createVisiblePoller(() => {
 			if (session.me) void gameStore.refresh();
-		}, 30_000);
+		}, 300_000);
 		gamePoller.start();
 		// App-wide flight tracker refresh (server polls the upstream feed; this just re-reads DB).
+		// The SSE `flight` hint refreshes immediately; this poller is only the fallback.
 		const flightPoller = createVisiblePoller(() => {
 			if (session.me) void flightsStore.refresh();
-		}, 60_000);
+		}, 300_000);
 		flightPoller.start();
 		// Safety-net push resync while the app stays open on screen (foreground resume handles most).
 		const pushPoller = createVisiblePoller(() => syncPushIfEnabled(), 15 * 60_000);

@@ -8,26 +8,49 @@ import { parseLiveEvent, type LiveEvent } from '#lib/shared/live-events.ts';
 
 export type LiveEventListener = (event: LiveEvent) => void;
 
+/**
+ * Cap on simultaneous main SSE streams per user. Browsers limit HTTP/1.1 connections per origin
+ * and every stream holds a socket + heartbeat timer; when a client opens more tabs/devices than
+ * this, the oldest stream is evicted (the client's EventSource reconnects, so the newest tabs win).
+ */
+export const MAX_LIVE_STREAMS_PER_USER = 16;
+
 interface LiveListenerEntry {
 	deviceId: string;
 	listener: LiveEventListener;
+	/** Called just before this entry is dropped to make room for a newer stream. */
+	onEvict?: () => void;
 }
 
-/** Live SSE listeners per user id. */
+/** Live SSE listeners per user id (insertion-ordered: oldest first). */
 const listeners = new Map<string, Set<LiveListenerEntry>>();
 
-/** Register a live listener for one user's connected devices. Returns an idempotent unsubscribe. */
+/**
+ * Register a live listener for one user's connected devices. When the user is already at
+ * `MAX_LIVE_STREAMS_PER_USER`, the oldest stream is evicted first. Returns an idempotent unsubscribe.
+ */
 export function subscribeLiveEvents(
 	userId: string,
 	deviceId: string,
-	listener: LiveEventListener
+	listener: LiveEventListener,
+	onEvict?: () => void
 ): () => void {
 	let entries = listeners.get(userId);
 	if (!entries) {
 		entries = new Set();
 		listeners.set(userId, entries);
 	}
-	const entry: LiveListenerEntry = { deviceId, listener };
+	while (entries.size >= MAX_LIVE_STREAMS_PER_USER) {
+		const oldest = entries.values().next().value;
+		if (!oldest) break;
+		entries.delete(oldest);
+		try {
+			oldest.onEvict?.();
+		} catch {
+			// eviction is best-effort; a broken old stream cleans up on its own abort/heartbeat
+		}
+	}
+	const entry: LiveListenerEntry = { deviceId, listener, onEvict };
 	entries.add(entry);
 	return () => {
 		const current = listeners.get(userId);

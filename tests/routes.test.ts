@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { RequestEvent } from '@sveltejs/kit';
 import { db } from '../src/lib/server/db/index.ts';
 import { publishLiveEvent } from '../src/lib/server/services/live-events.ts';
+import { clearChatTyping, publishChatTyping } from '../src/lib/server/services/chat-typing.ts';
 import { resetRateLimits } from '../src/lib/server/rate-limit.ts';
-import { LIMITS } from '../src/lib/shared/constants.ts';
+import { LIMITS, USER_IDS } from '../src/lib/shared/constants.ts';
 import { authFor, seedPair } from './helpers.ts';
 import { callRoute, errorBody, makeEvent } from './http-helpers.ts';
 
@@ -427,6 +428,12 @@ describe('SSE doorbell route', () => {
 		seedPair();
 		resetRateLimits();
 	});
+	beforeEach(() => {
+		clearChatTyping();
+	});
+	afterAll(() => {
+		clearChatTyping();
+	});
 
 	it('streams the connected preamble and forwards live events for the signed-in user', async () => {
 		const auth = authFor('owner');
@@ -452,6 +459,47 @@ describe('SSE doorbell route', () => {
 		const chunk = decoder.decode(second.value);
 		expect(chunk).toContain('"type":"message"');
 		expect(chunk).toContain('"seq":42');
+		await reader.cancel();
+	});
+
+	it('carries Chat typing on the same stream: replays a fresh signal, then forwards live ones', async () => {
+		const auth = authFor('owner');
+		const cipherA = 'A'.repeat(60);
+		const cipherB = 'B'.repeat(64);
+		// The other person is typing right now → a newly opened stream gets the fresh signal once.
+		publishChatTyping(USER_IDS.partner, cipherA);
+
+		const handler = modules['../src/routes/api/v1/events/+server.ts']!.GET!;
+		const { event } = makeEvent({ method: 'GET', path: '/api/v1/events', auth });
+		const response = await handler(event);
+		const reader = response.body!.getReader();
+		const decoder = new TextDecoder();
+		const first = decoder.decode((await reader.read()).value);
+		expect(first).toContain(': connected');
+		const replayed = decoder.decode((await reader.read()).value);
+		expect(replayed).toContain('event: typing');
+		expect(replayed).toContain('"ciphertext":"' + cipherA + '"');
+
+		// A second signal from the other person arrives live on the same stream.
+		publishChatTyping(USER_IDS.partner, cipherB);
+		const live = decoder.decode((await reader.read()).value);
+		expect(live).toContain('event: typing');
+		expect(live).toContain('"ciphertext":"' + cipherB + '"');
+		await reader.cancel();
+	});
+
+	it('does not send the signed-in person their own typing signal', async () => {
+		const auth = authFor('owner');
+		// Owner typing goes to the partner's devices, not to the owner's own stream.
+		publishChatTyping(USER_IDS.owner, 'C'.repeat(60));
+		const handler = modules['../src/routes/api/v1/events/+server.ts']!.GET!;
+		const { event } = makeEvent({ method: 'GET', path: '/api/v1/events', auth });
+		const response = await handler(event);
+		const reader = response.body!.getReader();
+		const decoder = new TextDecoder();
+		const first = decoder.decode((await reader.read()).value);
+		expect(first).toContain(': connected');
+		expect(first).not.toContain('event: typing');
 		await reader.cancel();
 	});
 });

@@ -21,7 +21,8 @@ import { parseChatPayload } from '#lib/shared/chat.ts';
 import { base64ToBytes, decryptString } from '#lib/shared/spicy-crypto.ts';
 import type { ChatEnvelopeListResponse, Role } from '#lib/shared/types.ts';
 
-const UNREAD_POLL_MS = 10_000;
+/** Fallback cadence only: the SSE `chat` hint (and push/visibility events) refresh immediately. */
+const UNREAD_POLL_MS = 60_000;
 
 async function computeChatUnread(): Promise<number> {
 	const me = session.me;
