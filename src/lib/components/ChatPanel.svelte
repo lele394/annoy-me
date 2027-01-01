@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
 	import {
 		CHAT_ACTION_FAILED_EVENT,
@@ -94,6 +95,7 @@
 		TripDetail,
 		TripImage
 	} from '#lib/shared/types.ts';
+	import ChatGameCard from './ChatGameCard.svelte';
 	import ChatSentQuote from './ChatSentQuote.svelte';
 	import Icon from './Icon.svelte';
 	import MediaTooBigDialog from './MediaTooBigDialog.svelte';
@@ -875,6 +877,7 @@
 								media: localMedia,
 								reactions: { owner: null, partner: null },
 								...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
+								...(payload.game ? { game: payload.game } : {}),
 								...(payload.albumId ? { albumId: payload.albumId } : {})
 							};
 							await chatPutMessage(local);
@@ -2924,6 +2927,14 @@
 		sendChatPresence(false);
 	}
 
+	/** Open a mini-game link card: go Home and let the mini-game section open the game/vote sheet. */
+	async function openGameFromChat(): Promise<void> {
+		if (disposed) return;
+		await goto('/');
+		await tick();
+		window.dispatchEvent(new CustomEvent('am:game-open'));
+	}
+
 	/** Notification opened while Chat is already mounted: jump to the newest messages. */
 	function onChatOpenRequest(): void {
 		if (disposed) return;
@@ -3321,6 +3332,15 @@
 												</div>
 											</div>
 										{/if}
+									{/if}
+									{#if primary.game}
+										<ChatGameCard
+											game={primary.game}
+											sender={primary.sender}
+											viewerRole={myRole}
+											{otherName}
+											onopen={() => void openGameFromChat()}
+										/>
 									{/if}
 									{#if showAlbum}
 										<div class="grid w-[320px] max-w-full grid-cols-2 gap-1" data-chat-album-grid>

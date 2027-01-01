@@ -371,10 +371,15 @@ async function handleChatOutboxItem(item: OutboxRecord): Promise<OutboxOutcome> 
 			text: snapshot.text,
 			media: wire,
 			...(snapshot.replyTo ? { replyTo: snapshot.replyTo } : {}),
+			...(snapshot.game ? { game: snapshot.game } : {}),
 			...(snapshot.albumId ? { albumId: snapshot.albumId } : {})
 		};
 		const cipher = await encryptString(key, JSON.stringify(payload));
-		const preview = await encryptedPreviewLine(key, snapshot.text, snapshot.media?.kind ?? null);
+		// Game notice messages are already announced by the game push notification — don't also
+		// enqueue a Chat push preview for them.
+		const preview = snapshot.game
+			? null
+			: await encryptedPreviewLine(key, snapshot.text, snapshot.media?.kind ?? null);
 		await api.post('/api/v1/chat/envelopes', {
 			id: snapshot.id,
 			ciphertext: bytesToBase64(cipher),

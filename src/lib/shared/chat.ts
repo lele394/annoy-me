@@ -2,6 +2,8 @@
 // (IndexedDB) message shape. The server never sees any of this — only opaque ciphertext.
 
 import { LIMITS, MESSAGE_KINDS } from './constants.ts';
+import { getGameModule } from './games/index.ts';
+import { GAME_IDS, type GameId } from './games/types.ts';
 import { isVideoMime } from './media.ts';
 import type {
 	Likes,
@@ -68,6 +70,97 @@ export interface ChatReplyRef {
 	mediaKind: ChatMediaKind | null;
 	sent?: ChatSentRef;
 	sentItem?: ChatSentItem;
+}
+
+/**
+ * Link card carried by a Chat message created for a mini-game event (new game challenge or switch
+ * vote offer). It deliberately contains ONLY the action and game titles — never board cells,
+ * fleets, hidden state or a game snapshot. Opening it goes through the server, which redacts each
+ * viewer's snapshot separately (Battleship fleets stay private), so the other person can never see
+ * the sender's board from Chat.
+ */
+export type ChatGameLinkAction = 'challenge' | 'vote';
+
+export interface ChatGameLink {
+	action: ChatGameLinkAction;
+	/** Game that started (challenge) or the game currently running (vote). */
+	gameType: GameId;
+	gameTitle: string;
+	/** Vote only: the game being proposed. */
+	targetGameType?: GameId;
+	targetTitle?: string;
+}
+
+/** Build the chat link card + fallback text for a game challenge or vote offer. */
+export function buildChatGameLink(input: {
+	action: ChatGameLinkAction;
+	gameType: GameId;
+	targetGameType?: GameId;
+}): { game: ChatGameLink; text: string } | null {
+	const module = getGameModule(input.gameType);
+	if (!module) return null;
+	if (input.action === 'challenge') {
+		return {
+			game: { action: 'challenge', gameType: module.id, gameTitle: module.title },
+			text: `🎮 Game on: ${module.title}`
+		};
+	}
+	const target = getGameModule(input.targetGameType);
+	if (!target) return null;
+	return {
+		game: {
+			action: 'vote',
+			gameType: module.id,
+			gameTitle: module.title,
+			targetGameType: target.id,
+			targetTitle: target.title
+		},
+		text:
+			module.id === target.id
+				? `🎮 New game: ${module.title}`
+				: `🎮 Switch game: ${module.title} → ${target.title}`
+	};
+}
+
+const CHAT_GAME_TITLE_MAX = 80;
+
+function isChatGameId(value: unknown): value is GameId {
+	return typeof value === 'string' && (GAME_IDS as readonly string[]).includes(value);
+}
+
+/** Strictly validate the optional game-link card of a Chat message. */
+export function parseChatGameLink(raw: unknown): ChatGameLink | null {
+	if (!isRecord(raw)) return null;
+	if (raw.action !== 'challenge' && raw.action !== 'vote') return null;
+	if (!isChatGameId(raw.gameType)) return null;
+	if (
+		typeof raw.gameTitle !== 'string' ||
+		raw.gameTitle.trim().length === 0 ||
+		raw.gameTitle.length > CHAT_GAME_TITLE_MAX
+	) {
+		return null;
+	}
+	if (raw.action === 'vote') {
+		if (!isChatGameId(raw.targetGameType)) return null;
+		if (
+			typeof raw.targetTitle !== 'string' ||
+			raw.targetTitle.trim().length === 0 ||
+			raw.targetTitle.length > CHAT_GAME_TITLE_MAX
+		) {
+			return null;
+		}
+		return {
+			action: 'vote',
+			gameType: raw.gameType,
+			gameTitle: raw.gameTitle,
+			targetGameType: raw.targetGameType,
+			targetTitle: raw.targetTitle
+		};
+	}
+	// Challenge links never carry a target game.
+	if (raw.targetGameType !== undefined && raw.targetGameType !== null) return null;
+	if (raw.targetTitle !== undefined && raw.targetTitle !== null) return null;
+	return { action: 'challenge', gameType: raw.gameType, gameTitle: raw.gameTitle };
 }
 
 function clipReplyPreview(text: string): string {
@@ -332,6 +425,8 @@ export interface ChatLocalMessage {
 	replyTo?: ChatReplyRef | null;
 	/** Shared by the image/video messages of one multi-attachment send (absent for single messages). */
 	albumId?: string;
+	/** Optional mini-game link card (challenge / vote offer) — titles only, never board state. */
+	game?: ChatGameLink | null;
 	/**
 	 * Sender-only soft delete: when set, the text/media/reactions are stripped and the bubble renders
 	 * the italic "Message deleted" placeholder. Kept as a tombstone so both devices converge.
@@ -405,6 +500,8 @@ export type ChatWirePayload =
 			media: ChatWireMedia | null;
 			/** Optional quoted-message snapshot (absent/null for messages that aren't replies). */
 			replyTo?: ChatReplyRef;
+			/** Optional mini-game link card (challenge / vote offer) — titles only, never board state. */
+			game?: ChatGameLink;
 			/** Optional batch id grouping image/video messages sent together on one device. */
 			albumId?: string;
 	  }
@@ -757,7 +854,13 @@ export function parseChatPayload(raw: unknown): ChatWirePayload | null {
 		if (typeof raw.text !== 'string' || raw.text.length > LIMITS.chatMaxTextLength) return null;
 		const media = parseWireMedia(raw.media);
 		if (media === undefined) return null;
-		if (!raw.text.trim() && !media) return null;
+		let game: ChatGameLink | undefined;
+		if (raw.game !== undefined && raw.game !== null) {
+			const parsedGame = parseChatGameLink(raw.game);
+			if (!parsedGame) return null;
+			game = parsedGame;
+		}
+		if (!raw.text.trim() && !media && !game) return null;
 		let replyTo: ChatReplyRef | undefined;
 		if (raw.replyTo !== undefined && raw.replyTo !== null) {
 			const reply = parseReplyRef(raw.replyTo);
@@ -779,6 +882,7 @@ export function parseChatPayload(raw: unknown): ChatWirePayload | null {
 			text: raw.text,
 			media,
 			...(replyTo ? { replyTo } : {}),
+			...(game ? { game } : {}),
 			...(albumId ? { albumId } : {})
 		};
 	}
@@ -816,6 +920,7 @@ export function applyChatMutation(
 			media: null,
 			reactions: { owner: null, partner: null },
 			replyTo: null,
+			game: null,
 			deletedAt: at
 		};
 		delete next.albumId;

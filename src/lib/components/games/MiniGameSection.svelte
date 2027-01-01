@@ -4,6 +4,7 @@
 	// the switch-vote card, and the game sheet with the board.
 	import { onMount } from 'svelte';
 	import { errorMessage } from '#lib/client/api.ts';
+	import { queueGameChatNotice } from '#lib/client/chat-game.ts';
 	import { gameStore } from '#lib/client/game.svelte.ts';
 	import { waitForSheetHistory } from '#lib/client/sheet-history.ts';
 	import {
@@ -215,7 +216,11 @@
 		libraryError = null;
 		try {
 			const res = await gameStore.start(gameId);
-			if (res.game) await showNewGame(res.game);
+			if (res.game) {
+				// Also drop an encrypted link card into Chat (titles only — no board state in Chat).
+				void queueGameChatNotice({ sender: myRole, action: 'challenge', gameType: res.game.gameId });
+				await showNewGame(res.game);
+			}
 		} catch (err) {
 			libraryError = errorMessage(err, 'Couldn’t start that game.');
 			void refresh();
@@ -230,8 +235,18 @@
 		if (!active || libraryBusy || busy || offline) return;
 		libraryBusy = true;
 		libraryError = null;
+		const previousVoteId = gameStore.vote?.id ?? null;
 		try {
-			await gameStore.startVote(active.id, targetGameId);
+			const res = await gameStore.startVote(active.id, targetGameId);
+			if (res.vote && res.vote.id !== previousVoteId) {
+				// Also drop an encrypted link card into Chat (titles only — no board state in Chat).
+				void queueGameChatNotice({
+					sender: myRole,
+					action: 'vote',
+					gameType: active.gameId,
+					targetGameType: targetGameId
+				});
+			}
 		} catch (err) {
 			libraryError = errorMessage(err, 'Couldn’t start that vote.');
 			void refresh();
@@ -248,7 +263,11 @@
 		libraryError = null;
 		try {
 			const res = await gameStore.acceptVote(pending.gameId);
-			if (res.game) await showNewGame(res.game);
+			if (res.game) {
+				// Accepting starts the new game: send the challenge link card into Chat too.
+				void queueGameChatNotice({ sender: myRole, action: 'challenge', gameType: res.game.gameId });
+				await showNewGame(res.game);
+			}
 		} catch (err) {
 			const message = errorMessage(err, 'Couldn’t accept the switch.');
 			if (libraryOpen) libraryError = message;
