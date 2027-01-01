@@ -1,205 +1,172 @@
+<div align="center">
+
 # Annoy Me
 
-A tiny, private, **self-hosted progressive web app** for two people.
+**A tiny, private, self-hosted PWA for two.**
 
-## Quick start
+Send a buzz, a doodle, a photo or a flight number. Share a live map, a countdown to the next visit, a game of battleship, and a completely encrypted corner of the internet — all running on one small server you own.
 
-**Requirements:** Node.js **26+** and npm. Installing the app on a phone (PWA), push notifications and device location also need an **HTTPS** address — put a Cloudflare Tunnel in front of the app ([sample config](./deploy/cloudflared-config.yml.example)).
+[![CI](https://github.com/lele394/annoy-me/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lele394/annoy-me/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/github/package-json/v/lele394/annoy-me?style=flat-square&color=ff6b5c&label=version)](package.json)
+![Node](https://img.shields.io/badge/Node-26%2B-3c873a?style=flat-square&logo=node.js&logoColor=white)
+![SvelteKit](https://img.shields.io/badge/SvelteKit-3-ff3e00?style=flat-square&logo=svelte&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6?style=flat-square&logo=typescript&logoColor=white)
+![PWA](https://img.shields.io/badge/PWA-offline--ready-5a0fc8?style=flat-square)
+![Self-hosted](https://img.shields.io/badge/self--hosted-one%20server-6b9bff?style=flat-square)
 
-**Production (Linux server behind a tunnel — one command):**
+</div>
+
+<p align="center">
+  <img src="docs/screenshots/home.png" width="380" alt="Home — countdown, status card with live-map preview, widgets" />
+  <img src="docs/screenshots/live-map.png" width="380" alt="Live map — two pins and the distance apart" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/history.png" width="380" alt="History — day-grouped memories with hearts and likes" />
+  <img src="docs/screenshots/flights.png" width="380" alt="Flights — every tracked route on one map" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/trip.png" width="380" alt="Trip page — map, notes and photos" />
+</p>
+
+<p align="center"><sub>Dark mode, demo data. More in <a href="design_docs/14-feature-reference.md">the feature reference</a>.</sub></p>
+
+---
+
+## ✨ What's inside
+
+- 🏠 **Home, together** — one shared dashboard for both people: the next-visit **countdown** ticking on the server clock, the other person's **status card** (online, last spot, battery), a live-map preview with the **distance apart**, the newest photo and the messages thread.
+- ✉️ **Send something** — a buzzing **notification**, a **photo / camera snap / video** (EXIF-aware location toggle, on-device compression, duplicate detection), a **doodle** with pen, paint-bucket fill, eraser and custom colours, or a **voice note**.
+- 💬 **End-to-end encrypted Chat** — replies, reactions, edits, albums, stickers, voice notes, typing indicator, read receipts and an offline outbox. The server only ever holds ciphertext until every device acknowledges it.
+- 🎮 **Mini-games** — **Tic-Tac-Toe, Power 4, Checkers & Battleship**, refereed by the server with redacted boards, turn push notifications and switch-game votes.
+- ✈️ **Flights** — add a flight number or enter a route manually; follow takeoff, landing and the live position in real time; see every route you two tracked on one map, coloured by who added it. Free, no-key data sources.
+- 📸 **History & trips** — a Locket-style timeline grouped by day, per-person hearts and like filters, a photo map, and **trips** with notes, photos, videos and their own map.
+- 🗺️ **Live map & status** — latest spots only (no track history), metric distance apart, **Request update!** push, per-person sharing switches, battery and presence heartbeat.
+- 🔥 **Spicy** — an end-to-end encrypted vault behind a **6-digit round-keypad lock**: encrypted photos, videos and shared notes, 0–5 ratings, flame likes, auto-lock grace period. No plaintext ever reaches the server.
+- 🔔 **Push + offline PWA** — VAPID Web Push (including Safari Declarative Web Push), installable on iOS/Android, app shell caching, offline fallback and durable send/chat outboxes, and a built-in update prompt.
+- 🔒 **Private by construction** — exactly two accounts ever, pair-locked invite links, hashed tokens, HttpOnly session cookie, CSP with hashes, origin + JSON CSRF guard, rate limits, no analytics and no third-party accounts.
+
+<details>
+<summary><b>More details: E2E encryption, offline & platform notes</b></summary>
+
+- **Chat key:** derived one-way from the E2E vault key, cached on the device; the server sees opaque envelopes/blobs and deletes them once every active device has acknowledged (or after 7 days). Push previews are encrypted too — the service worker decrypts them locally.
+- **Spicy key:** master password → PBKDF2 → content key; a per-device 6-digit code wraps it locally. Losing the master password means the content cannot be recovered; **Reset Spicy** erases it for both people.
+- **Photos:** normalised to a kept-EXIF JPEG server-side, served as a smaller on-the-fly WebP derivative (cached on disk once hot) and a metadata-free thumbnail; `?variant=original` serves the master for saving. GPS can be stripped per picture before upload.
+- **Offline:** Send and Chat queue in IndexedDB and deliver in order when the connection returns; telemetry samples do the same. Live updates arrive over one SSE stream per tab (content-free hints + ephemeral encrypted typing), with polling as a fallback.
+- **Platform notes:** iOS needs **Add to Home Screen** for push and notifications; geolocation, service worker, Web Crypto and install need HTTPS (or `localhost`). HEIC photos work in Safari; the iOS photo picker can strip GPS unless *Options → Include Location* is on.
+
+</details>
+
+---
+
+## 🚀 Quick start
+
+**Requirements:** Node.js **26+**, npm, and an **HTTPS** address for the installable PWA, push notifications and geolocation — a Cloudflare Tunnel in front of the app is the happy path ([sample config](deploy/cloudflared-config.yml.example)).
+
+**Production (Linux / macOS, one command):**
 
 ```bash
 git clone https://github.com/lele394/annoy-me.git && cd annoy-me
 ./install.sh --origin https://annoy.example.com
 ```
 
-`install.sh` checks Node, installs dependencies, writes `.env` from `.env.example` (fresh VAPID keys, `ORIGIN`, `PORT`, `HOST`, `BODY_SIZE_LIMIT=100M`), creates the database, builds the app, registers it as a service and starts it:
+That checks Node, installs dependencies, writes `.env` from `.env.example` (fresh VAPID keys, `ORIGIN`, `PORT`/`HOST`, `BODY_SIZE_LIMIT=100M`), creates the database, builds the app, registers it as a service (systemd system or per-user unit, or launchd on macOS) and starts it. On Windows: `node scripts/install.mjs --origin https://… --no-service`, then `npm start`.
 
-- **Linux:** systemd — a system unit (`/etc/systemd/system/annoy-me.service`, when run with `sudo`; runs as the checkout owner) or a per-user unit (`~/.config/systemd/user/annoy-me.service`, the default without root, with lingering enabled so it starts at boot).
-- **macOS:** launchd LaunchAgent (`~/Library/LaunchAgents/com.annoyme.annoy-me.plist`, logs in `logs/`).
-- **Node older than 26 with nvm installed?** `./install.sh` runs `nvm install --lts`, switches to it and sets `nvm alias default 'lts/*'` automatically — including under `sudo`, where it uses the invoking user's nvm (installing as that user) so the service runs a Node it can execute. If even the latest LTS is still below 26 it stops and tells you to install Node 26 explicitly.
-- **Windows:** no automatic service — `node scripts/install.mjs --origin https://… --no-service` does everything else; start with `npm start`.
+Point your Cloudflare Tunnel at `http://127.0.0.1:3000`, open your origin, create the first account, and send the 24-hour invite link to your person. **Updating later:** `git pull && ./update.sh` (or `sudo ./update.sh` for a system-wide service).
 
-Then point your Cloudflare Tunnel at `http://127.0.0.1:3000`, open the origin, create the first account ("You're first. This is your account.") and copy the 24-hour invite link for your person.
+**Local development:**
 
-| Installer option | What it does |
-|---|---|
-| `--origin https://…` | Public HTTPS address people open (your tunnel hostname); saved as `ORIGIN`. Re-run with a new value to update `.env` and restart the service |
-| `--port 3000` · `--host 127.0.0.1` | Local listener (loopback behind the tunnel by default) |
-| `--service <kind>` · `--no-service` | Choose `systemd`, `systemd-user`, `launchd` or `none` (default: auto for the OS / user) |
-| `--name annoy-me` | Service name |
-| `--skip-install` · `--skip-build` | Skip `npm ci` / `npm run build` (quick config-only re-runs) |
-
-- **Updating later:** `git pull && ./update.sh` — stops the service, installs dependencies when `package-lock.json` changed, rebuilds, hands runtime files back to the service user, starts the service again and health-checks it (prints the version + commit it is running). Use `sudo ./update.sh` when the app runs as a system-wide service (`sudo ./install.sh`). `.env`, `data/` and `backups/` are kept; `./install.sh` also still works for updates. Restarting the service alone does **not** rebuild, so it keeps running the old `build/`. Settings → **Version** shows what this app is running next to what the server is running (version + commit) and warns when the checkout is ahead of the running build or when your phone needs a Reload.
-- **Versions bump themselves:** every commit increments the patch version in `package.json` via the `.githooks/pre-commit` hook (`npm install` / `npm run hooks:install` enables it; `SKIP_VERSION_BUMP=1 git commit …` skips one); the short commit hash and subject are added at build time.
-- **No root?** `./install.sh` without `sudo` sets up the per-user systemd service and asks for nothing else.
-- **Full runbook** (tunnel, backups, restore, upgrades, logs, troubleshooting): [`design_docs/10-operations-deployment.md`](./design_docs/10-operations-deployment.md).
-
-**Local development (no install / PWA / push):**
-
-```powershell
+```bash
 npm install
-npm run setup                        # .env with VAPID keys, data/app.db, two empty accounts (nobody joined yet)
-npm run dev                          # http://localhost:5173 → "You're first. This is your account."
+npm run setup     # .env with VAPID keys, data/app.db, two empty accounts
+npm run dev       # http://localhost:5173 → "You're first. This is your account."
 ```
 
-## Highlights
+`npm run dev` has no service worker on purpose; test the installable/offline/push app with `npm run build && npm start`.
 
-- **Same app, same experience for both people:** each person opens an invite link (Safari on iPhone → Add to Home Screen, or Chrome on Android → Install app) and gets the same Home — a **shared countdown until you see each other again**, **Latest** (the 3 newest messages), the **other person's status card** ("how they're doing": presence, last known spot, battery — or "Sharing is paused"), a live-map preview showing **how far apart you are**, buttons to send **or answer with** a quiet note, a real notification, a picture, or a doodle, and the shared thread. History, Live map, Settings and push work the same for both.
-- **Countdown until you see each other again:** a shared card right at the top of Home. Either of you can set it (with a label like "Next visit") **in minutes, hours, days, weeks or months**, or pick an exact date & time; the units adapt to how far away it is (years/months → days/hours/minutes/seconds → hours/minutes/seconds → seconds) and months follow the calendar (31 Jan + 1 month = 28/29 Feb; a day keeps its clock time across DST). It ticks every second against the **server clock** so both phones agree, keeps counting offline from a local cache, shows "It's time! 🎉" when you reach it, and either of you can edit or clear it.
-- **How far apart you are:** Home's "Open the live map" card and the Live map page show the straight-line distance between your two latest spots — always in **metric**: metres under 1 km, kilometres above ("850 m apart", "1.2 km apart", "344 km apart"). Hidden while either spot is missing or sharing is paused.
-- **Spicy — end-to-end encrypted private section (v0.2.0, follow-ups in v0.2.1/v0.2.2):** a fourth **Spicy** tab (flame icon) for the more private/NSFW stuff, with two sub-tabs: **Timeline** (day-grouped wall of encrypted photos — add up to 12 at once from library or camera, optional caption, tap to decrypt the full picture, Save image, Delete, **flame likes**: tap **Like** in the photo's sheet, see round flame badges per person on the tiles, and filter with **Liked by you** / **Liked by {name}** — both pressed = liked by both) and **Notes** (shared notes you both can add, edit and delete). **Set a master password in Settings → Spicy** (a few words or a sentence — no length limit; it never leaves your devices) so every phone you install the app on derives the same keys; each device then picks a **6-digit code** that locks the section. Everything is encrypted **on your device before it is uploaded** (AES-256-GCM; keys derived from the master password with PBKDF2, the 6-digit code only wraps the key locally) — the server stores **only ciphertext, a wrapped key and minimal metadata**: no plaintext pictures, thumbnails, captions, notes, passwords, codes or decryption keys exist on the server, in the database or in backups. The lock screen is just a centred **round-button keypad** (`1 2 3 / 4 5 6 / 7 8 9 / C 0 Del`) — no text input, no system keyboard and no Enter button: the 6th digit is checked immediately, C clears, Del deletes, and 5 wrong codes wait 30 s. It locks **immediately when you close/reload the app or tap Lock**, or after a configurable away period (**3 minutes** by default, 0–60, in Settings → Spicy) once you leave the tab or switch apps — so the camera picker no longer locks you out; coming back to Spicy in time keeps it unlocked, and "Forgot code?" recovers with the master password. **No password-manager prompts:** codes are only tapped on the keypad, and master-password fields are CSS-masked text inputs (not `type="password"`), so Google Password Manager, iCloud Keychain, 1Password, LastPass and Bitwarden don't ask to save them. **No notifications/pings** are sent from Spicy. Needs HTTPS (or localhost) for Web Crypto. If you lose the master password the encrypted photos/notes cannot be recovered; Reset Spicy erases them for both of you.
-- **Doodles with a paint bucket & custom colours:** the Draw canvas has **Pen · Fill (paint bucket) · Eraser · Undo · Clear**, eight default colours plus an **Advanced** colour picker (native colour well, hex input, recent custom colours kept on the device). Fill works inside hand-drawn outlines on both Paper and Night backgrounds (and the fill is included in the exported drawing).
-- **You both share:** each person has their own sharing switches (location, battery, pause, delete own history); location is sampled every ~5 min while that person's app is open and sharing is on. The **Live map** shows only each person's **latest spot** — each drawn in **their own colour** (picked in Settings → Your color; defaults: owner sky, partner coral — no track history) — with your own "Sharing is on / Share now" card and a **Request update!** button that pushes "*{name} has requested a location update*" to the other person so their app takes a fresh fix. There's no he/she anywhere: copy uses "they/them" or names.
-- **Pictures can keep their location:** the composer's "Save location with this picture" switch (default ON) uses the photo's own EXIF GPS when present, otherwise your current location at send time; OFF strips all location; if neither exists the picture goes out without one. Every picture lands in **History** with its location (or "No location saved"). After you pick a photo, a **"Read on this phone"** line tells you whether the PWA found a geotag and a date-time in the file it received; on iPhone it explains how to include location in the photo picker when the system hid it (see below).
-- **Trips with photos & videos:** History → **Trips** — either of you can create a personal or duo trip and add photos plus **videos** (MP4/MOV/WebM up to 90 MB: original bytes, a poster frame captured in the browser, a play badge on the tile, playback in the sheet with Save video). Every item is grouped by the day it was taken (photo EXIF date, video recording date from the file header, else the file's date), ordered oldest or newest from Settings → History; duo uploader dots use each person's colour. The wall renders at most 50 tiles at a time and scrolls through a big trip 25 at a time (unloading the top 25 in the scroll direction). Photos with GPS share pins on the trip map and everything else is counted as "N images with no geo-tag". Trips are listed chronologically (newest on top, oldest at the bottom) and show their time window from the first to the last dated item — `MM/YY - MM/YY` when spanning more than one month, otherwise `MM/YY` (hidden when nothing is dated).
-- **Hearts & per-person likes:** like any picture, doodle, trip photo or video from its sheet — on Home, in History or on a trip page. Each of you has **their own like**: tapping Favorite sets only your own heart, and you always see both people's state. Thumbnails show one heart badge per liker in that person's accent colour (two hearts when you both like it); every detail card shows both pills — "Liked by you" / "Liked by Léo" when they like it, a quiet chip when not. The History timeline has two filter buttons above the grid, **Liked by you** and **Liked by {otherName}**: press one to see only what that person liked, or **press both to see only the memories you both liked** (each with its own scroll/Show older paging and empty states). Existing hearts from before the change count as liked by both. **Include trips in the timeline** (Settings → History, **on by default**) also merges the photos and videos you added to trips into the timeline, grouped by the day they were taken; tap one to see it, like it, save it or open its trip.
-- **Timeline by day, light on big libraries:** History groups memories by **day** ("Today", "Yesterday", "Sat, Dec 5" — with the year when it differs) instead of by month. The timeline and trip walls only render **50 tiles at a time** by default; scrolling to the bottom fetches/renders the next **25** and unloads the top 25 (and the reverse when scrolling back up, keeping the visible tiles anchored). Both numbers are per-person settings: Settings → History → **Images loaded at once** (10–200, default 50) and **Load / unload per scroll** (5–100, default 25).
-- **Good JPEG on the server, light WebP in the app:** every upload is rescaled and normalised to a good-quality **JPEG** (long edge ≤ 2560 px) **with its EXIF kept** (GPS tags, capture date, camera make/model, lens…); the app never downloads that master — full pictures are served as a smaller **WebP** (long edge ≤ 1200 px) generated on the fly from the JPEG (EXIF kept there too; the 480 px thumbnail is metadata-free), and the stored JPEG is only used for **Save image**. A parameterised server-side cache writes the WebP derivative to `DATA_DIR/cache/media` once an image has been requested **more than twice in a day** and keeps it for **5 days**, resetting the timer on every cache hit (`MEDIA_DERIVATIVE_MAX_EDGE`, `MEDIA_CACHE_HITS_PER_DAY`, `MEDIA_CACHE_TTL_DAYS` in `.env`).
-- **Geotags & date-time are read on the phone and sent separately:** before any canvas conversion or upload, the PWA reads the original file's GPS + capture date-time locally (`exifr`, including iPhone HEIC files). Those values are sent to the server as separate JSON fields (`location` for pictures/trip photos, `takenAt` for trip photos), so the map pin and trip day do not depend on metadata surviving inside the uploaded image bytes. The Composer and Trips also show a **"Read on this phone"** report: whether the file had a geotag (and its coordinates) and date-time, and for a batch how many photos had geotags. If the file has none, the report says so honestly — on iPhone the system photo picker can remove GPS before the page ever receives the file: pick photos from the library with **Options → Include Location** on (iOS 17+); photos taken through the in-app camera are stripped by iOS. **EXIF & geotags stay in the file too when present:** the browser downscales to JPEG and re-attaches that EXIF before uploading (for JPEG originals the whole APP1 block is copied with Orientation reset to 1 and dimensions updated; HEIC/PNG/WebP originals get GPS, capture dates and camera make/model rebuilt with `piexifjs`). The server keeps EXIF on the stored JPEG and full WebP derivative and normalises orientation. Turning **Save location** OFF removes the GPS IFD from the uploaded EXIF (other tags stay) and sends no location. The Composer waits for EXIF before enabling Send, so a geotagged photo can no longer slip out without its location. Dedup hashes the EXIF-free canonical JPEG, so the same pixels uploaded with or without metadata still match.
-- **Duplicate pictures are skipped:** uploads are hashed after normalisation; if the same picture was already uploaded (by either person), it is skipped and a popup says "N duplicate image(s) found and skipped — already uploaded by Léo / Gem / you".
-- **Your color:** each person picks their accent colour in Settings → **Your color** (presets or a custom hex). It shows up everywhere as them: greeting, status card, live/history map pins and accuracy circles, message sender dots, **upload-owner dots on every History timeline tile and trip tile**, like badges/detail pills and device icons.
-- **Only the two of you, ever:** each person joins once (one-time invite); after that you can only create **device links for your own account** (they never rename you or change settings). Logins never expire — you're signed out only when you sign out or remove the device.
-- **One small Node.js server** you run yourself holds everything (SQLite + local image files) behind Cloudflare. No App Store, no Apple Developer account, no Firebase project, no third-party accounts, no sign-up page.
+> **Full runbook** — tunnel setup, env vars, backups/restore, updates, logs, troubleshooting: [`design_docs/10-operations-deployment.md`](design_docs/10-operations-deployment.md).
 
-> Full design documentation lives in [`design_docs/`](./design_docs/README.md) — including the visual system ([12-visual-design.md](./design_docs/12-visual-design.md)) and the design review ([13-design-review.md](./design_docs/13-design-review.md)). The docs are last fully synced to commit `f99c6b7` (v0.2.2); later changes are described as dated change notes in [`design_docs/changes/`](./design_docs/changes/) (`<date-time>-<commit_hash>.md`).
+---
 
-## Stack
+## 🏗️ How it works
 
-Node 26 · SvelteKit 3 (adapter-node) · Svelte 5 · TypeScript · Tailwind CSS 4 · `node:sqlite` · `web-push` (VAPID) · `sharp` (JPEG normalise, WebP derivative + thumbnail) · `exifr` (photo GPS read) · Web Crypto API (Spicy end-to-end encryption — no extra dependency) · MapLibre GL + OpenFreeMap vector tiles (reskinned "Sticker & Ink" styles) · `idb` · Vitest.
-
-## Development
-
-> On this Windows machine Node is installed at `C:\Program Files\nodejs` but is not always on `PATH` in fresh shells.
-
-```powershell
-$env:Path = "C:\Program Files\nodejs;$env:Path"
-cd C:\Users\leo\Downloads\gem-annoy-me
-
-npm install                          # also enables the git version-bump hook (prepare)
-npm run setup                        # .env with VAPID keys, data/app.db, two empty accounts (nobody joined yet)
-npm run dev                          # http://localhost:5173 → "You're first. This is your account."
+```text
+Your phone (PWA) ─┐
+                  ├─ HTTPS (short GET/POST + one SSE stream) ─▶ Cloudflare ─▶ Node 26 · SvelteKit adapter-node
+Their phone (PWA) ┘                                                             │
+                                                                                ├─ SQLite (node:sqlite) + local media files
+                                                                                └─ Web Push (VAPID, aes128gcm) ─▶ the other phone's service worker
 ```
 
-On a fresh install the first person to open the app creates **user one** (their name + device name) and immediately gets a **24-hour single-use invite link for user two** — shown on Home with Copy / Share (and again in Settings → Devices while user two hasn't joined; a new link replaces the old one). Opening that link on the other phone joins as user two, who picks their own name. After that both accounts are locked: each person can only create device links for their own account. `npm run invite` remains the server-admin recovery path. Both people get the same Home, History, Map and Settings (the app is single-session per browser; use a private window or sign out to switch roles).
+- **One server, one process.** The server is the source of truth; both PWAs are the same installable SvelteKit SPA shell. Push payloads are only hints — the app fetches real content with its session cookie.
+- **No inbound connections to phones, no WebSockets, no third-party services.** Optional external calls: free flight data APIs (adsbdb.com, adsb.lol) and OpenFreeMap map tiles.
+- **Two people, ever.** The first account created on a fresh install becomes user one and gets an invite link for user two; afterwards each person can only add device links for their own account.
 
-### Try the production build (service worker, offline page, CSP, notifications UI)
+---
 
-```powershell
-$env:ORIGIN = "http://localhost:3000"; $env:PORT = "3000"
-npm run build
-npm start
+## 🧱 Stack
+
+| Layer | Choices |
+|---|---|
+| Runtime | **Node 26**, SvelteKit 3 (adapter-node), Svelte 5 runes, TypeScript strict |
+| Data | `node:sqlite` (SQLite + WAL) with versioned SQL + data migrations, files on disk for media |
+| UI | Tailwind CSS 4, "Sticker & Ink" design system (light/dark), hand-drawn icons, MapLibre GL + OpenFreeMap |
+| Media | `sharp`, `exifr`, `piexifjs` — JPEG masters with EXIF, WebP derivatives/thumbs, on-device compression |
+| Crypto | Web Crypto API (AES-256-GCM, PBKDF2) for Chat & Spicy; `web-push` (VAPID) for notifications |
+| Quality | Vitest (491 tests), Biome, svelte-check, GitHub Actions CI |
+
+---
+
+## 🛠️ Development
+
+```bash
+npm run check    # svelte-kit sync + svelte-check (0 errors / 0 warnings)
+npm run lint     # Biome (TS/MJS sources, scripts, tests)
+npm test         # Vitest — services, API routes + hooks, client IDB, shared helpers
+npm run build    # production build → build/ (adapter-node)
 ```
 
-`npm run dev` runs **without** a service worker on purpose (Vite HMR cannot live inside a worker). The installable PWA, offline fallback, push subscription flow and production CSP are active in the built app. `NODE_ENV` defaults to production when unset, so the built app uses the `__Host-session` cookie and HSTS.
-
-For real deployments set `ORIGIN` to your HTTPS origin, set `BODY_SIZE_LIMIT=100M` (adapter-node's default 512 KB would reject picture and video uploads; 100M leaves room for trip videos up to 90 MB under Cloudflare's 100 MB request cap), and put Cloudflare (Tunnel or proxy) in front — see [`design_docs/10-operations-deployment.md`](./design_docs/10-operations-deployment.md).
-
-## Scripts
+CI runs the same four steps on every push and pull request. Every commit bumps the patch version automatically (`.githooks/pre-commit`) and bakes the commit hash into the build, so **Settings → Version** can tell you what this phone and the server are running.
 
 | Command | What it does |
 |---|---|
-| `./install.sh [--origin https://…]` · `npm run install:app -- …` | **Production install:** Node check, `npm ci`, `.env` from `.env.example` (VAPID keys, `ORIGIN`, `PORT`/`HOST`, `BODY_SIZE_LIMIT=100M`), database, build, service registration and start (systemd / launchd). See [Quick start](#quick-start) |
-| `./update.sh` · `sudo ./update.sh` · `npm run update:app -- …` | **Update after `git pull`:** detects the installed service (systemd system/user unit or launchd), stops it, runs `npm ci` when `package-lock.json` changed, rebuilds (`npm run build`), hands `build/`, `node_modules/`, `.svelte-kit/`, `.env`, `data/` and `backups/` to the service user on sudo runs, starts the service and waits for `/api/v1/health` (prints the running version + commit). Options: `--name`, `--service auto\|systemd\|systemd-user\|launchd\|none`, `--skip-install` |
-| `npm run dev` | Vite dev server on `http://localhost:5173` (no service worker) |
-| `npm run build` / `npm start` | Build with adapter-node → `build/`; `npm start` runs `node --env-file-if-exists=.env build` (loads `.env` before adapter-node reads `PORT` / `HOST` / `BODY_SIZE_LIMIT`) |
-| `npm run check` | `svelte-kit sync` + `svelte-check` (expects 0 errors / 0 warnings) |
-| `npm test` | Vitest service + installer + trips + videos + version + updater + media-cache/window/exif/photo-meta/likes/distance/countdown/drawing/spicy-crypto/spicy tests (temp SQLite per file; 240 tests) |
-| `npm run hooks:install` | Point git's `core.hooksPath` at `.githooks` so commits bump the patch version (already done by `npm install` via `prepare`) |
-| `npm run version:bump` | Bump the patch version in `package.json` + `package-lock.json` yourself (the pre-commit hook does this on every commit) |
-| `npm run setup` | Create `.env` (+ VAPID keys), data dir, DB, seed the two accounts (unclaimed, neutral placeholders "Me" / "Partner") and default sharing. Safe to re-run |
-| `npm run map:style` | Optional: regenerate `src/lib/client/map/style-{light,dark}.json` from OpenFreeMap Liberty with the app palette |
-| `npm run invite -- --role owner\|partner [--hours 24] [--kind person\|device]` | Print a one-time invite URL (single use, hashed at rest). Default: a **person** invite while that account has never joined, a **device** link afterwards. `--kind person` is refused once the person has joined |
-| `npm run backup` | Consistent SQLite backup + uploads copy + manifest into `backups/backup-<stamp>/` (keeps 14) |
-| `npm run reset -- --yes` | **Reset the install:** move the whole data dir (DB + uploads) into `${BACKUP_DIR}/reset-<stamp>/` with a manifest, then bootstrap a fresh install (two accounts, nobody joined). Stop the app server first. Interactive confirmation when run in a terminal without `--yes`. `.env` is never changed; reset sets are never auto-pruned |
-| `npm run push:reset` | Clear push subscriptions after rotating VAPID keys (clients re-register on next launch) |
-| `node scripts/make-icons.mjs` | Regenerate `static/icons/*` from the inline Pip SVG |
+| `./install.sh` · `npm run install:app` | Production install + service registration (`--origin`, `--port`, `--host`, `--service`, `--name`, `--skip-install`, `--skip-build`) |
+| `./update.sh` · `npm run update:app` | Update after `git pull`: stop, install if needed, rebuild, restart, health-check |
+| `npm run dev` / `npm run build` / `npm start` | Dev server / production build / run the build with `.env` |
+| `npm run setup` | Create `.env`, DB and the two placeholder accounts |
+| `npm run invite -- --role owner\|partner` | Print a one-time invite URL (person or device link) |
+| `npm run backup` / `npm run reset -- --yes` | Consistent backup (keeps 14) / reset install into a backup set |
+| `npm run push:reset` / `npm run map:style` / `npm run hooks:install` | Push cleanup / regenerate map styles / enable commit version bump |
 
-## What's in v0.1.0
+The complete command reference and project layout live in [`design_docs/14-feature-reference.md`](design_docs/14-feature-reference.md).
 
-- **First-run onboarding:** a fresh install lands on `/join` → "You're first. This is your account." The first account created (`POST /auth/first-account`) becomes **user one** (`owner`) and, in the same step, gets a **24-hour single-use invite link for user two** shown on Home ("Invite your person" card with Copy / Share) and in Settings → Devices while user two hasn't joined. Home re-checks while waiting and toasts "Sam joined! 🎉" when they do. If that link expires or is replaced before user two joins, Home pops a sheet ("Your invite link expired" / "Your invite link was replaced") with a one-tap "Create a new 24-hour link"; after a reload the card says "A link is already active — it expires in …". Only two accounts ever exist; afterwards `/auth/first-account` → `409 already_claimed`
-- **Pair lock + never-expiring logins:** invites are `person` (first join, once ever — `users.claimed_at`, migration `0003_pair_lock.sql`) or `device` (adds a device to an existing account, never renames). After both people have joined, in-app person invites are refused (`409 already_claimed`) and device links for the other account are forbidden (`403`); each person creates device links for their own account in Settings, sees/removes their own devices (owner sees all), and the CLI (`npm run invite`) is the server-admin recovery path for device links. The join page previews the link kind (`GET /api/v1/auth/invite?code=`) and shows "Add this device." (no name field) for device links. Sessions never expire — only sign-out, device removal or admin revoke ends one; the cookie is re-issued for 400 days whenever the app is used after a day
-- Installable PWA: manifest, generated icon set (incl. maskable/apple/badge), hand-written service worker, offline page, install & notification help, and an **update prompt**: when a new build's worker takes over an open app, a "A new version is ready" banner offers **Reload** (only when the page is really running an old build — the worker's build id is compared with the page's; a long-lived open PWA also checks for updates on returning to the foreground)
-- **Home** `/` (both roles): header, **Latest** strip (the 3 newest messages, one tap → detail sheet, "All messages ↓"), notifications notice, install card, the other person's status card + live-map preview, 2×2 send tiles (quiet note / notify / picture / **draw**), **Messages** thread with sender ("You"/other name), unread dots + coral "new" pill, Read/Sent receipts, "Mark all read", "Load older", `?m=<seq>` deep link → detail sheet with private media viewer/download, location box, Delete (either person can delete any message — same for both). Legacy `/inbox?m=` and `/sent` redirects keep old links working
-- **Symmetric Home** for both people: the **shared countdown card** ("When do you see each other again?" → ticking tiles in adaptive units, "It's time! 🎉", set by duration in minutes/hours/days/weeks/months or a picked date & time, editable/clearable by either person) right under the header, the other person's **status card** ("how they're doing" — presence, last known spot, battery; heart-rate UI hidden for now) and an **"Open the live map"** card below the notices (subtitle "344 km apart · Updated 2 min ago" when you both have a spot). Bottom navigation for both is **Home · History · Spicy · Settings**; the live map is a **"Live map" page** (`/map`, with a Home back link) opened from that card or Settings → Sharing
-- **Spicy — end-to-end encrypted section (v0.2.0, follow-ups in v0.2.1):** bottom nav is now **Home · History · Spicy · Settings**. `/spicy` shows a lock gate until unlocked: if no master password is set it points to Settings → Spicy; on a new device it asks for the master password and then a 6-digit code; with a saved code it shows only a minimal lock screen — six dots and the **round 4×3 keypad** (no title/header/text; auto-submits on the 6th digit; 5 wrong tries → 30 s cool-down; tiny "Forgot code?" link). Unlocked: **Timeline** — day-grouped decrypted thumbnails with uploader dots (skeleton while decrypting, error tile if not) and top-left **flame like badges** (one per person who likes the photo, in their accent colour), **flame like filters** above the grid (**Liked by you** / **Liked by {name}**, combinable = liked by both, server-filtered via `likedBy=me|other|both`, status line + **Show all**, filtered empty states), detail sheet with full picture decrypted on demand, caption, both people's likes pills (`LikeSummary`) + **Like** button (flame; per-person, `PATCH /api/v1/spicy/items/{id}/favorite` — likes are metadata only and never touch ciphertext), Save image, Delete; **Add photos** sheet (library multi-select or camera, up to 12, previews, optional caption ≤ 300; on-device re-encode strips EXIF/GPS, then encrypts full/thumb/metadata and uploads multipart ciphertext); **Load older**. **Notes** — shared encrypted notes (add/edit/delete by either person, "edited" marker, 20 000-char editor). Header has **Lock** and **Change 6-digit code** (3-step keypad sheet). Locking: closing/reloading the app, signing out or tapping Lock drops the key immediately; leaving `/spicy` or switching away from the app (e.g. the camera) keeps the key for the **auto-lock grace period** — default **3 minutes**, 0–60, set in Settings → Spicy — returning to Spicy in time keeps you unlocked, otherwise the keypad lock screen comes back. On leaving the page the decrypted `blob:` URLs are always revoked at once. **Settings → Spicy:** set/change the master password (old verified locally; same content key re-wrapped), **Choose 6-digit code** (2-step keypad sheet) for this device, **Auto-lock after leaving (minutes)** (0 = lock as soon as you leave), **Forget this device**, **Reset Spicy…**. Server: migrations `0012_spicy.sql` (`spicy_key`, `spicy_items`, `spicy_notes`) + `0013_spicy_lock_timeout.sql` (`users.spicy_lock_minutes`) + `0014_spicy_likes.sql` (`spicy_items.owner_favorited_at` / `partner_favorited_at`), ciphertext files in `DATA_DIR/spicy/`, `/api/v1/spicy/*`; no messages, push jobs or notifications; backups copy the ciphertext (`spicyFiles`). See [ADR-0010](./design_docs/adr/0010-spicy-e2ee.md).
-- **Shared telemetry, both directions:** both people's devices sample location (foreground-only, 5-min default), heartbeat presence + battery (where `navigator.getBattery` exists) and upload under their own epoch. `GET /status` returns `{ self, other, unreadCount }` — `other` is always filtered by that person's own sharing switches. **Settings** has one layout for both: Sharing (own switches only), Notifications, Devices (owner sees all; everyone sees their own; add a device to your own account), **History** (Photos on the map 1–100 default 30, trip photo order, Images loaded at once 10–200 default 50, Load / unload per scroll 5–100 default 25, Include trips in the timeline ON by default), Your name, **Your color** (presets + custom picker), **Spicy** (master password + device 6-digit code + Forget this device + Reset Spicy), Data & backups, Version, Help & about. Live map draws only the latest spots (You sky / the other person coral) with legend, a metric **"{distance} apart"** card ("Straight-line distance between your last spots."), the same "Sharing is on / Share now" (or "Your location is off") card, and **Request update!**; either person can delete any message or picture. Copy is gender-neutral (they/them/their)
-- **Composer** (both roles): quiet note / notify with preview toggle / picture with caption + preview toggle, client-side downscale, **location switch** ("Save location with this picture", default ON: photo EXIF GPS via `exifr`, else device location, else sent without + toast; OFF = stripped) / **drawing canvas** (Paper or Night background, **Pen · Fill · Eraser**, 8 default colours + **Advanced** colour picker with native colour well, hex input and recent custom colours, undo, clear → PNG)
-- **History** `/history` (both roles): **Timeline** as a Locket-style grid of square tiles for **pictures and drawings** (3 columns, 4 from 520 px) **grouped by day** ("Today", "Yesterday", "Sat, Dec 5") with unread-dot + location-pin (or mint pencil, for doodles) + per-liker heart badges + an **upload-owner dot** in the uploader's accent colour (bottom-right; title "Added by you/{name}", like the trip wall dots), tap → detail sheet ("Picture" / "Doodle", caption, both people's like status, your Favorite button, Save image, Delete); **sliding window** of at most 50 tiles (per-user setting) that loads the next 25 and unloads the top 25 as you scroll down (reverse when scrolling up); **Liked by you** / **Liked by {name}** filters (one pressed = that person's likes, both pressed = only liked by both); trip photos & videos merged in by day (**Include trips in the timeline** is ON by default); **Map** tab with thumbnail pins and a horizontal snap-scroll photo rail (tap a pin → its card highlights; tap a card → detail sheet with Saved location box + **Map ↗** OpenStreetMap link, read state, Save image, Delete); **Trips** tab: create **personal** or **duo** trips, each with its own photo wall, unlimited free-form notes ("What happened") and a map of its geolocated photos with grouped pins (photos within ~40 m share a pin with a count badge; tap for the photos at that spot). Personal trips: only the creator can add/remove photos or edit; duo trips: both of you. Trip pages live at `/trips/<id>` **Map** tab with thumbnail pins and a horizontal snap-scroll photo rail (tap a pin → its card highlights; tap a card → detail sheet with Saved location box + **Map ↗** OpenStreetMap link, read state, Save image, Delete); **Trips** tab: create **personal** or **duo** trips, each with its own photo wall, unlimited free-form notes ("What happened") and a map of its geolocated photos with grouped pins (photos within ~40 m share a pin with a count badge; tap for the photos at that spot). Personal trips: only the creator can add/remove photos or edit; duo trips: both of you. Trip pages live at `/trips/<id>`
-- **Web Push for both roles**: VAPID, subscription upsert, hint payload builder (`/?m=<seq>`), jobs fan out to the recipient's subscriptions (partner → owner, owner → partner), SQLite job queue with backoff/retry, auto-disable on 404/410, test notification, service-worker push/click handlers, plus `PushNotice` on Home and `PushControls` in Settings for both roles that explain push state (needs HTTPS, needs Home Screen install, needs the production build, blocked, …)
-- Sharing controls for **both people** (own switches): location master switch, share battery, pause (hides your card/marker from the other person), delete own history (epoch-protected so stale outbox data can't resurrect it). No track-history switch/window — live-map tracks were dropped
-- Foreground telemetry for both: 5-minute geolocation samples while the app is open, IndexedDB outbox with batch upload/backoff, heartbeat + battery (where supported)
-- Live map: **MapLibre GL + OpenFreeMap vector tiles**, reskinned to Sticker & Ink in light and dark mode (own bundled style: paper land, mint parks, sky water, butter/coral ink-cased main roads, calm labels) for both — **You** (sky) and the other person (coral) as precise teardrop pins whose tips land on a ground dot at the exact coordinate (accuracy circles around them), latest spots only (no tracks), **both pins framed with ~15 % padding on each side**, a **"{distance} apart"** card (metric m/km, straight-line between the two last spots), legend, auto-refresh while visible (30 s), recenter, the same "Sharing is on / Share now" card for both, and **Request update!** (`POST /telemetry/request` → push "Location request / *{name} has requested a location update*"; the other app takes a fresh fix when open, or on opening from the notification). Short, plain copy
-- History map: the same themed vector map with precise **photo pins** (thumbnail in the pin head, tip on the spot), and the History Map tab (pins + rail + badge) shows only the newest **30** located pictures by default — change it per person in Settings → History ("Photos on the map", 1–100); the timeline stays unlimited; footer says "newest X of Y located pictures (change the limit in Settings)" when capped
-- **Interaction retention:** only the newest **200** quiet notes / notifications are kept (pictures and drawings are saved forever and never count) — set `MESSAGE_RETENTION_COUNT` in `.env` (0 = keep every interaction)
-- Retention purge, orphan-media cleanup, backup script
-- "Sticker & Ink" design system: light/dark tokens, Fredoka display font, 50 hand-drawn icons, Pip the blob mascot
+---
 
-**Hidden for now:** the heart-rate UI (status-card tile, "Share heart rate" switch, manual log) — the server-side field/sample slot remains so it can return later.
+## 📚 Documentation
 
-**Not built yet:** a data-export command (`npm run export` — deferred, not done for now; to export today just copy/zip the `data/` folder or run `npm run backup`), ntfy provider + AES-256-GCM envelope (spec only), COROS import, native Android companion / home-screen widgets (**widgets are dropped for now**), Playwright E2E + Lighthouse CI, deployment files, and the real iPhone/Android device pass for push/HEIC/offline.
+The repo is documented like a small product, not a code dump — decisions, data model, API, security and the visual system all live in [`design_docs/`](design_docs/README.md).
 
-### Testing on your phone over LAN (no HTTPS)
+| Doc | What's in it |
+|---|---|
+| [`design_docs/README.md`](design_docs/README.md) | Index, decision log (D1…), scope, document map |
+| [`14-feature-reference.md`](design_docs/14-feature-reference.md) | Detailed feature tour, command reference, project map |
+| [`01-product-scope.md`](design_docs/01-product-scope.md) · [`13-design-review.md`](design_docs/13-design-review.md) | Product scope, user stories, design critiques & fixes |
+| [`02-architecture.md`](design_docs/02-architecture.md) · [`03-data-model.md`](design_docs/03-data-model.md) · [`04-api-specification.md`](design_docs/04-api-specification.md) | Architecture, schema, every `/api/v1` endpoint |
+| [`05-pwa-client.md`](design_docs/05-pwa-client.md) · [`06-notifications-and-push.md`](design_docs/06-notifications-and-push.md) | Client behaviour, service worker, offline, push |
+| [`07-telemetry-map-heart-rate.md`](design_docs/07-telemetry-map-heart-rate.md) · [`08-security-privacy.md`](design_docs/08-security-privacy.md) | Sharing/map/threat model, authorization, crypto, hardening |
+| [`10-operations-deployment.md`](design_docs/10-operations-deployment.md) · [`12-visual-design.md`](design_docs/12-visual-design.md) | Runbook, backups, troubleshooting · "Sticker & Ink" visual system |
+| [`changes/`](design_docs/changes/) | Dated change notes — one per fix/feature commit, including the 2027-01 hardening pass |
 
-`npm run dev` now binds all interfaces (`vite dev --host`). `npm run invite -- --role owner` prints the usual `localhost` link **plus `http://<lan-ip>:5173/...` links** for the same Wi-Fi. In development the API accepts an `Origin` whose host matches the request's `Host`, so joins/messages work on the LAN without editing `.env` (production still requires an exact `ORIGIN` match; `http://0.0.0.0:5173` is treated as localhost in dev and rejected in prod).
+---
 
-Plain-http LAN is **not a secure context** — joining, Home, messaging, pictures and drawing work (UUIDs fall back to `crypto.getRandomValues`), and picture location **from EXIF GPS** works (it is read client-side), but device geolocation, push notifications, the service worker and install need HTTPS. Home shows a "Notifications need HTTPS" notice in that case, and a photo without GPS is sent without a location (toast); use a Cloudflare Tunnel or the deployed HTTPS site for the full experience.
+## 🚧 Not built (yet)
 
-## How it works (short)
+- A native Android companion (needed for all-day background location and home-screen widgets).
+- A data-export command (`npm run backup` covers backups today).
+- The optional self-hosted **ntfy** push provider (spec only; Web Push works out of the box).
+- COROS heart-rate import (UI hidden; schema slot kept).
 
-```
-Her iPhone (PWA) ─┐
-                  ├─ HTTPS (short GET/POST) ─▶ Cloudflare ─▶ Node 26 (SvelteKit adapter-node) ─▶ SQLite + uploads/
-Your Android (PWA)┘                                              │
-                                                                 └─ outbound Web Push (VAPID, aes128gcm) ─▶ recipient's service worker (either direction)
-```
+---
 
-- The **server is the source of truth**; push payloads are only hints (`seq`, kind, short text, `/?m=<seq>`), the app fetches real content with its session cookie. Push jobs go to the other person's subscriptions (partner → owner, owner → partner); quiet notes never push.
-- **No inbound connections to phones, no IP tracking, no long polling / WebSockets.** Clients only make outbound short requests; polling happens only while a tab is visible (30 s) or on the 60 s heartbeat.
-- **Pictures stay private:** the client reads the original EXIF, downscales to JPEG ≤ 2560 px (canvas also converts HEIC) and re-attaches the EXIF to that JPEG; the server validates magic bytes, normalises to a good-quality JPEG (≤ 2560 px, q85, transparency flattened onto white) **keeping EXIF** — the stored master — plus a metadata-free WebP thumbnail (480 px). The app requests a smaller WebP derivative (long edge ≤ 1200 px, `MEDIA_DERIVATIVE_MAX_EDGE`) built on the fly from the stored JPEG and also keeping EXIF; once an image is requested more than twice in a day it is written to `DATA_DIR/cache/media` for 5 days, with the timer reset on every cache hit (`MEDIA_CACHE_HITS_PER_DAY`, `MEDIA_CACHE_TTL_DAYS`). `?variant=original` serves the stored JPEG for Save image. Uploads are deduplicated by the SHA-256 of the canonical EXIF-free JPEG (APP1 stripped): a repeat upload (same or other person) is skipped with `409 duplicate_media` naming who uploaded it, even if its metadata differs. Files live in `DATA_DIR/uploads` (cache in `DATA_DIR/cache/media`), served only to a signed-in member of the pair. **Picture location** (when the toggle is on) is read from the original file's EXIF GPS with `exifr` (or the device position at send time) and stored on the message row (`messages.photo_*`, migration `0002_photo_location.sql`); the stored file keeps its own EXIF (GPS included), and with the toggle OFF the client removes the GPS IFD from the EXIF before upload. Never placed in push payloads.
-- **Telemetry is foreground-only and mutual** in a PWA: each person's app samples their location every 5 min while it is open and their sharing is on, and either can pause or delete their own history. All-day background tracking needs the future native companion; the API/schema already support it.
-- **Security:** invite codes + session tokens are random 256-bit values stored only as SHA-256; `__Host-session` HttpOnly cookie; **sessions never expire** and are ended only by sign-out, device removal or admin revoke; **pair lock** — each person joins once, then only own-account device links (never renaming) can be created in-app; same-origin `Origin` checks + JSON content-type on API mutations; role guards on every endpoint; CSP with script hashes; `Referrer-Policy: strict-origin-when-cross-origin` (OSM needs an origin Referer; invite paths never leave the origin); rate limits on auth/messages/media/telemetry/invites.
-
-## Project layout
-
-See [`design_docs/02-architecture.md` §5](./design_docs/02-architecture.md#5-repository-layout-planned) for the annotated tree. Key folders:
-
-```
-src/lib/server/      services (auth, messages, push, media, telemetry, countdown, spicy), db + migrations, config/http/guards
-src/lib/client/      fetch wrapper, IndexedDB, session/telemetry/unread/toast/install stores, push helpers, Spicy store + device-side image re-encode
-src/lib/components/  Icon, Pip, BottomNav (Home · History · Spicy · Settings), Sheet, Switch, KindTile, MessageListItem, MessageDetail, StatusCard, CountdownCard, Composer, DrawingCanvas, MapView, PhotoMap (History pins + rail), PushNotice, PushControls, SpicyGate/SpicyTimeline/SpicyNotes/SpicySettingsCard, ToastHost
-src/lib/shared/      API types, constants, Zod schemas, Spicy WebCrypto module (spicy-crypto.ts), distance/countdown/flood-fill helpers
-src/routes/          (app) Home / History / Spicy / Live map (page) / Settings / trips (+ legacy /inbox & /sent redirects), join, help, and /api/v1 endpoints (incl. /api/v1/spicy/*)
-src/service-worker.ts
-scripts/             install, install-lib, update, update-lib, ensure-node, setup, invite, backup, reset, reset-push, make-icons, build-map-style, build-info, bump-version, install-hooks  ·  .githooks/pre-commit  ·  root: install.sh, update.sh
-deploy/              cloudflared-config.yml.example  ·  .github/workflows/ci.yml
-tests/               24 Vitest files (240 tests)
-design_docs/         00–13 + adr/ (10 ADRs)
-```
-
-## Gotchas
-
-- **PowerShell 5.1 + UTF-8:** `Get-Content`/`Set-Content` default to ANSI on Windows and corrupt em dashes/emoji. Edit with proper UTF-8 tools (or Node).
-- **Dev has no service worker.** Use `npm run build && npm start` to test install/offline/push.
-- **`ORIGIN` must match exactly** what the browser uses (scheme + host + port); otherwise joins/POSTs fail with 403.
-- **Media cache:** hot pictures are cached on disk under `DATA_DIR/cache/media` (see `MEDIA_CACHE_*` / `MEDIA_DERIVATIVE_MAX_EDGE` in `.env.example`); expired entries are swept hourly. Deleting a picture removes its cache file too.
-- **Uploads over ~512 KB fail in production** unless `BODY_SIZE_LIMIT` is raised (`100M` is the default from `.env.example` / `./install.sh` / `./update.sh`, which raises an old `13M` automatically). The app's own limits: images ≤ 12 MB, trip videos ≤ 90 MB, video poster ≤ 4 MB.
-- **Video in a trip won't upload (`Couldn't read that video`):** the browser can't decode that codec — HEVC `.mov` from an iPhone plays in Safari but often not in Chrome/Firefox. Share/export it as H.264 MP4 (or WebM); the server accepts MP4, MOV and WebM up to 90 MB but does not transcode. Videos never get a map pin (browsers can't read video GPS) — they're counted in "N images with no geo-tag".
-- **Paused = hidden:** while a person's sharing is paused, the API returns `null` for their location, battery and heart rate (and `0` sample count) in the other person's `other` status card; each person's switches only affect how the other sees them.
-- **Invite rules & onboarding:** a fresh install shows "You're first. This is your account." — the first account created is user one and immediately gets a 24-hour invite link for user two (Home + Settings → Devices; a newer link replaces an older unused one). Each person joins once; afterwards `npm run invite -- --role partner` prints a device link, and `--kind person` is refused. In the app, device links are only for your own account — nobody can re-invite or rename the other person. Dev-only: when the app is opened over the LAN (e.g. `http://192.168.1.10:5173`), invite links created in-app are rewritten to the address you opened them from, so they work on a phone on the same Wi-Fi.
-- **Deleted something before?** Earlier builds sent body-less DELETEs without a JSON content type, which the CSRF guard rejected; `apiFetch` now sends `{}` with `Content-Type: application/json` on every body-less mutation, so deleting messages/pictures/devices from the UI works.
-- **Spicy (end-to-end encrypted, v0.2.0 + v0.2.1 follow-ups):** set the master password in **Settings → Spicy** once on each device (same password everywhere — it derives the keys locally and is never sent to the server), then choose a **6-digit code** for each device in Settings or on the Spicy lock screen. Enter the code on the lock screen's round numeric keypad (no keyboard; it checks as soon as the 6th digit is tapped). Spicy locks immediately when you close/reload the app, sign out or tap Lock — and after the **away grace period** (Settings → Spicy → "Auto-lock after leaving (minutes)", default **3 min**, 0–60; 0 = lock immediately) when you leave `/spicy` or switch apps (so the camera picker works); returning to Spicy in time keeps it unlocked. A new device (or "Forget this device") needs the master password once to pick a code. **Flame likes:** either of you can tap **Like** (a flame, not a heart) on any Spicy photo in its detail sheet; the tile shows a round flame badge per person who likes it, and **Liked by you** / **Liked by {name}** filters (both = liked by both) sit above the grid just like History. Likes are stored as two plain timestamps per photo on the server (which person liked which opaque photo id — never any content) and never touch the encrypted files. Master-password fields are masked without a `type="password"` input, so password managers don't offer to save them. **The server never stores plaintext Spicy content, passwords, codes or unwrapped keys** — `DATA_DIR/spicy/` and the DB only hold ciphertext plus public KDF parameters and the wrapped content key; backups copy that ciphertext. **Spicy needs HTTPS (or localhost)** because the browser's Web Crypto API is unavailable on plain-http LAN origins — the tab shows "Spicy needs HTTPS" there. **Losing the master password means the Spicy photos/notes cannot be recovered**; either of you can **Reset Spicy…** in Settings (erases items, notes and key material) or change the master password (re-wraps the same key; devices with a saved code keep working — Reset Spicy is the way to revoke them). Spicy sends **no notifications**, and its content is never written to IndexedDB, Cache Storage or the service worker.
-- **Map tab is gone:** the live map is the **Live map** page (`/map`) reached from Home ("Open the live map") and Settings → Sharing; the bottom nav is Home · History · Spicy · Settings. It shows latest spots only — old tracks are gone, and older samples are never returned by the API.
-- **Request update! needs their notifications:** if the other person has no push subscription the toast says "Couldn't send — {name} has notifications off."; the recipient's app can only take a fresh fix while it is open (or when they tap the notification to open it) and their location sharing is on. Requests are rate-limited to 5/min.
-- **History map looks short?** It only shows the newest `historyMapLimit` located photos (default 30). Change Settings → History → "Photos on the map (1–100)" and Save.
-- **Maps need network + WebGL2:** the basemap comes from OpenFreeMap vector tiles (`tiles.openfreemap.org`, no API key; attribution shown); the style itself is bundled and reskinned. If tiles cannot load, pins still show on the themed background. After upgrading an older install run `npm install` (MapLibre replaces Leaflet) and rebuild; `npm run map:style` is only for refreshing the style from upstream.
-- **Old notes disappeared?** That is interaction retention: the newest `MESSAGE_RETENTION_COUNT` text interactions (default 200) are kept; pictures and drawings are kept forever. Raise the value (or set 0) in `.env` and restart.
-- **Service exits right after `sudo ./install.sh` (status=1/FAILURE):** usually root-owned files: earlier builds ran `npm ci` / build / DB creation as root while the service runs as the checkout owner (`.env` mode 0600, `data/`, `build/` unreadable → `EACCES` in `journalctl -u annoy-me`). The installer now hands those files to the service user (`chown`) at the end of a sudo run; `git pull && sudo ./install.sh --origin https://…` fixes an existing broken install (or `sudo chown -R $USER: build node_modules data .env`).
-- **`annoy-me` is not in `systemctl`, or the tunnel shows 502:** without `sudo`, `./install.sh` installs a **per-user** systemd service (`~/.config/systemd/user/annoy-me.service`) — it never appears in the system-wide `systemctl` list. Check it with `systemctl --user status annoy-me` and `journalctl --user -u annoy-me -n 50 --no-pager`. A per-user service also stops when you log out unless lingering is on (`sudo loginctl enable-linger $USER`). For a system-wide unit (`/etc/systemd/system/annoy-me.service`, shown by `systemctl status annoy-me`) run `sudo ./install.sh --origin https://…`. The installer now waits for `http://127.0.0.1:3000/api/v1/health` and fails with the last log lines if the app does not answer; point your tunnel at `http://127.0.0.1:3000` (not `localhost`, which can resolve to IPv6 `::1` while the app listens on IPv4).
-- **Restarted the service after `git pull` but nothing changed?** A restart runs the existing `build/`; it does not rebuild. Run `git pull && ./update.sh` (or `sudo ./update.sh` for a system-wide service) — it stops the service, rebuilds, starts it again and health-checks it. Running `npm run build` and then restarting yourself works too. Settings → **Version** tells you which side is stale: "The server checkout is ahead of its running build" means the repo was pulled without a rebuild; "New version on the server" / "A newer version is on the server" means the server is rebuilt and this app just needs **Reload to update**. "Built without git info" means the build ran where git was not found — rebuild on the checkout.
-- **"A new version is ready" banner:** a newer build is on the server than the one this page loaded — either the service worker swapped under the open app, or the 60-second `/api/v1/health` build check noticed the new server build. Tap **Reload** (or **Reload to update** in Settings → Version, or dismiss and reload later); drafts in the composer are not saved, so send/copy anything important first.
-- **"Your invite link expired / was replaced" popup:** only the newest unexpired link for your person works, and a link can only be shown once — tap **Create a new 24-hour link** and send the fresh URL.
-- **Export my data:** there is no export command yet (deferred); for now copy/zip the `data/` folder (`app.db` + `uploads/` + `spicy/`, where Spicy files are ciphertext only) or run `npm run backup` (it copies `spicy/` too and reports `spicyFiles` in the manifest).
-- **Version history / what am I running?** Settings → **Version**: "This app · on this device" (version · short commit, commit subject, dirty note) vs "Server · running build"; pill "Up to date" / "New version on the server" / "Server needs a rebuild". Version numbers come from `package.json` (patch bumped by the pre-commit hook on every commit), the commit from git at build time; `GET /api/v1/health` and `GET /api/v1/version` expose the same info.
-- **Installing / `./install.sh` and Node:** it needs Node 26+; if the current `node` is missing or older and **nvm** is installed (`NVM_DIR`, `~/.nvm`, XDG config, `/usr/local/share/nvm`, Homebrew), it installs the latest LTS with `nvm install --lts` and makes it the nvm default (`nvm alias default 'lts/*'`). Under `sudo` it uses the invoking user's nvm so the service can run it; if the latest LTS is still below 26 it stops with `nvm install 26` instructions. Without nvm it prints install hints and changes nothing. On Linux `sudo ./install.sh` writes a system unit running as the checkout owner (or run without `sudo` for a per-user unit), and `--service` must be `systemd`, `systemd-user`, `launchd` or `none`. Re-running is safe: `.env`, `data/` and `backups/` are kept; only the keys you pass (`--origin`, `--port`, `--host`) change. After editing `ORIGIN`, restart the service (`sudo systemctl restart annoy-me`).
-- **Start over:** owner: Settings → Data & backups → **Reset install…** (type `RESET`), or on the server: stop the app, then `npm run reset -- --yes`. Both move the database + uploads into `${BACKUP_DIR}/reset-<stamp>/` (never auto-pruned) and return the app to "You're first. This is your account." — `.env` (VAPID keys, ORIGIN, retention) stays. Every device is signed out; push subscriptions re-register on the next sign-in.
+<div align="center">
+<sub>Made for two. Self-hosted, no App Store, no third-party accounts.</sub>
+</div>
