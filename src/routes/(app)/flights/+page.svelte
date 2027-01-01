@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api.ts';
+	import { confirmAction } from '#lib/client/confirm.ts';
 	import { flightsStore } from '#lib/client/flights.svelte.ts';
 	import { formatClock, formatTargetDateTime, timeAgo } from '#lib/client/format.ts';
 	import { readLiveEvent } from '#lib/client/live-events.ts';
@@ -285,9 +286,12 @@
 	async function removeFlight(flight: Flight): Promise<void> {
 		if (busyId || offline) return;
 		if (
-			!window.confirm(
-				`Delete ${flightDisplayName(flight)} (${flight.origin.iata} → ${flight.destination.iata})?`
-			)
+			!(await confirmAction({
+				title: 'Delete flight?',
+				message: `Delete ${flightDisplayName(flight)} (${flight.origin.iata} → ${flight.destination.iata})?`,
+				confirmLabel: 'Delete',
+				tone: 'danger'
+			}))
 		) {
 			return;
 		}

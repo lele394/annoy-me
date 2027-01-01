@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api.ts';
+	import { confirmAction } from '#lib/client/confirm.ts';
 	import { formatDateTime } from '#lib/client/format.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { spicy } from '#lib/client/spicy.svelte.ts';
@@ -192,9 +193,13 @@
 	async function forgetDevice(): Promise<void> {
 		if (busy) return;
 		if (
-			!window.confirm(
-				"Forget this device's 6-digit code and saved keys? You'll need the master password to unlock Spicy (and Chat) here again."
-			)
+			!(await confirmAction({
+				title: 'Forget this device?',
+				message:
+					"Forget this device's 6-digit code and saved keys? You'll need the master password to unlock Spicy (and Chat) here again.",
+				confirmLabel: 'Forget device',
+				tone: 'danger'
+			}))
 		) {
 			return;
 		}

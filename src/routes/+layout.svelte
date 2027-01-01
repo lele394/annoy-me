@@ -8,6 +8,7 @@
 	import { registerSendOutbox } from '#lib/client/send-outbox.ts';
 	import { startOutboxSync } from '#lib/client/outbox.svelte.ts';
 	import { update } from '#lib/client/update.svelte.ts';
+	import ConfirmHost from '#lib/components/ConfirmHost.svelte';
 	import ToastHost from '#lib/components/ToastHost.svelte';
 	import UpdatePrompt from '#lib/components/UpdatePrompt.svelte';
 
@@ -110,4 +111,5 @@
 
 <ToastHost />
 <UpdatePrompt />
+<ConfirmHost />
 {@render children()}

@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { api, errorMessage } from '#lib/client/api.ts';
+	import { confirmAction } from '#lib/client/confirm.ts';
 	import { clearLocalData } from '#lib/client/idb.ts';
 	import { freshInvites, inviteUrlForClient } from '#lib/client/invites.svelte.ts';
 	import { online } from '#lib/client/online.svelte.ts';
@@ -257,7 +258,14 @@
 
 	async function deleteHistory() {
 		if (deletingHistory) return;
-		if (!window.confirm("Delete your location history? They won't see your spots anymore.")) {
+		if (
+			!(await confirmAction({
+				title: 'Delete location history?',
+				message: "Delete your location history? They won't see your spots anymore.",
+				confirmLabel: 'Delete history',
+				tone: 'danger'
+			}))
+		) {
 			return;
 		}
 		deletingHistory = true;
@@ -281,7 +289,16 @@
 		const question = isThisDevice
 			? `Remove "${device.name}"? This is the device you're using — you'll be signed out.`
 			: `Remove "${device.name}"? It will be signed out and stop receiving notifications.`;
-		if (!window.confirm(question)) return;
+		if (
+			!(await confirmAction({
+				title: 'Remove device?',
+				message: question,
+				confirmLabel: isThisDevice ? 'Remove & sign out' : 'Remove device',
+				tone: 'danger'
+			}))
+		) {
+			return;
+		}
 		removingDeviceId = device.id;
 		try {
 			await api.del(`/api/v1/devices/${device.id}`);
@@ -605,7 +622,15 @@
 
 	async function signOut() {
 		if (signingOut) return;
-		if (!window.confirm('Sign out on this device? You will need a device link to come back.')) return;
+		if (
+			!(await confirmAction({
+				title: 'Sign out?',
+				message: 'Sign out on this device? You will need a device link to come back.',
+				confirmLabel: 'Sign out'
+			}))
+		) {
+			return;
+		}
 		signingOut = true;
 		try {
 			await disablePush();

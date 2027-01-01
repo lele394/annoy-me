@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
+	import { confirmAction } from '#lib/client/confirm.ts';
 	import { isVideoFile, prepareTripImage, readTripVideoMeta } from '#lib/client/images.ts';
 	import { prepareVideoForUpload } from '#lib/client/video-compress.ts';
 	import {
@@ -365,7 +366,8 @@
 		if (!trip || deletingTrip) return;
 		const count = trip.images.length;
 		const message = `Delete "${trip.title}"? ${count > 0 ? `Its ${mediaCountLabel(count, trip.videoCount)} will be removed for both of you. ` : ''}This can't be undone.`;
-		if (!window.confirm(message)) return;
+		if (!(await confirmAction({ title: 'Delete trip?', message, confirmLabel: 'Delete trip', tone: 'danger' })))
+			return;
 		deletingTrip = true;
 		try {
 			await api.del(`/api/v1/trips/${trip.id}`);

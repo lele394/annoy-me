@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { api, ApiError, errorMessage } from '#lib/client/api.ts';
+	import { confirmAction } from '#lib/client/confirm.ts';
 	import { formatTargetDateTime } from '#lib/client/format.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
@@ -201,7 +202,16 @@
 			toasts.show(OFFLINE_COUNTDOWN_MESSAGE, 'error');
 			return;
 		}
-		if (!window.confirm('Remove the countdown for both of you?')) return;
+		if (
+			!(await confirmAction({
+				title: 'Remove countdown?',
+				message: 'Remove the countdown for both of you?',
+				confirmLabel: 'Remove',
+				tone: 'danger'
+			}))
+		) {
+			return;
+		}
 		clearing = true;
 		try {
 			await api.del('/api/v1/countdown');

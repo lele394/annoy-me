@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api.ts';
+	import { confirmAction } from '#lib/client/confirm.ts';
 	import { dayLabel, formatClock } from '#lib/client/format.ts';
 	import { readLiveEvent } from '#lib/client/live-events.ts';
 	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
@@ -151,7 +152,16 @@
 
 	async function deleteNote(note: SpicyNote): Promise<void> {
 		if (deletingId) return;
-		if (!window.confirm('Delete this Spicy note for both of you? This cannot be undone.')) return;
+		if (
+			!(await confirmAction({
+				title: 'Delete note?',
+				message: 'Delete this Spicy note for both of you? This cannot be undone.',
+				confirmLabel: 'Delete',
+				tone: 'danger'
+			}))
+		) {
+			return;
+		}
 		deletingId = note.id;
 		try {
 			await api.del(`/api/v1/spicy/notes/${note.id}`);

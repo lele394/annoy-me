@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { api, errorMessage } from '#lib/client/api.ts';
+	import { confirmAction } from '#lib/client/confirm.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { toasts } from '#lib/client/toast.svelte.ts';
 	import Icon from './Icon.svelte';
@@ -21,9 +22,13 @@
 	async function resetSpicy(): Promise<void> {
 		if (busy) return;
 		if (
-			!window.confirm(
-				'Erase every Spicy photo, video and note for both of you? Your shared master password, E2E key and Chat are not touched. This cannot be undone.'
-			)
+			!(await confirmAction({
+				title: 'Erase all Spicy content?',
+				message:
+					'Erase every Spicy photo, video and note for both of you? Your shared master password, E2E key and Chat are not touched. This cannot be undone.',
+				confirmLabel: 'Erase everything',
+				tone: 'danger'
+			}))
 		) {
 			return;
 		}

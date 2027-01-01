@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api.ts';
+	import { confirmAction } from '#lib/client/confirm.ts';
 	import { formatBytes, formatClock, dayLabel, formatDurationMs } from '#lib/client/format.ts';
 	import { isVideoFile } from '#lib/client/images.ts';
 	import { readLiveEvent } from '#lib/client/live-events.ts';
@@ -469,7 +470,16 @@
 		const item = detail;
 		if (!item || deleting) return;
 		const noun = detailVideo ? 'video' : 'photo';
-		if (!window.confirm(`Delete this Spicy ${noun} for both of you? This cannot be undone.`)) return;
+		if (
+			!(await confirmAction({
+				title: `Delete ${noun}?`,
+				message: `Delete this Spicy ${noun} for both of you? This cannot be undone.`,
+				confirmLabel: 'Delete',
+				tone: 'danger'
+			}))
+		) {
+			return;
+		}
 		deleting = true;
 		try {
 			await api.del(`/api/v1/spicy/items/${item.id}`);
