@@ -108,8 +108,3 @@ export function closeDb(): void {
 		singleton = null;
 	}
 }
-
-/** Testing helper: close the singleton so a fresh DB is opened next time. */
-export function closeDbForTests(): void {
-	closeDb();
-}

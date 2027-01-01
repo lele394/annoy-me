@@ -7,7 +7,7 @@
 
 import {
 	AttributionControl,
-	GeoJSONSource,
+	type GeoJSONSource,
 	Map as MlMap,
 	Marker,
 	NavigationControl,

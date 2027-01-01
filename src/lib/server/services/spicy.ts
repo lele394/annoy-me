@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { config } from '../config';
@@ -7,12 +6,7 @@ import { newId } from '../ids';
 import { ApiError } from '../http';
 import { logger } from '../logger';
 import { LIMITS } from '#lib/shared/constants.ts';
-import {
-	SPICY_KDF,
-	SPICY_MIN_CIPHER_BYTES,
-	base64ToBytes,
-	isValidBase64Within
-} from '#lib/shared/spicy-crypto.ts';
+import { SPICY_KDF, SPICY_MIN_CIPHER_BYTES, isValidBase64Within } from '#lib/shared/spicy-crypto.ts';
 import type { LikeFilter } from '#lib/shared/likes.ts';
 import type {
 	Likes,
@@ -497,7 +491,7 @@ export function createSpicyNote(auth: AuthContext, body: string): SpicyNote {
 }
 
 /** Replace a note's ciphertext (either person can edit a shared note). */
-export function updateSpicyNote(auth: AuthContext, id: string, body: string): SpicyNote {
+export function updateSpicyNote(_auth: AuthContext, id: string, body: string): SpicyNote {
 	if (!NOTE_ID_RE.test(id)) throw new ApiError(404, 'not_found', 'That Spicy note could not be found.');
 	validateNoteBody(body);
 	const now = Date.now();
@@ -558,13 +552,4 @@ export async function resetSpicy(): Promise<SpicyResetResult> {
 		notes: Number(notesCount.changes),
 		key: Number(keyCount.changes) > 0
 	};
-}
-
-/** Testing helper: number of ciphertext files currently stored on disk. */
-export function spicyFileCount(): number {
-	try {
-		return fs.readdirSync(config.spicyDir).length;
-	} catch {
-		return 0;
-	}
 }

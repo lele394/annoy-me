@@ -24,7 +24,6 @@
 	let { position, myRole, colors, highlight, canMove, busy, onmove }: Props = $props();
 
 	type Pos = [number, number];
-	const SIZE = 8;
 	const ROWS = [0, 1, 2, 3, 4, 5, 6, 7];
 	const COLS = [0, 1, 2, 3, 4, 5, 6, 7];
 

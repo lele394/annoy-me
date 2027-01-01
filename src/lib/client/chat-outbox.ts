@@ -161,7 +161,7 @@ export async function queueChatMessage(
 				createdAt: message.createdAt,
 				payload: options.payload
 			},
-			{ flush: options.deferFlush ? false : true }
+			{ flush: !options.deferFlush }
 		);
 	} catch (err) {
 		// Do not leave a local message with no outbox record behind if persistence failed.
@@ -283,7 +283,6 @@ async function encryptAndUploadMedia(
 }
 
 async function encryptedPreviewLine(
-	key: CryptoKey,
 	text: string,
 	mediaKind: ChatLocalMedia['kind'] | null
 ): Promise<string | undefined> {
@@ -379,7 +378,7 @@ async function handleChatOutboxItem(item: OutboxRecord): Promise<OutboxOutcome> 
 		// enqueue a Chat push preview for them.
 		const preview = snapshot.game
 			? null
-			: await encryptedPreviewLine(key, snapshot.text, snapshot.media?.kind ?? null);
+			: await encryptedPreviewLine(snapshot.text, snapshot.media?.kind ?? null);
 		await api.post('/api/v1/chat/envelopes', {
 			id: snapshot.id,
 			ciphertext: bytesToBase64(cipher),

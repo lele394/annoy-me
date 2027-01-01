@@ -42,13 +42,8 @@
 		owner: myRole === 'owner' ? myColor : otherColor,
 		partner: myRole === 'partner' ? myColor : otherColor
 	});
-	let names = $derived<Record<Role, string>>({
-		owner: myRole === 'owner' ? 'You' : otherName,
-		partner: myRole === 'partner' ? 'You' : otherName
-	});
 	let offline = $derived(online.offline || session.readOnly);
 
-	let flights = $derived(flightsStore.flights);
 	let tracked = $derived(flightsStore.tracked);
 	let history = $derived(flightsStore.history);
 	let trackedCount = $derived(tracked.length);
@@ -683,7 +678,6 @@
 				<FlightMap
 					flights={mapFlights}
 					{colors}
-					{names}
 					fitId={selectedFlightId}
 					ariaLabel="Map of all flights you added"
 				/>

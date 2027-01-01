@@ -872,31 +872,4 @@ export async function cleanupOrphanMedia(now = Date.now()): Promise<number> {
 	return rows.length;
 }
 
-/** Best-effort directory size for the owner's Data section (regular + trip uploads). */
-export function uploadsDiskUsage(): number {
-	let total = 0;
-	const stack = [config.uploadsDir, config.tripsDir];
-	while (stack.length) {
-		const dir = stack.pop()!;
-		let entries: fs.Dirent[];
-		try {
-			entries = fs.readdirSync(dir, { withFileTypes: true });
-		} catch {
-			continue;
-		}
-		for (const entry of entries) {
-			const full = path.join(dir, entry.name);
-			if (entry.isDirectory()) stack.push(full);
-			else {
-				try {
-					total += fs.statSync(full).size;
-				} catch {
-					// ignore races
-				}
-			}
-		}
-	}
-	return total;
-}
-
 export { tx };

@@ -103,8 +103,3 @@ export function resolveServerBodyLimit(
 		? Math.floor(value)
 		: null;
 }
-
-/** Largest upload endpoint cap the app uses for a single media request (helpful for hints). */
-export function describeBodyLimit(limitBytes: number): string {
-	return formatLimitBytes(limitBytes);
-}

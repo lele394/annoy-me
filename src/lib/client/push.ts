@@ -128,11 +128,6 @@ async function registerSubscription(
 	return result;
 }
 
-export async function permissionState(): Promise<NotificationPermission | 'unsupported'> {
-	if (!pushSupported()) return 'unsupported';
-	return Notification.permission;
-}
-
 /**
  * Everything the UI needs to know about push on this device, so it can explain the situation
  * instead of hiding the feature: configured? secure context? iOS install? service worker ready?

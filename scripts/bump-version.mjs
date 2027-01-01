@@ -29,7 +29,7 @@ function replaceVersions(text, oldVersion, newVersion, count) {
 	for (let i = 0; i < count; i += 1) {
 		const idx = text.indexOf(needle, from);
 		if (idx === -1) break;
-		out += text.slice(from, idx) + `"version": "${newVersion}"`;
+		out += `${text.slice(from, idx)}"version": "${newVersion}"`;
 		from = idx + needle.length;
 		replaced += 1;
 	}

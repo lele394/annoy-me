@@ -20,7 +20,7 @@
 		resolveAccentColor
 	} from '#lib/shared/accents.ts';
 	import { LIMITS } from '#lib/shared/constants.ts';
-	import { complementaryInk, contrastInk } from '#lib/shared/hls.ts';
+	import { complementaryInk } from '#lib/shared/hls.ts';
 	import { APP_BUILD, formatBuild } from '#lib/shared/version.ts';
 	import ColorPicker from '#lib/components/ColorPicker.svelte';
 	import E2ESettingsCard from '#lib/components/E2ESettingsCard.svelte';

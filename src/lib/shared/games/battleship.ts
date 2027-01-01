@@ -378,7 +378,6 @@ export const battleship: GameModule<BattleshipState, BattleshipMove> = {
 	},
 
 	viewFor(state, viewer) {
-		const other = otherRole(viewer);
 		const redactFleet = (fleet: BattleshipFleet, at: Role): BattleshipFleet => ({
 			placed: fleet.placed,
 			ships: fleet.ships.map((ship) => {

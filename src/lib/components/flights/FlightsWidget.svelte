@@ -11,13 +11,12 @@
 
 	interface Props {
 		myRole: Role;
-		otherName: string;
 		myColor: string;
 		otherColor: string;
 		offline?: boolean;
 	}
 
-	let { myRole, otherName, myColor, otherColor, offline = false }: Props = $props();
+	let { myRole, myColor, otherColor, offline = false }: Props = $props();
 
 	let expanded = $state(false);
 	let tracked = $derived(flightsStore.tracked);

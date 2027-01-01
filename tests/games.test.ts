@@ -14,7 +14,6 @@ import {
 	GAME_LIST,
 	GAME_MODULES,
 	getGameModule,
-	otherRole,
 	randomBattleshipFleet,
 	ticTacToe,
 	power4,
@@ -23,7 +22,6 @@ import {
 	type AnyGameModule,
 	type CheckersState,
 	type GameLastMove,
-	type GameModule,
 	type GameStateBase,
 	BATTLESHIP_SIZE,
 	POWER4_ROWS,
@@ -77,12 +75,12 @@ function checkersState(overrides: Partial<CheckersState>): CheckersState {
 	};
 }
 
-function move(role: Role, from: [number, number], to: [number, number]): CheckersMove {
+function move(_role: Role, from: [number, number], to: [number, number]): CheckersMove {
 	return { from, to };
 }
 
 /** A small sample move for every catalog game (used by the generic last-move contract test). */
-function sampleMove(module: AnyGameModule, state: GameStateBase): unknown {
+function sampleMove(module: AnyGameModule, _state: GameStateBase): unknown {
 	if (module.id === 'tic-tac-toe') return { cell: 4 };
 	if (module.id === 'power-4') return { column: 3 };
 	if (module.id === 'checkers') return { from: [5, 0], to: [4, 1] };
@@ -109,8 +107,9 @@ describe('mini-game modular contract', () => {
 			expect(module, id).toBe(GAME_MODULES[id]);
 			expect(module?.id).toBe(id);
 			for (const field of ['title', 'tagline', 'icon', 'tone', 'howTo'] as const) {
-				expect(typeof module?.[field], `${id}.${field}`).toBe('string');
-				expect((module?.[field] as string).length).toBeGreaterThan(0);
+				const value = module?.[field];
+				expect(typeof value, `${id}.${field}`).toBe('string');
+				expect(String(value ?? '').length).toBeGreaterThan(0);
 			}
 			for (const fn of ['createInitialState', 'acceptsMove', 'turn', 'applyMove', 'outcome', 'display_last_move'] as const) {
 				expect(typeof module?.[fn], `${id}.${fn}`).toBe('function');
@@ -124,7 +123,7 @@ describe('mini-game modular contract', () => {
 		for (const module of GAME_LIST) {
 			const initial = module.createInitialState() as GameStateBase;
 			// The field is REQUIRED (own property present, null before the first move).
-			expect(Object.prototype.hasOwnProperty.call(initial, 'last_move'), `${module.id} initial last_move`).toBe(true);
+			expect(Object.hasOwn(initial, 'last_move'), `${module.id} initial last_move`).toBe(true);
 			expect(initial.last_move).toBeNull();
 			expect(module.display_last_move(initial)).toMatchObject({
 				hasMove: false,
@@ -339,7 +338,7 @@ describe('checkers', () => {
 		board[4][3] = { role: 'partner', king: false };
 		board[2][3] = { role: 'partner', king: false };
 		board[0][7] = { role: 'partner', king: false };
-		let state = checkersState({ board, turn: 'owner' });
+		const state = checkersState({ board, turn: 'owner' });
 
 		// Quiet step is refused while a jump is available.
 		expectRuleError(() => checkers.applyMove(state, 'owner', move('owner', [5, 2], [4, 1])), /must take it/i);

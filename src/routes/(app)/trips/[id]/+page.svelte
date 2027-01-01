@@ -248,10 +248,6 @@
 		return role === myRole ? 'you' : otherName;
 	}
 
-	function nameOf(role: Role): string {
-		return role === myRole ? 'You' : otherName;
-	}
-
 	function shortDate(iso: string): string {
 		const date = new Date(iso);
 		if (Number.isNaN(date.getTime())) return '';

@@ -111,7 +111,7 @@ export interface GameModule<TState extends GameStateBase = GameStateBase, TMove 
 }
 
 /** Heterogeneous registry entry type (each module keeps its own concrete state/move types). */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
+// biome-ignore lint/suspicious/noExplicitAny: each game module keeps its own concrete state/move types
 export type AnyGameModule = GameModule<any, any>;
 
 export function otherRole(role: Role): Role {
@@ -170,7 +170,7 @@ export function applyGameMove<TState extends GameStateBase>(
 	if (
 		!result.state ||
 		typeof result.state !== 'object' ||
-		!Object.prototype.hasOwnProperty.call(result.state, 'last_move') ||
+		!Object.hasOwn(result.state, 'last_move') ||
 		!result.state.last_move ||
 		result.state.last_move.role !== role ||
 		result.state.last_move.description !== lastMove.description

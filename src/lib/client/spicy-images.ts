@@ -13,7 +13,6 @@
 
 import { prepareVideoForUpload } from '#lib/client/video-compress.ts';
 import { LIMITS } from '#lib/shared/constants.ts';
-import { videoMimeForFile } from '#lib/shared/media.ts';
 
 export const SPICY_FULL_MAX_EDGE = 2000;
 export const SPICY_THUMB_MAX_EDGE = 480;
@@ -195,11 +194,6 @@ export interface PreparedSpicyVideo {
 	/** True when the browser re-encoded the clip; false when the original bytes were kept. */
 	compressed: boolean;
 	originalBytes: number;
-}
-
-/** Playable MIME for a chosen video file: trust the declared video type, else the extension. */
-export function spicyVideoMime(file: Pick<File, 'name' | 'type'>): string {
-	return videoMimeForFile(file);
 }
 
 /**

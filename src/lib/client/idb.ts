@@ -1,5 +1,5 @@
 import { openDB, type IDBPDatabase } from 'idb';
-import type { ChatLocalMessage } from '#lib/shared/chat.ts';
+import { CHAT_NOTIFY_KV_KEY, type ChatLocalMessage } from '#lib/shared/chat.ts';
 import { MEDIA_CACHE_NAME } from '#lib/shared/offline.ts';
 import type { Message, Role, Sticker } from '#lib/shared/types.ts';
 
@@ -371,7 +371,7 @@ function openNotifyDb(): Promise<IDBPDatabase> {
 export async function chatNotifyKeySet(value: string): Promise<void> {
 	try {
 		const db = await openNotifyDb();
-		await db.put('keys', value, 'chatNotifyKey');
+		await db.put('keys', value, CHAT_NOTIFY_KV_KEY);
 		db.close();
 	} catch {
 		// best effort
@@ -381,7 +381,7 @@ export async function chatNotifyKeySet(value: string): Promise<void> {
 export async function chatNotifyKeyGet(): Promise<string | undefined> {
 	try {
 		const db = await openNotifyDb();
-		const value = await db.get('keys', 'chatNotifyKey');
+		const value = await db.get('keys', CHAT_NOTIFY_KV_KEY);
 		db.close();
 		return typeof value === 'string' ? value : undefined;
 	} catch {

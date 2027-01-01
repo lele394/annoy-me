@@ -20,16 +20,6 @@ import { enqueuePushJobs, notifyPushQueued } from './push.ts';
 const DRAWING_ENABLED = true;
 
 /**
- * Message kinds that carry saved media (pictures — photos or videos — and drawings): kept forever,
- * never counted by the interaction retention.
- */
-export const IMAGE_KINDS: readonly MessageKind[] = ['picture', 'drawing'];
-/** Voice messages (audio recordings) are media messages too — kept forever like pictures/drawings. */
-export const VOICE_KINDS: readonly MessageKind[] = ['voice'];
-/** Message kinds that are plain interactions (quiet notes + notifications): capped by MESSAGE_RETENTION_COUNT. */
-export const TEXT_KINDS: readonly MessageKind[] = ['silent', 'notify'];
-
-/**
  * Interaction-log retention: keep only the newest `limit` text interactions (silent notes + notify
  * messages). Pictures, videos, drawings and voice messages are saved forever and are never pruned
  * or counted. `limit <= 0` disables pruning. Returns how many rows were deleted.

@@ -198,14 +198,6 @@ export async function readExifGps(file: File): Promise<ExifGps | null> {
 	return (await readParsedExif(file)).gps;
 }
 
-/**
- * Read the image's own metadata: GPS coordinates + capture date (EXIF blocks). Returns nulls for
- * whatever the file does not carry (or when it isn't a supported image).
- */
-export async function readExifMeta(file: File): Promise<ExifMeta> {
-	return readPhotoMeta(file);
-}
-
 /** Earliest file date we trust as a capture date (2000-01-01 UTC); anything older = unknown. */
 const EARLIEST_FILE_DATE = Date.UTC(2000, 0, 1);
 
@@ -462,14 +454,6 @@ async function downscaleToJpeg(
 	} finally {
 		decoded.release();
 	}
-}
-
-/** Downscale a chosen photo to a JPEG (long edge <= maxEdge). The canvas itself strips metadata. */
-export async function downscaleImage(
-	file: File,
-	opts: { maxEdge?: number; maxBytes?: number } = {}
-): Promise<Blob> {
-	return (await downscaleToJpeg(file, opts)).blob;
 }
 
 // ---------------------------------------------------------------------------------------------

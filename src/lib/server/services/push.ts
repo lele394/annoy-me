@@ -50,7 +50,7 @@ function ensureVapid(): void {
 }
 
 function clip(text: string, max = 180): string {
-	return text.length > max ? text.slice(0, max - 1).trimEnd() + '…' : text;
+	return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
 }
 
 /** Build the doorbell payload for a message. `silent` never reaches this function. */
@@ -464,7 +464,7 @@ export interface DeclarativePushNotification {
 export function absolutePushUrl(origin: string, path: string | undefined, fallback = '/'): string {
 	try {
 		const base = new URL(origin);
-		const target = new URL(path || fallback, base.origin + '/');
+		const target = new URL(path || fallback, `${base.origin}/`);
 		return target.origin === base.origin ? target.href : new URL(fallback, base.origin).href;
 	} catch {
 		return path || fallback;
@@ -948,12 +948,4 @@ export async function sendLocationRequest(requester: AuthContext): Promise<{
 	}
 	const recipientId = requester.user.id === USER_IDS.owner ? USER_IDS.partner : USER_IDS.owner;
 	return sendHintToUser(recipientId, buildLocationRequestHint(requester.user.displayName));
-}
-
-/** Remove all push subscriptions and pending jobs (used after rotating VAPID keys). */
-export function resetPushData(): void {
-	tx((database) => {
-		database.prepare("UPDATE push_jobs SET status = 'cancelled' WHERE status = 'pending'").run();
-		database.prepare('DELETE FROM push_subscriptions').run();
-	});
 }

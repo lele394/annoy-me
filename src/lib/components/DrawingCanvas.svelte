@@ -51,7 +51,6 @@
 	];
 	const BACKGROUNDS: Record<Background, string> = { light: '#ffffff', dark: '#17141f' };
 	const INK = '#1f1b2d';
-	const WHITE = '#ffffff';
 	const LOGICAL = 1000; // internal drawing resolution
 	const BRUSH = 18; // stroke width in logical units
 	const RECENT_KEY = 'am.draw.customColors';

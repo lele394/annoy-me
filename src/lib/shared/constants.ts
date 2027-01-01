@@ -1,5 +1,3 @@
-export const ROLES = ['owner', 'partner'] as const;
-export const PLATFORMS = ['ios', 'android', 'other'] as const;
 export const MESSAGE_KINDS = ['silent', 'notify', 'picture', 'drawing', 'voice'] as const;
 
 /**

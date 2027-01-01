@@ -24,12 +24,12 @@ export function emptyLikes(): Likes {
 
 /** True when the person with `role` likes the item. */
 export function roleLikes(likes: Likes | null | undefined, role: Role): boolean {
-	return Boolean(likes && likes[role]);
+	return Boolean(likes?.[role]);
 }
 
 /** True when this item is liked by both people. */
 export function likedByBoth(likes: Likes | null | undefined): boolean {
-	return Boolean(likes && likes.owner && likes.partner);
+	return Boolean(likes?.owner && likes.partner);
 }
 
 /** True when the signed-in viewer likes the item. */

@@ -121,7 +121,7 @@ describe('stickers service', () => {
 		);
 		// GIF magic bytes (GIF89a) are not an accepted sticker format ("not gif").
 		await expectApiError(
-			() => stickers.createSticker(owner, Buffer.from('GIF89a' + '\0'.repeat(40), 'latin1')),
+			() => stickers.createSticker(owner, Buffer.from(`GIF89a${'\0'.repeat(40)}`, 'latin1')),
 			415,
 			'unsupported_media_type'
 		);
@@ -154,7 +154,7 @@ describe('stickers service', () => {
 		const pinnedC = stickers.updateSticker(owner, c.id, 'pin', 6_000);
 		expect(pinnedC.pinnedAt).toBe(new Date(6_000).toISOString());
 		expect(ids()).toEqual([c.id, a.id, b.id]);
-		const pinnedB = stickers.updateSticker(owner, b.id, 'pin', 7_000);
+		const _pinnedB = stickers.updateSticker(owner, b.id, 'pin', 7_000);
 		expect(ids()).toEqual([b.id, c.id, a.id]);
 		// Pinning an already-pinned sticker keeps its original pin time (no reorder on duplicate calls).
 		expect(stickers.updateSticker(owner, c.id, 'pin', 8_000).pinnedAt).toBe(new Date(6_000).toISOString());

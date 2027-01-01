@@ -70,7 +70,7 @@ function parseState(row: GameRow): GameState {
 	} catch {
 		throw new ApiError(500, 'internal_error', 'Saved game state is unreadable.');
 	}
-	if (!parsed || typeof parsed !== 'object' || !Object.prototype.hasOwnProperty.call(parsed, 'last_move')) {
+	if (!parsed || typeof parsed !== 'object' || !Object.hasOwn(parsed, 'last_move')) {
 		throw new ApiError(500, 'internal_error', 'Saved game state is missing its last_move field.');
 	}
 	return parsed as GameState;
@@ -81,7 +81,7 @@ function freshGame(gameId: GameId): { module: AnyGameModule; state: GameState } 
 	const module = getGameModule(gameId);
 	if (!module) throw new ApiError(400, 'validation_error', 'That game is not in the library.');
 	const state = module.createInitialState() as GameState;
-	if (!state || typeof state !== 'object' || !Object.prototype.hasOwnProperty.call(state, 'last_move')) {
+	if (!state || typeof state !== 'object' || !Object.hasOwn(state, 'last_move')) {
 		throw new Error(`Game module ${gameId} initial state is missing the required last_move field`);
 	}
 	if (state.last_move !== null) {

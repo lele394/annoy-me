@@ -13,8 +13,6 @@ export const OFFLINE_SEND_MESSAGE =
 	"You're offline — anything you send is prepared on this device, queued, and sent automatically when you're back online.";
 export const OFFLINE_SEND_HINT =
 	"Review or cancel queued sends on the Send tab. Chat messages queue the same way — nothing is lost.";
-export const OFFLINE_ACTION_MESSAGE = "You're offline — this needs a connection.";
-
 /**
  * HTTP statuses that mean "try again later" for a prepared Send item: transport failures (0),
  * timeouts/early hints (408/425), throttling (429) and server errors (5xx). Other 4xx are

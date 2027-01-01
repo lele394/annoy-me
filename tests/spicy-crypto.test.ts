@@ -134,7 +134,7 @@ describe('spicy crypto: master password → KEK → wrapped CEK', () => {
 		expect(wrapped.length).toBeLessThan(200);
 		expect(await unwrapCek(wrapped, await deriveWrappingKey(long, salt, TEST_ITERATIONS))).toEqual(cek);
 		await expectCryptoError(
-			() => deriveWrappingKey(long + '!', salt, TEST_ITERATIONS).then((k) => unwrapCek(wrapped, k)),
+			() => deriveWrappingKey(`${long}!`, salt, TEST_ITERATIONS).then((k) => unwrapCek(wrapped, k)),
 			'decrypt_failed'
 		);
 	});

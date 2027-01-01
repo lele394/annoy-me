@@ -36,10 +36,6 @@ function step(message) {
 	console.log(`  • ${message}`);
 }
 
-function heading(message) {
-	console.log(`\n${message}`);
-}
-
 function fail(message) {
 	throw new Error(message);
 }

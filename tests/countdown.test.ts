@@ -238,11 +238,11 @@ describe('date-time input helpers', () => {
 
 describe('countdown schema + service', () => {
 	let countdown: typeof import('../src/lib/server/services/countdown.ts');
-	let auth: typeof import('../src/lib/server/services/auth.ts');
+	let _auth: typeof import('../src/lib/server/services/auth.ts');
 
 	beforeAll(async () => {
 		countdown = await import('../src/lib/server/services/countdown.ts');
-		auth = await import('../src/lib/server/services/auth.ts');
+		_auth = await import('../src/lib/server/services/auth.ts');
 	});
 
 	beforeEach(() => {

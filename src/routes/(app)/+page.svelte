@@ -802,7 +802,7 @@
 			{:else if widget.id === 'mini-game'}
 				<MiniGameSection {myRole} {otherName} {myColor} {otherColor} offline={showOffline} />
 			{:else if widget.id === 'flights'}
-				<FlightsWidget {myRole} {otherName} {myColor} {otherColor} offline={showOffline} />
+				<FlightsWidget {myRole} {myColor} {otherColor} offline={showOffline} />
 			{:else if widget.id === 'status-map'}
 				<StatusMapWidget
 					{status}

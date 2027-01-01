@@ -1,6 +1,5 @@
 import { config } from '../config';
 import { db, tx } from '../db';
-import { ApiError } from '../http';
 import { LIMITS, USER_IDS } from '#lib/shared/constants.ts';
 import type {
 	HeartRateInfo,

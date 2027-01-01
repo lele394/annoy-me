@@ -80,13 +80,6 @@ export function dayLabel(iso: string, nowMs = Date.now()): string {
 	return date.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
-/** Month heading for the History tile grid: "December 2026". */
-export function monthLabel(iso: string): string {
-	const date = new Date(iso);
-	if (Number.isNaN(date.getTime())) return '';
-	return date.toLocaleDateString([], { month: 'long', year: 'numeric' });
-}
-
 export function formatBytes(bytes: number): string {
 	if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
 	if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
@@ -114,12 +107,4 @@ export function formatDurationMs(ms: number): string {
 	const min = Math.floor(totalSec / 60);
 	const sec = totalSec % 60;
 	return `${min}:${String(sec).padStart(2, '0')}`;
-}
-
-export function isoDaysAgo(days: number, nowMs = Date.now()): string {
-	return new Date(nowMs - days * 24 * 60 * 60 * 1000).toISOString();
-}
-
-export function isoNow(): string {
-	return new Date().toISOString();
 }

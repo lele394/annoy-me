@@ -312,6 +312,6 @@ fs.mkdirSync(OUT_DIR, { recursive: true });
 for (const [theme, palette] of Object.entries(PALETTES)) {
 	const style = build(base, palette, `Sticker & Ink (${theme})`);
 	const file = path.join(OUT_DIR, `style-${theme}.json`);
-	fs.writeFileSync(file, JSON.stringify(style, null, '\t') + '\n', 'utf8');
+	fs.writeFileSync(file, `${JSON.stringify(style, null, '\t')}\n`, 'utf8');
 	console.log(`${path.relative(process.cwd(), file)}: ${style.layers.length} layers, ${(fs.statSync(file).size / 1024).toFixed(1)} KB`);
 }

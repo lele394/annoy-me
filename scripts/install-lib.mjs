@@ -79,7 +79,7 @@ export function parseInstallArgs(argv) {
 		skipBuild: false,
 		help: false
 	};
-	const valueOf = (flag, inline, next) => {
+	const readValue = (flag, inline, next) => {
 		const value = inline !== undefined ? inline : next;
 		if (value === undefined || value === '' || (inline === undefined && value.startsWith('--'))) {
 			throw new Error(`${flag} needs a value (see --help)`);
@@ -97,9 +97,9 @@ export function parseInstallArgs(argv) {
 		const flag = eq === -1 ? arg : arg.slice(0, eq);
 		const inline = eq === -1 ? undefined : arg.slice(eq + 1);
 		const take = () => {
-			if (inline !== undefined) return valueOf(flag, inline);
+			if (inline !== undefined) return readValue(flag, inline);
 			i += 1;
-			return valueOf(flag, undefined, argv[i]);
+			return readValue(flag, undefined, argv[i]);
 		};
 		switch (flag) {
 			case '--origin':

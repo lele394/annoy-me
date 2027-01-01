@@ -53,7 +53,6 @@ if (Object.keys(additions).length > 0) {
 loadEnv();
 const dataDir = dataDirFromEnv();
 const db = openAppDb(dataDir);
-const now = Date.now();
 
 seedInstall(db, {
 	ownerName: process.env.OWNER_NAME?.trim() || 'Me',

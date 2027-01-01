@@ -33,6 +33,9 @@ jobs:
       - name: Type-check and Svelte diagnostics
         run: npm run check
 
+      - name: Lint
+        run: npm run lint
+
       - name: Unit & service tests
         run: npm test
 

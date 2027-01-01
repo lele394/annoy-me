@@ -85,7 +85,7 @@ export async function parseJson<T extends z.ZodType>(
 		}));
 		const first = details[0];
 		const message = first
-			? `${first.path ? first.path + ': ' : ''}${first.message}`
+			? `${first.path ? `${first.path}: ` : ''}${first.message}`
 			: 'Invalid request';
 		throw new ApiError(400, 'validation_error', message, details);
 	}

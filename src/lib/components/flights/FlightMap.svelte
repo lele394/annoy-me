@@ -17,7 +17,6 @@
 		flights: FlightMapEntry[];
 		/** Each person's accent colour — paints the flights they added. */
 		colors: Record<Role, string>;
-		names?: Record<Role, string>;
 		/** When set, frame this flight instead of the whole world. */
 		fitId?: string | null;
 		ariaLabel?: string;
@@ -26,7 +25,6 @@
 	let {
 		flights,
 		colors,
-		names = { owner: 'Owner', partner: 'Partner' },
 		fitId = null,
 		ariaLabel = 'Map of your flights'
 	}: Props = $props();

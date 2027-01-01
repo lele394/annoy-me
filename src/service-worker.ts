@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 import { assets, immutable } from '$app/manifest';
-import { CHAT_NOTIFY_TAG, mergeChatNotificationBody } from './lib/shared/chat.ts';
+import { CHAT_NOTIFY_KV_KEY, CHAT_NOTIFY_TAG, mergeChatNotificationBody } from './lib/shared/chat.ts';
 import { APP_SHELL_URL, MEDIA_CACHE_NAME } from './lib/shared/offline.ts';
 
 declare const self: ServiceWorkerGlobalScope;
@@ -33,7 +33,6 @@ interface PushHint {
 // ---------------------------------------------------------------------------
 
 const NOTIFY_DB = 'annoy-me-notify';
-const NOTIFY_KEY = 'chatNotifyKey';
 let chatNotifyQueue: Promise<void> = Promise.resolve();
 
 function base64ToBytesLocal(value: string): Uint8Array | null {
@@ -64,7 +63,7 @@ function readChatNotifyKeyRaw(): Promise<string | undefined> {
 		request.onsuccess = () => {
 			const db = request.result;
 			try {
-				const get = db.transaction('keys', 'readonly').objectStore('keys').get(NOTIFY_KEY);
+				const get = db.transaction('keys', 'readonly').objectStore('keys').get(CHAT_NOTIFY_KV_KEY);
 				get.onsuccess = () => {
 					const value = get.result;
 					db.close();
@@ -86,7 +85,7 @@ function readChatNotifyKeyRaw(): Promise<string | undefined> {
 function absoluteSameOriginUrl(path: string | undefined, fallback: string): string {
 	try {
 		const base = self.location.origin;
-		const target = new URL(path || fallback, base + '/');
+		const target = new URL(path || fallback, `${base}/`);
 		return target.origin === base ? target.href : new URL(fallback, base).href;
 	} catch {
 		return new URL(fallback, self.location.origin).href;
@@ -126,7 +125,7 @@ async function showChatNotification(hint: PushHint): Promise<void> {
 	if (key) {
 		for (const preview of previews) {
 			const line = await decryptChatPreview(key, preview);
-			if (line && line.trim()) lines.push(line.trim().slice(0, 160));
+			if (line?.trim()) lines.push(line.trim().slice(0, 160));
 		}
 	}
 	if (lines.length === 0) lines.push('New message');
@@ -327,13 +326,13 @@ self.addEventListener('push', (event) => {
 		// keep defaults
 	}
 	if (hint.type === 'chat') {
-		event.waitUntil(
-			(chatNotifyQueue = chatNotifyQueue
-				.then(() => showChatNotification(hint))
-				.catch(() => {
-					// never break the queue for the next chat push
-				}))
-		);
+		const next = chatNotifyQueue
+			.then(() => showChatNotification(hint))
+			.catch(() => {
+				// never break the queue for the next chat push
+			});
+		chatNotifyQueue = next;
+		event.waitUntil(next);
 		return;
 	}
 	const isTest = hint.type === 'test';

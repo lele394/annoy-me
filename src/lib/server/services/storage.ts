@@ -1,3 +1,4 @@
+import type { Dirent } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { config } from '../config';
@@ -56,7 +57,7 @@ export async function measureDataDir(rootDir: string = config.dataDir): Promise<
 		otherBytes: 0
 	};
 	const walk = async (dir: string, rel: string): Promise<void> => {
-		let entries;
+		let entries: Dirent[];
 		try {
 			entries = await fsp.readdir(dir, { withFileTypes: true });
 		} catch {
