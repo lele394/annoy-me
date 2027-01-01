@@ -18,7 +18,7 @@
 	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 	import { online } from '#lib/client/online.svelte.ts';
 	import { outbox } from '#lib/client/outbox.svelte.ts';
-	import { formatBytes, formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
+	import { formatClock, formatDurationMs, dayLabel } from '#lib/client/format.ts';
 	import { isVideoFile } from '#lib/client/images.ts';
 	import {
 		cachedMessages,
@@ -36,14 +36,31 @@
 	import { chatUnread } from '#lib/client/chat-unread.svelte.ts';
 	import { createVisiblePoller } from '#lib/client/poller.ts';
 	import { TooBigController, serverUploadLimit } from '#lib/client/upload-guard.svelte.ts';
+	import { encryptedBlobBytes, multipartRequestBytes } from '#lib/shared/upload-limits.ts';
 	import {
-		budgetForEncryptedBlob,
-		budgetForEncryptedLarge,
-		encryptedBlobBytes,
-		encryptedLargeBytes,
-		formatLimitBytes,
-		multipartRequestBytes
-	} from '#lib/shared/upload-limits.ts';
+		chooseScrollSlide,
+		isPinnedScroll,
+		mergeNewerWindow,
+		mergeOlderWindow,
+		nextArmedDirections,
+		scrollEdges
+	} from '#lib/client/chat-window.ts';
+	import {
+		chatCompressionBudget,
+		chatStillTooLargeMessage,
+		chatUploadEstimate
+	} from '#lib/client/chat-upload.ts';
+	import {
+		BUBBLE_CLICK_SUPPRESS_MS,
+		gestureMove,
+		isBubbleDoubleTap,
+		isDuplicateHeart,
+		LONG_PRESS_MS,
+		shouldSuppressBubbleClick,
+		swipeReplyOffset,
+		swipeReplyProgress,
+		swipeReplyReady
+	} from '#lib/client/chat-gesture.ts';
 	import { session } from '#lib/client/session.svelte.ts';
 	import { prepareSpicyImage, prepareSpicyVideo } from '#lib/client/spicy-images.ts';
 	import { spicy } from '#lib/client/spicy.svelte.ts';
@@ -161,12 +178,7 @@
 		partner: ['owner', 'partner']
 	};
 	const E2E_POLL_MS = 2500;
-	/** Swipe-right-to-reply: drag distance that engages reply, and the maximum bubble offset. */
-	const SWIPE_REPLY_THRESHOLD = 56;
-	const SWIPE_REPLY_MAX = 84;
-	/** Own-message long-press: opens the edit/delete sheet after this hold (movement cancels it). */
-	const LONG_PRESS_MS = 520;
-	const LONG_PRESS_MOVE_PX = 10;
+	// Swipe-to-reply / long-press / double-tap thresholds live in `#lib/client/chat-gesture.ts`.
 
 	let me = $derived(session.me);
 	let myRole = $derived<Role>(me?.user.role ?? 'owner');
@@ -546,11 +558,9 @@
 				return;
 			}
 			const anchor = captureAnchor();
-			const combined = [...res.messages, ...messages];
 			// Keep the oldest WINDOW_SIZE messages (the newly loaded older slice + the top of the
 			// current window) and unload the newest SLICE from the bottom.
-			const kept = combined.slice(0, WINDOW_SIZE);
-			const dropped = combined.length - kept.length;
+			const { kept, dropped } = mergeOlderWindow(messages, res.messages, WINDOW_SIZE);
 			messages = kept;
 			hasOlder = res.hasMore;
 			if (dropped > 0) hasNewer = true;
@@ -577,10 +587,8 @@
 				return;
 			}
 			const anchor = captureAnchor();
-			const combined = [...messages, ...res.messages];
 			// Keep the newest WINDOW_SIZE messages and unload the oldest SLICE from the top.
-			const dropped = Math.max(0, combined.length - WINDOW_SIZE);
-			const kept = combined.slice(dropped);
+			const { kept, dropped } = mergeNewerWindow(messages, res.messages, WINDOW_SIZE);
 			messages = kept;
 			hasNewer = res.hasMore;
 			if (dropped > 0) hasOlder = true;
@@ -613,10 +621,9 @@
 			const y = listEl.scrollTop;
 			const dy = y - lastScrollY;
 			lastScrollY = y;
-			const atTop = y <= 100;
-			const atBottom = y + listEl.clientHeight >= listEl.scrollHeight - 150;
+			const { atTop, atBottom } = scrollEdges(y, listEl.clientHeight, listEl.scrollHeight);
 			nearTop = atTop;
-			if (pinnedScrollTarget !== null && Math.abs(y - pinnedScrollTarget) <= 2) {
+			if (isPinnedScroll(y, pinnedScrollTarget)) {
 				// This is still our own pin-to-bottom. Late content growth (async image blobs loading,
 				// a taller composer, the keyboard resizing the list) must not look like "user scrolled
 				// up" just because the scroll event ran after the content grew.
@@ -626,18 +633,15 @@
 				pinnedScrollTarget = null;
 				pinnedToBottom = atBottom;
 			}
-			if (dy > 2) {
-				armedDown = true;
-				armedUp = false;
-			} else if (dy < -2) {
-				armedUp = true;
-				armedDown = false;
-			}
+			const armed = nextArmedDirections(dy, { up: armedUp, down: armedDown });
+			armedUp = armed.up;
+			armedDown = armed.down;
 			if (!loaded || sliding) return;
-			if (atTop && armedUp && hasOlder) {
+			const slide = chooseScrollSlide({ atTop, atBottom, armedUp, armedDown, hasOlder, hasNewer });
+			if (slide === 'older') {
 				armedUp = false;
 				void slideOlder();
-			} else if (atBottom && armedDown && hasNewer) {
+			} else if (slide === 'newer') {
 				armedDown = false;
 				void slideNewer();
 			}
@@ -1462,35 +1466,6 @@
 		}
 	}
 
-	/** Estimated single-request upload size + label + compressibility for one Chat attachment. */
-	function chatUploadEstimate(
-		media: ChatLocalMedia,
-		fullPlain: Blob,
-		thumbPlain: Blob | null
-	): { label: string; canCompress: boolean; sizeBytes: number } {
-		const label =
-			media.kind === 'video'
-				? 'video'
-				: media.kind === 'voice'
-					? 'voice message'
-					: media.kind === 'sticker'
-						? 'sticker'
-						: 'photo';
-		const canCompress = media.kind === 'video' || media.kind === 'image';
-		// Videos upload the encrypted full blob as its own request (the poster is a tiny second one).
-		const sizeBytes =
-			media.kind === 'video' && thumbPlain
-				? multipartRequestBytes(encryptedLargeBytes(fullPlain.size))
-				: multipartRequestBytes(encryptedBlobBytes(fullPlain.size));
-		return { label, canCompress, sizeBytes };
-	}
-
-	function chatCompressionBudget(media: ChatLocalMedia, limitBytes: number): number {
-		return media.kind === 'video'
-			? Math.max(64 * 1024, Math.floor(budgetForEncryptedLarge(limitBytes) * 0.95))
-			: Math.max(32 * 1024, Math.floor(budgetForEncryptedBlob(limitBytes) * 0.95));
-	}
-
 	async function prepareAttachmentMedia(
 		att: PendingAttachment,
 		onProgress?: (fraction: number) => void,
@@ -1588,11 +1563,10 @@
 					let ignoreLimit = false;
 					while (!ignoreLimit) {
 						const limit = serverUploadLimit();
-						const info = chatUploadEstimate(
-							prepared.localMedia,
-							prepared.fullPlain,
-							prepared.thumbPlain
-						);
+						const info = chatUploadEstimate(prepared.localMedia, {
+							fullBytes: prepared.fullPlain.size,
+							hasPoster: prepared.thumbPlain !== null
+						});
 						if (limit === null || info.sizeBytes <= limit) break;
 						tooBigCompressHandler = async () => {
 							if (!info.canCompress) {
@@ -1605,13 +1579,13 @@
 								(fraction) => tooBig.setProgress(fraction * 100),
 								budget
 							);
-							const nextInfo = chatUploadEstimate(next.localMedia, next.fullPlain, next.thumbPlain);
+							const nextInfo = chatUploadEstimate(next.localMedia, {
+								fullBytes: next.fullPlain.size,
+								hasPoster: next.thumbPlain !== null
+							});
 							if (nextInfo.sizeBytes > limit) {
 								tooBig.setProgress(null);
-								tooBig.setBusy(
-									false,
-									`Still about ${formatBytes(nextInfo.sizeBytes)} after compression — the server allows ${formatLimitBytes(limit)} per request. Try a shorter clip.`
-								);
+								tooBig.setBusy(false, chatStillTooLargeMessage(nextInfo.sizeBytes, limit));
 								return;
 							}
 							prepared = next;
@@ -1783,7 +1757,12 @@
 			while (!ignoreLimit) {
 				const limit = serverUploadLimit();
 				const info =
-					localMedia && fullPlain ? chatUploadEstimate(localMedia, fullPlain, thumbPlain) : null;
+					localMedia && fullPlain
+						? chatUploadEstimate(localMedia, {
+								fullBytes: fullPlain.size,
+								hasPoster: thumbPlain !== null
+							})
+						: null;
 				if (!info || limit === null || info.sizeBytes <= limit) break;
 				tooBigCompressHandler = async () => {
 					if (!att || !info.canCompress || !localMedia) {
@@ -1796,13 +1775,13 @@
 						(fraction) => tooBig.setProgress(fraction * 100),
 						budget
 					);
-					const nextInfo = chatUploadEstimate(next.localMedia, next.fullPlain, next.thumbPlain);
+					const nextInfo = chatUploadEstimate(next.localMedia, {
+						fullBytes: next.fullPlain.size,
+						hasPoster: next.thumbPlain !== null
+					});
 					if (nextInfo.sizeBytes > limit) {
 						tooBig.setProgress(null);
-						tooBig.setBusy(
-							false,
-							`Still about ${formatBytes(nextInfo.sizeBytes)} after compression — the server allows ${formatLimitBytes(limit)} per request. Try a shorter clip.`
-						);
+						tooBig.setBusy(false, chatStillTooLargeMessage(nextInfo.sizeBytes, limit));
 						return;
 					}
 					fullPlain = next.fullPlain;
@@ -2074,7 +2053,7 @@
 				const offset = swipeOffset(message.id);
 				swipeView = null;
 				lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
-				if (offset >= SWIPE_REPLY_THRESHOLD) beginReply(message);
+				if (swipeReplyReady(offset)) beginReply(message);
 				return;
 			}
 			// A simple tap/click without a horizontal drag: clear the gesture and continue.
@@ -2084,11 +2063,7 @@
 		if (event.pointerType !== 'touch' || !event.isPrimary) return;
 		if (isInteractiveTarget(event.target)) return;
 		const now = performance.now();
-		const doubleTap =
-			lastTouchTap.id === message.id &&
-			now - lastTouchTap.at <= 350 &&
-			Math.hypot(event.clientX - lastTouchTap.x, event.clientY - lastTouchTap.y) <= 32;
-		if (doubleTap) {
+		if (isBubbleDoubleTap(lastTouchTap, message.id, now, event.clientX, event.clientY)) {
 			lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
 			reactWithHeart(message);
 			return;
@@ -2106,7 +2081,7 @@
 		if (message.deletedAt !== undefined || messageDialog !== null) return;
 		const now = performance.now();
 		// A touch double-tap can also emit a synthetic dblclick; trigger only once per gesture.
-		if (lastHeartTrigger.id === message.id && now - lastHeartTrigger.at < 600) return;
+		if (isDuplicateHeart(lastHeartTrigger, message.id, now)) return;
 		lastHeartTrigger = { id: message.id, at: now };
 		void setHeartReaction(message.id);
 	}
@@ -2730,11 +2705,11 @@
 	}
 
 	function swipeProgress(id: string): number {
-		return Math.min(1, swipeOffset(id) / SWIPE_REPLY_THRESHOLD);
+		return swipeReplyProgress(swipeOffset(id));
 	}
 
 	function swipeReady(id: string): boolean {
-		return swipeOffset(id) >= SWIPE_REPLY_THRESHOLD;
+		return swipeReplyReady(swipeOffset(id));
 	}
 
 	function clearLongPressTimer(g: SwipeGesture | null): void {
@@ -2754,7 +2729,7 @@
 	/** Capture-phase click guard: a long-press release must not also activate a photo tile/button. */
 	function onBubbleClickCapture(event: MouseEvent): void {
 		if (suppressBubbleClickUntil === 0) return;
-		if (performance.now() <= suppressBubbleClickUntil) {
+		if (shouldSuppressBubbleClick(suppressBubbleClickUntil, performance.now())) {
 			event.preventDefault();
 			event.stopPropagation();
 		}
@@ -2773,7 +2748,7 @@
 			gesture.longPressFired = true;
 			swipeGesture = null;
 			swipeView = null;
-			suppressBubbleClickUntil = performance.now() + 700;
+			suppressBubbleClickUntil = performance.now() + BUBBLE_CLICK_SUPPRESS_MS;
 			lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
 			try {
 				navigator.vibrate?.(8);
@@ -2822,30 +2797,14 @@
 		if (!g || g.id !== message.id || g.pointerId !== event.pointerId) return;
 		const dx = event.clientX - g.startX;
 		const dy = event.clientY - g.startY;
-		if (g.noSwipe) {
-			if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_PX) {
-				clearLongPressTimer(g);
-				swipeGesture = null;
-			}
+		const move = gestureMove(dx, dy, { swiping: g.swiping, noSwipe: g.noSwipe });
+		if (move.cancelLongPress) clearLongPressTimer(g);
+		if (move.cancelGesture) {
+			swipeGesture = null;
 			return;
 		}
-		if (!g.swiping) {
-			// Any real movement before the hold completes cancels the long-press timer.
-			if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_PX) clearLongPressTimer(g);
-			// A vertical (or leftward) drag is not a swipe-to-reply: let scrolling/taps continue.
-			if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
-				clearLongPressTimer(g);
-				swipeGesture = null;
-				return;
-			}
-			if (dx < -8 && Math.abs(dx) > Math.abs(dy)) {
-				clearLongPressTimer(g);
-				swipeGesture = null;
-				return;
-			}
-			if (dx < 8 || dx < Math.abs(dy) * 1.15) return;
+		if (move.swiping && !g.swiping) {
 			g.swiping = true;
-			clearLongPressTimer(g);
 			try {
 				(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
 			} catch {
@@ -2853,8 +2812,9 @@
 			}
 			if (g.pointerType === 'mouse') window.getSelection()?.removeAllRanges();
 		}
+		if (!g.swiping) return;
 		if (event.cancelable) event.preventDefault();
-		swipeView = { id: message.id, offset: Math.max(0, Math.min(SWIPE_REPLY_MAX, dx)) };
+		swipeView = { id: message.id, offset: swipeReplyOffset(dx) };
 	}
 
 	function onBubblePointerCancel(event: PointerEvent): void {
@@ -2870,7 +2830,7 @@
 		if (message.sender !== myRole || message.deletedAt !== undefined) return;
 		event.preventDefault();
 		cancelBubbleGesture();
-		suppressBubbleClickUntil = performance.now() + 700;
+		suppressBubbleClickUntil = performance.now() + BUBBLE_CLICK_SUPPRESS_MS;
 		lastTouchTap = { id: '', at: 0, x: 0, y: 0 };
 		openMessageDialog(message, 'actions');
 	}
