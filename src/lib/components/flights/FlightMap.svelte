@@ -39,6 +39,7 @@
 	let map: MapInstance | null = null;
 	let markers: Array<{ remove(): void }> = [];
 	let stopTheme: (() => void) | null = null;
+	let resizeObserver: ResizeObserver | null = null;
 	let lastFitKey = '';
 
 	function colorOf(role: Role): string {
@@ -244,6 +245,18 @@
 					if (!disposed) renderAll(false);
 				});
 				stopTheme = mod.watchColorScheme((dark) => instance.setStyle(mod.mapStyle(dark)));
+				// Keep the WebGL canvas + DOM markers in sync when the map box changes size
+				// (orientation change, responsive layout, fonts, mobile URL bar, etc.).
+				if (typeof ResizeObserver !== 'undefined') {
+					resizeObserver = new ResizeObserver(() => {
+						if (disposed || !map) return;
+						map.resize();
+						requestAnimationFrame(() => {
+							if (!disposed) renderAll(false);
+						});
+					});
+					resizeObserver.observe(container);
+				}
 				ready = true;
 				requestAnimationFrame(() => {
 					if (!disposed) renderAll(true);
@@ -255,6 +268,8 @@
 		})();
 		return () => {
 			disposed = true;
+			resizeObserver?.disconnect();
+			resizeObserver = null;
 			stopTheme?.();
 			stopTheme = null;
 			for (const marker of markers) marker.remove();
@@ -302,8 +317,16 @@
 </div>
 
 <style>
+	/*
+	 * Marker roots are also `.maplibregl-marker` elements: they MUST stay absolutely positioned
+	 * at (top:0, left:0) with MapLibre's transform. A `position: relative` here puts each marker
+	 * into normal flow, so markers stack vertically by their own heights and drift away from
+	 * the route line endpoints (by 16/32/… px depending on marker order).
+	 */
 	:global(.flight-plane-wrap) {
-		position: relative;
+		position: absolute;
+		top: 0;
+		left: 0;
 		display: flex;
 		width: 46px;
 		height: 46px;
@@ -328,7 +351,9 @@
 	}
 
 	:global(.flight-airport-wrap) {
-		position: relative;
+		position: absolute;
+		top: 0;
+		left: 0;
 		width: 16px;
 		height: 16px;
 		pointer-events: none;
