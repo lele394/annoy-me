@@ -1,6 +1,7 @@
 import { logger } from './logger';
 import { db } from './db';
 import { cleanupChatRelay } from './services/chat';
+import { pollTrackedFlights } from './services/flights';
 import { cleanupExpiredMediaCache, cleanupOrphanMedia } from './services/media';
 import { pruneOldInteractions } from './services/messages';
 import { drainPushQueue, enablePushKick } from './services/push';
@@ -9,6 +10,7 @@ import { purgeLocationRetention } from './services/telemetry';
 // New jobs are drained immediately via `notifyPushQueued()`; this timer is only the safety net
 // for retries (backoff) and anything missed.
 const TWO_SECONDS = 2_000;
+const THIRTY_SECONDS = 30_000;
 const ONE_HOUR = 60 * 60 * 1000;
 const ONE_DAY = 24 * ONE_HOUR;
 
@@ -19,6 +21,16 @@ async function pushTick(): Promise<void> {
 		await drainPushQueue();
 	} catch (err) {
 		logger.error('push_tick_failed', { error: (err as Error).message });
+	}
+}
+
+async function flightTick(): Promise<void> {
+	try {
+		// The service itself checks eligibility + the configured poll interval, so this tick only
+		// needs to wake up often enough; one batched upstream request covers every tracked flight.
+		await pollTrackedFlights();
+	} catch (err) {
+		logger.warn('flight_tick_failed', { error: (err as Error).message });
 	}
 }
 
@@ -72,8 +84,11 @@ export function startJobs(): void {
 	enablePushKick();
 	const pushTimer = setInterval(() => void pushTick(), TWO_SECONDS);
 	const maintenanceTimer = setInterval(() => void maintenanceTick(), ONE_HOUR);
+	const flightTimer = setInterval(() => void flightTick(), THIRTY_SECONDS);
 	pushTimer.unref?.();
 	maintenanceTimer.unref?.();
+	flightTimer.unref?.();
 	void pushTick();
 	void maintenanceTick();
+	void flightTick();
 }

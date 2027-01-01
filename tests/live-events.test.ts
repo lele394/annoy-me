@@ -21,6 +21,7 @@ describe('live event payload', () => {
 			type: 'spicy'
 		});
 		expect(parseLiveEvent({ v: 1, type: 'game' })).toEqual({ v: 1, type: 'game' });
+		expect(parseLiveEvent({ v: 1, type: 'flight' })).toEqual({ v: 1, type: 'flight' });
 
 		// Bad versions/types are rejected; a bad seq is simply dropped (never leaks other fields).
 		expect(parseLiveEvent(null)).toBeNull();

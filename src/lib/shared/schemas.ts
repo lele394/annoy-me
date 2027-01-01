@@ -350,3 +350,25 @@ export const GameMoveSchema = z.object({ move: z.unknown() });
 
 /** Mini-games: offer to stop the active game and start `gameId` (the other person must accept). */
 export const GameVoteCreateSchema = z.object({ gameId: z.enum(GAME_IDS) });
+
+/** Flight tracker: add a flight by number (IATA or ICAO callsign) with an optional departure time. */
+export const FlightCreateSchema = z.object({
+	flightNumber: z
+		.string()
+		.trim()
+		.min(2)
+		.max(12)
+		.regex(/^[A-Za-z0-9 -]+$/, 'flightNumber must be letters and digits'),
+	departureAt: z.iso.datetime({ offset: true }).optional(),
+	alreadyLanded: z.boolean().optional()
+});
+
+/** Flight tracker: edit departure date/time or manually set scheduled/active/landed. */
+export const FlightUpdateSchema = z
+	.object({
+		departureAt: z.iso.datetime({ offset: true }).optional(),
+		status: z.enum(['scheduled', 'active', 'landed']).optional()
+	})
+	.refine((value) => value.departureAt !== undefined || value.status !== undefined, {
+		message: 'Provide a departure date/time or status to update'
+	});

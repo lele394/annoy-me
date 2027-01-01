@@ -85,6 +85,7 @@ describe('Home shared helpers', () => {
 		expect(home.HOME_WIDGETS.map((widget) => widget.id)).toEqual([
 			'last-media',
 			'mini-game',
+			'flights',
 			'status-map',
 			'countdown',
 			'messages'

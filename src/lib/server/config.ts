@@ -61,6 +61,12 @@ const EnvSchema = z.object({
 	MEDIA_DERIVATIVE_MAX_EDGE: z.coerce.number().int().min(200).max(2560).default(1200),
 	MEDIA_CACHE_HITS_PER_DAY: z.coerce.number().int().min(0).max(1000).default(2),
 	MEDIA_CACHE_TTL_DAYS: z.coerce.number().min(0).max(3650).default(5),
+	// Flight tracker: free no-key public APIs by default (adsbdb.com routes + adsb.lol live ADS-B).
+	FLIGHT_ROUTE_API_BASE: z.string().url().optional(),
+	FLIGHT_LIVE_API_BASE: z.string().url().optional(),
+	FLIGHT_POLL_INTERVAL_MS: z.coerce.number().int().min(30_000).max(3_600_000).default(180_000),
+	// Optional adsb.lol API key (header x-api-key) raises the anonymous 500 req/day quota.
+	ADSB_LOL_API_KEY: z.string().optional(),
 	LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info')
 });
 
@@ -99,6 +105,10 @@ export interface AppConfig {
 	vapidPublicKey: string | null;
 	vapidPrivateKey: string | null;
 	vapidSubject: string;
+	flightRouteApiBase: string;
+	flightLiveApiBase: string;
+	flightPollIntervalMs: number;
+	adsbLolApiKey: string | null;
 	logLevel: 'debug' | 'info' | 'warn' | 'error';
 }
 
@@ -170,6 +180,13 @@ function buildConfig(): AppConfig {
 		vapidPublicKey: env.VAPID_PUBLIC_KEY ?? null,
 		vapidPrivateKey: env.VAPID_PRIVATE_KEY ?? null,
 		vapidSubject: env.VAPID_SUBJECT ?? 'mailto:admin@example.com',
+		flightRouteApiBase: (env.FLIGHT_ROUTE_API_BASE ?? 'https://api.adsbdb.com/v0').replace(
+			/\/+$/,
+			''
+		),
+		flightLiveApiBase: (env.FLIGHT_LIVE_API_BASE ?? 'https://api.adsb.lol/v2').replace(/\/+$/, ''),
+		flightPollIntervalMs: env.FLIGHT_POLL_INTERVAL_MS,
+		adsbLolApiKey: env.ADSB_LOL_API_KEY?.trim() || null,
 		logLevel: env.LOG_LEVEL
 	};
 }

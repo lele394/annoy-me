@@ -3,7 +3,7 @@
 // of waiting for the next poll. Events never carry message text, media, chat ciphertext or
 // names — only which area changed; clients still fetch + decrypt/ack everything normally.
 
-export type LiveEventType = 'message' | 'chat' | 'spicy' | 'game';
+export type LiveEventType = 'message' | 'chat' | 'spicy' | 'game' | 'flight';
 
 export interface LiveEvent {
 	v: 1;
@@ -15,7 +15,7 @@ export interface LiveEvent {
 /** Browser CustomEvent name dispatched on `window` for every parsed live event. */
 export const LIVE_EVENT_NAME = 'am:live';
 
-const LIVE_EVENT_TYPES = new Set<string>(['message', 'chat', 'spicy', 'game']);
+const LIVE_EVENT_TYPES = new Set<string>(['message', 'chat', 'spicy', 'game', 'flight']);
 
 /** Strictly parse one SSE/JSON event; unknown shapes return null (never throw). */
 export function parseLiveEvent(raw: unknown): LiveEvent | null {

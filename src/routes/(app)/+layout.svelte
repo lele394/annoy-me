@@ -15,6 +15,7 @@
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import { chatUnread, startChatUnreadWatcher } from '#lib/client/chat-unread.svelte.ts';
 	import { gameStore } from '#lib/client/game.svelte.ts';
+	import { flightsStore } from '#lib/client/flights.svelte.ts';
 	import { dispatchLiveEvent, readLiveEvent, startLiveEvents } from '#lib/client/live-events.ts';
 	import { LIVE_EVENT_NAME } from '#lib/shared/live-events.ts';
 	import { update } from '#lib/client/update.svelte.ts';
@@ -142,6 +143,8 @@
 		ensureLiveEvents();
 		// Mini-game state is app-wide so the Home tab dot can show "your turn" from any tab.
 		void gameStore.refresh();
+		// Flight tracker snapshot is app-wide for the Home widget + /flights page.
+		void flightsStore.refresh();
 		// Both people receive push notifications now (partner → owner's devices, owner → partner's),
 		// so both re-register their subscription on every launch.
 		if (!offline && me.config.pushEnabled && me.config.vapidPublicKey) {
@@ -251,7 +254,9 @@
 		window.addEventListener('am:reconnected', handleReconnected);
 		window.addEventListener('am:unauthorized', handleUnauthorized);
 		const handleLiveGame = (event: Event) => {
-			if (readLiveEvent(event)?.type === 'game') void gameStore.refresh();
+			const type = readLiveEvent(event)?.type;
+			if (type === 'game') void gameStore.refresh();
+			if (type === 'flight') void flightsStore.refresh();
 		};
 		window.addEventListener(LIVE_EVENT_NAME, handleLiveGame);
 		navigator.serviceWorker?.addEventListener('message', handleServiceWorkerMessage);
@@ -267,6 +272,11 @@
 			if (session.me) void gameStore.refresh();
 		}, 30_000);
 		gamePoller.start();
+		// App-wide flight tracker refresh (server polls the upstream feed; this just re-reads DB).
+		const flightPoller = createVisiblePoller(() => {
+			if (session.me) void flightsStore.refresh();
+		}, 60_000);
+		flightPoller.start();
 		// Safety-net push resync while the app stays open on screen (foreground resume handles most).
 		const pushPoller = createVisiblePoller(() => syncPushIfEnabled(), 15 * 60_000);
 		pushPoller.start();
@@ -276,6 +286,7 @@
 			buildPoller.stop();
 			pushPoller.stop();
 			gamePoller.stop();
+			flightPoller.stop();
 			clearAwayTimer();
 			document.removeEventListener('visibilitychange', handleVisibility);
 			window.removeEventListener('pagehide', handlePageHide);
@@ -349,6 +360,7 @@
 			spicy.resetState();
 			chatUnread.reset();
 			gameStore.reset();
+			flightsStore.reset();
 			stopLiveEvents();
 		}
 	});

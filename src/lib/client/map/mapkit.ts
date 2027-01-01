@@ -278,6 +278,97 @@ export function createTripClusterPin(
 	return root;
 }
 
+export interface FlightLineFeatureProperties {
+	color: string;
+	width: number;
+	opacity: number;
+}
+
+export interface FlightLineCollection {
+	type: 'FeatureCollection';
+	features: Array<{
+		type: 'Feature';
+		properties: FlightLineFeatureProperties;
+		geometry: { type: 'LineString'; coordinates: Array<[number, number]> };
+	}>;
+}
+
+/** Draw flight route/track lines (coloured per flight) above the base map, below DOM markers. */
+export function syncFlightLayers(map: MlMap, data: FlightLineCollection): void {
+	const sourceId = 'flights';
+	try {
+		const existing = map.getSource(sourceId) as GeoJSONSource | undefined;
+		if (existing) {
+			void existing.setData(data as unknown as GeoJsonData);
+		} else {
+			map.addSource(sourceId, { type: 'geojson', data: data as unknown as GeoJsonData });
+		}
+		if (!map.getLayer('flights-glow')) {
+			map.addLayer({
+				id: 'flights-glow',
+				type: 'line',
+				source: sourceId,
+				layout: { 'line-cap': 'round', 'line-join': 'round' },
+				paint: {
+					'line-color': ['get', 'color'],
+					'line-width': ['+', ['get', 'width'], 6],
+					'line-opacity': 0.2,
+					'line-blur': 4
+				}
+			});
+		}
+		if (!map.getLayer('flights-line')) {
+			map.addLayer({
+				id: 'flights-line',
+				type: 'line',
+				source: sourceId,
+				layout: { 'line-cap': 'round', 'line-join': 'round' },
+				paint: {
+					'line-color': ['get', 'color'],
+					'line-width': ['get', 'width'],
+					'line-opacity': ['get', 'opacity']
+				}
+			});
+		}
+	} catch {
+		// The style is still loading / being swapped: the `style.load` handler calls this again.
+	}
+}
+
+/** Rotating plane marker for a live flight (heading 0 = north/up). */
+export function createFlightPlaneMarker(
+	color: string,
+	headingDeg: number,
+	label: string
+): HTMLDivElement {
+	const root = document.createElement('div');
+	root.className = 'flight-plane-wrap';
+	root.style.setProperty('--flight-color', color);
+	root.title = label;
+	root.setAttribute('role', 'img');
+	root.setAttribute('aria-label', label);
+	const heading = Number.isFinite(headingDeg) ? headingDeg : 0;
+	root.innerHTML = `
+		<span class="flight-plane-pulse" aria-hidden="true"></span>
+		<svg class="flight-plane-svg" width="34" height="34" viewBox="0 0 24 24" style="transform: rotate(${heading}deg)" aria-hidden="true">
+			<path d="M12 2.5c.9 0 1.6 1.2 1.6 2.8v5.1l6.2 3.7c.4.2.6.5.6.9v1.2L13.6 14v4.4l1.9 1.4c.3.2.5.5.5.9v1.1L12 20.7l-4 1.1v-1.1c0-.4.2-.7.5-.9l1.9-1.4V14L3.6 16.2V15c0-.4.2-.7.6-.9l6.2-3.7V5.3c0-1.6.7-2.8 1.6-2.8z" fill="var(--flight-color)" stroke="var(--pop-border)" stroke-width="1.2" stroke-linejoin="round"/>
+		</svg>`;
+	return root;
+}
+
+/** Small airport dot + IATA/ICAO label for the flight map. */
+export function createFlightAirportMarker(code: string, color: string): HTMLDivElement {
+	const root = document.createElement('div');
+	root.className = 'flight-airport-wrap';
+	root.style.setProperty('--flight-color', color);
+	root.title = code;
+	root.setAttribute('aria-label', code);
+	root.innerHTML = `
+		<span class="flight-airport-code">${code.replace(/[<>&"']/g, '')}</span>
+		<span class="flight-airport-dot" aria-hidden="true"></span>`;
+	return root;
+}
+
 export type AccuracyCollection = {
 	type: 'FeatureCollection';
 	features: Array<{
