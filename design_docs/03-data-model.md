@@ -537,7 +537,7 @@ All queries are indexed lookups against a single-user dataset; the synchronous `
 
 ### 0018_storage_usage.sql (v0.2.9)
 
-- `media.thumb_size_bytes INTEGER CHECK (thumb_size_bytes IS NULL OR thumb_size_bytes >= 0)` — exact stored WebP thumbnail/poster length (voice = 0; legacy NULL filled lazily from disk).
+- `media.thumb_size_bytes INTEGER CHECK (thumb_size_bytes IS NULL OR thumb_size_bytes >= 0)` — exact stored WebP thumbnail/poster length (voice = 0; legacy NULL rows are backfilled once at boot by the `2027-01-01-media-thumb-sizes` data migration, with a lazy disk-read fallback kept as a safety net).
 - New singleton cache table `storage_usage (id INTEGER PRIMARY KEY CHECK (id = 1), total_bytes, uploads_bytes, spicy_bytes, cache_bytes, database_bytes, other_bytes, computed_at)`.
 
 ### 0019_chat_relay.sql (v0.2.11)
