@@ -82,6 +82,17 @@ function readChatNotifyKeyRaw(): Promise<string | undefined> {
 	});
 }
 
+/** Absolute same-origin URL for notification `navigate` / deep links (Safari 18.4+ opens it directly). */
+function absoluteSameOriginUrl(path: string | undefined, fallback: string): string {
+	try {
+		const base = self.location.origin;
+		const target = new URL(path || fallback, base + '/');
+		return target.origin === base ? target.href : new URL(fallback, base).href;
+	} catch {
+		return new URL(fallback, self.location.origin).href;
+	}
+}
+
 async function decryptChatPreview(key: CryptoKey, base64: string): Promise<string | null> {
 	try {
 		const data = base64ToBytesLocal(base64);
@@ -121,6 +132,7 @@ async function showChatNotification(hint: PushHint): Promise<void> {
 	if (lines.length === 0) lines.push('New message');
 
 	const tag = hint.tag || CHAT_NOTIFY_TAG;
+	const target = absoluteSameOriginUrl(hint.url, '/chat');
 	let existingBody = '';
 	try {
 		const existing = await self.registration.getNotifications({ tag });
@@ -135,7 +147,10 @@ async function showChatNotification(hint: PushHint): Promise<void> {
 		renotify: true,
 		icon: '/icons/icon-192.png',
 		badge: '/icons/badge-72.png',
-		data: { url: hint.url || '/chat', kind: 'chat' },
+		data: { url: target, kind: 'chat' },
+		// Safari 18.4+: open the Chat deep link directly on tap (works even when the WebKit
+		// notificationclick event is not delivered); other browsers ignore the unknown option.
+		navigate: target,
 		timestamp: Date.now()
 	} as NotificationOptions);
 	const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
@@ -287,9 +302,27 @@ self.addEventListener('message', (event) => {
 // ---------------------------------------------------------------------------
 
 self.addEventListener('push', (event) => {
+	const pushEvent = event as PushEvent & { notification?: Notification | null };
 	let hint: PushHint = { type: 'message', title: 'Annoy Me', body: 'Sent you something', url: '/' };
 	try {
-		if (event.data) hint = { ...hint, ...(event.data.json() as PushHint) };
+		if (event.data) {
+			// Classic push, or our combined payload on browsers without Declarative Web Push: the
+			// legacy fields (v/type/seq/title/body/tag/url/previews) are at the top level.
+			hint = { ...hint, ...(event.data.json() as PushHint) };
+		} else if (pushEvent.notification) {
+			// Mutable Declarative Web Push (Safari 18.4+): event.data is null and the proposed
+			// declarative notification is in event.notification. Its `data` carries the legacy hint
+			// (for Chat: type:'chat' + encrypted preview lines), which we use to show the real
+			// replacement notification; if this handler fails the proposed notification still shows.
+			const proposed = pushEvent.notification;
+			const data =
+				proposed.data && typeof proposed.data === 'object'
+					? (proposed.data as Partial<PushHint>)
+					: {};
+			hint = { ...hint, ...data };
+			if (!hint.title) hint.title = proposed.title || hint.title;
+			if (!hint.body) hint.body = proposed.body || undefined;
+		}
 	} catch {
 		// keep defaults
 	}
@@ -334,6 +367,9 @@ self.addEventListener('push', (event) => {
 					seq,
 					kind: isLocationRequest ? 'location_request' : isSpicy ? 'spicy' : 'message'
 				},
+				// Safari 18.4+ opens this deep link directly on tap (even when the WebKit
+				// notificationclick event is not delivered); other browsers ignore it.
+				navigate: absoluteSameOriginUrl(targetUrl, '/'),
 				timestamp: Date.now()
 			} as NotificationOptions);
 			const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
@@ -388,7 +424,10 @@ self.addEventListener('pushsubscriptionchange', (event) => {
 	event.waitUntil(
 		(async () => {
 			try {
-				const change = event as unknown as { newSubscription?: PushSubscription | null };
+				const change = event as unknown as {
+					newSubscription?: PushSubscription | null;
+					oldSubscription?: PushSubscription | null;
+				};
 				let subscription = change.newSubscription ?? null;
 				if (!subscription && __VAPID_PUBLIC_KEY__) {
 					subscription = await self.registration.pushManager.subscribe({
@@ -399,14 +438,27 @@ self.addEventListener('pushsubscriptionchange', (event) => {
 				if (!subscription) return;
 				const json = subscription.toJSON();
 				if (!json.endpoint || !json.keys) return;
-				await fetch('/api/v1/push/subscriptions', {
+				const posted = await fetch('/api/v1/push/subscriptions', {
 					method: 'POST',
 					credentials: 'same-origin',
 					headers: { 'content-type': 'application/json' },
 					body: JSON.stringify({ endpoint: json.endpoint, keys: json.keys })
 				});
+				if (!posted.ok) return;
+				// Best effort: drop the rotated-out endpoint so stale rows don't linger. (Not fired
+				// on iOS — WebKit doesn't implement pushsubscriptionchange; the page's foreground
+				// resync covers that case.)
+				const oldEndpoint = change.oldSubscription?.endpoint;
+				if (oldEndpoint && oldEndpoint !== json.endpoint) {
+					await fetch('/api/v1/push/subscriptions', {
+						method: 'DELETE',
+						credentials: 'same-origin',
+						headers: { 'content-type': 'application/json' },
+						body: JSON.stringify({ endpoint: oldEndpoint })
+					}).catch(() => {});
+				}
 			} catch {
-				// The page re-syncs the subscription on every launch.
+				// The page re-syncs the subscription on every launch / foregrounding.
 			}
 		})()
 	);

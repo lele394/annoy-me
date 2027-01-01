@@ -85,16 +85,47 @@ async function ensureSubscription(
 	return subscription;
 }
 
-async function postSubscription(subscription: PushSubscription): Promise<void> {
+interface PushSubscriptionPostResult {
+	id: string;
+	reactivated: boolean;
+	previousDisabledReason: string | null;
+}
+
+async function postSubscription(subscription: PushSubscription): Promise<PushSubscriptionPostResult> {
 	const json = subscription.toJSON();
 	const endpoint = json.endpoint;
 	const keys = json.keys;
 	if (!endpoint || !keys?.p256dh || !keys?.auth) throw new Error('Incomplete push subscription');
-	await api.post('/api/v1/push/subscriptions', {
+	const result = await api.post<PushSubscriptionPostResult>('/api/v1/push/subscriptions', {
 		endpoint,
 		keys: { p256dh: keys.p256dh, auth: keys.auth }
 	});
 	await kvSet('pushEndpoint', endpoint);
+	return result;
+}
+
+/**
+ * Register the browser's current subscription, self-healing a dead endpoint: if the server says
+ * this endpoint had been disabled with `gone` (the push service rejected it, e.g. Apple 410) the
+ * browser can still hand out the same stale subscription — unsubscribe and ask for a fresh one
+ * once, then register that. Also used by enablePush/syncPush.
+ */
+async function registerSubscription(
+	registration: ServiceWorkerRegistration,
+	vapidKey: string
+): Promise<PushSubscriptionPostResult> {
+	let subscription = await ensureSubscription(registration, vapidKey);
+	let result = await postSubscription(subscription);
+	if (result.previousDisabledReason === 'gone') {
+		try {
+			await subscription.unsubscribe();
+		} catch {
+			// ignore — a fresh subscribe() below still gets a new endpoint if the browser can
+		}
+		subscription = await ensureSubscription(registration, vapidKey);
+		result = await postSubscription(subscription);
+	}
+	return result;
 }
 
 export async function permissionState(): Promise<NotificationPermission | 'unsupported'> {
@@ -174,12 +205,7 @@ export async function enablePush(
 			'notification permission prompt timed out'
 		);
 		if (permission !== 'granted') return permission;
-		const subscription = await withTimeout(
-			ensureSubscription(registration, vapidKey),
-			20_000,
-			'push subscription timed out'
-		);
-		await postSubscription(subscription);
+		await withTimeout(registerSubscription(registration, vapidKey), 30_000, 'push subscription timed out');
 		return 'granted';
 	} catch (err) {
 		console.warn('enablePush failed', err);
@@ -187,18 +213,34 @@ export async function enablePush(
 	}
 }
 
-/** Silent re-registration on every launch; heals key rotation and missed change events. */
-export async function syncPush(vapidKey: string): Promise<boolean> {
+let lastPushSyncAt = 0;
+let pushSyncInFlight: Promise<boolean> | null = null;
+
+/**
+ * Silent re-registration; heals key rotation, iOS silently dropping the subscription (WebKit
+ * doesn't support pushsubscriptionchange) and server-side disabled rows. Without `minIntervalMs`
+ * it runs immediately (boot/reconnect); with it, foreground/timer calls are throttled.
+ */
+export async function syncPush(
+	vapidKey: string,
+	options: { minIntervalMs?: number } = {}
+): Promise<boolean> {
 	if (!pushSupported() || Notification.permission !== 'granted') return false;
-	try {
+	const minInterval = options.minIntervalMs ?? 0;
+	if (minInterval > 0 && Date.now() - lastPushSyncAt < minInterval) return true;
+	if (pushSyncInFlight) return pushSyncInFlight;
+	pushSyncInFlight = (async () => {
 		const registration = await readyRegistration();
 		if (!registration) return false;
-		const subscription = await ensureSubscription(registration, vapidKey);
-		await postSubscription(subscription);
+		await registerSubscription(registration, vapidKey);
 		return true;
-	} catch {
-		return false;
-	}
+	})()
+		.catch(() => false)
+		.finally(() => {
+			lastPushSyncAt = Date.now();
+			pushSyncInFlight = null;
+		});
+	return pushSyncInFlight;
 }
 
 export async function disablePush(): Promise<void> {

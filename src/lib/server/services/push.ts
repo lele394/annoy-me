@@ -145,7 +145,7 @@ export function upsertSubscription(
 		platform?: Platform;
 		userAgent: string | null;
 	}
-): { id: string } {
+): { id: string; reactivated: boolean; previousDisabledReason: string | null } {
 	if (!isAllowedPushEndpoint(input.endpoint)) {
 		throw new ApiError(
 			400,
@@ -155,8 +155,10 @@ export function upsertSubscription(
 	}
 	const now = Date.now();
 	const existing = db()
-		.prepare('SELECT id FROM push_subscriptions WHERE endpoint = ?')
-		.get(input.endpoint) as { id: string } | undefined;
+		.prepare('SELECT id, disabled_at, disabled_reason FROM push_subscriptions WHERE endpoint = ?')
+		.get(input.endpoint) as
+		| { id: string; disabled_at: number | null; disabled_reason: string | null }
+		| undefined;
 	if (!existing) {
 		const count = db()
 			.prepare('SELECT COUNT(*) AS n FROM push_subscriptions WHERE user_id = ?')
@@ -200,7 +202,11 @@ export function upsertSubscription(
 	if (input.platform && input.platform !== auth.device.platform) {
 		db().prepare('UPDATE devices SET platform = ? WHERE id = ?').run(input.platform, auth.device.id);
 	}
-	return { id };
+	// Tell the client when this endpoint had been disabled server-side (e.g. the push service
+	// returned 410 Gone): the browser may still hand out that dead endpoint, so the client asks
+	// the browser for a brand-new subscription instead of re-registering the same dead one.
+	const previousDisabledReason = existing?.disabled_at != null ? existing.disabled_reason : null;
+	return { id, reactivated: previousDisabledReason !== null, previousDisabledReason };
 }
 
 export function removeSubscription(auth: AuthContext, endpoint: string): void {
@@ -382,6 +388,106 @@ export const PUSH_TTL_SECONDS = 86_400;
  * notification with the newest one instead of delivering a stale backlog one by one.
  */
 export const CHAT_PUSH_TOPIC = 'chat';
+/** Declarative Web Push magic version (Safari 18.4+ / iOS 18.4+). */
+export const DECLARATIVE_WEB_PUSH_VERSION = 8030;
+
+export interface DeclarativePushNotification {
+	title: string;
+	body: string;
+	navigate: string;
+	tag: string;
+	data: Record<string, unknown>;
+	mutable?: boolean;
+}
+
+/** Resolve a hint path against the public origin; never emits a cross-origin navigate URL. */
+export function absolutePushUrl(origin: string, path: string | undefined, fallback = '/'): string {
+	try {
+		const base = new URL(origin);
+		const target = new URL(path || fallback, base.origin + '/');
+		return target.origin === base.origin ? target.href : new URL(fallback, base.origin).href;
+	} catch {
+		return path || fallback;
+	}
+}
+
+/**
+ * Declarative Web Push notification for the same hint. Safari 18.4+ / iOS 18.4+ displays an
+ * immutable declarative message natively without starting the service worker (and without the
+ * silent-push penalty); Chat pushes are `mutable` so the service worker can decrypt the preview
+ * line and show it as a replacement, with the generic body as a fallback if the worker can't run.
+ */
+export function buildDeclarativeNotification(hint: PushHint, origin: string): DeclarativePushNotification {
+	const type = hint.type ?? 'message';
+	const seq =
+		typeof hint.seq === 'number' && Number.isInteger(hint.seq) && hint.seq > 0 ? hint.seq : undefined;
+	if (type === 'chat') {
+		const url = hint.url || '/chat';
+		const title = hint.title || 'Chat';
+		const tag = hint.tag || CHAT_NOTIFY_TAG;
+		return {
+			title,
+			body: 'New message',
+			navigate: absolutePushUrl(origin, url, '/chat'),
+			tag,
+			data: { ...hint, type: 'chat', title, url, tag },
+			mutable: true
+		};
+	}
+	if (type === 'spicy') {
+		const url = hint.url || '/spicy';
+		return {
+			title: hint.title || 'Spicy',
+			body: hint.body || SPICY_PUSH_BODY,
+			navigate: absolutePushUrl(origin, url, '/spicy'),
+			tag: hint.tag || 'spicy',
+			data: { url, kind: 'spicy' }
+		};
+	}
+	if (type === 'location_request') {
+		const url = hint.url || '/';
+		return {
+			title: hint.title || 'Location request',
+			body: hint.body || 'has requested a location update',
+			navigate: absolutePushUrl(origin, url, '/'),
+			tag: hint.tag || 'location-request',
+			data: { url, kind: 'location_request' }
+		};
+	}
+	if (type === 'test') {
+		return {
+			title: 'Annoy Me',
+			body: 'Test notification — it works! 🔔',
+			navigate: absolutePushUrl(origin, '/', '/'),
+			tag: hint.tag || 'annoy',
+			data: { url: '/', kind: 'message' }
+		};
+	}
+	const url = hint.url || (seq ? `/?m=${seq}` : '/');
+	return {
+		title: hint.title || 'Annoy Me',
+		body: hint.body || 'Sent you something',
+		navigate: absolutePushUrl(origin, url, '/'),
+		tag: hint.tag || (seq ? `msg-${seq}` : 'annoy'),
+		data: { url, ...(seq ? { seq } : {}), kind: 'message' }
+	};
+}
+
+/**
+ * Complete Web Push payload: the legacy hint fields at the top level (Chrome/Firefox/older Safari
+ * keep using `hint.type` exactly as before) plus the Declarative Web Push envelope Safari 18.4+
+ * recognises (`web_push: 8030` + `notification`). Unknown top-level keys are ignored by the
+ * declarative parser, so one payload works on every browser.
+ */
+export function buildPushPayload(hint: PushHint, origin: string): Record<string, unknown> {
+	const notification = buildDeclarativeNotification(hint, origin);
+	return {
+		...hint,
+		web_push: DECLARATIVE_WEB_PUSH_VERSION,
+		...(notification.mutable ? { mutable: true } : {}),
+		notification
+	};
+}
 
 async function sendWebPush(sub: SubscriptionRow, hint: PushHint): Promise<void> {
 	// Defence in depth: even if a legacy/tampered row contains a foreign URL, never make an
@@ -393,7 +499,7 @@ async function sendWebPush(sub: SubscriptionRow, hint: PushHint): Promise<void> 
 	try {
 		await sendNotification(
 			{ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-			JSON.stringify(hint),
+			JSON.stringify(buildPushPayload(hint, config.origin)),
 			{
 				TTL: PUSH_TTL_SECONDS,
 				urgency: 'high',
@@ -407,8 +513,14 @@ async function sendWebPush(sub: SubscriptionRow, hint: PushHint): Promise<void> 
 	}
 }
 
-const BACKOFF_MS = [30_000, 120_000, 600_000];
-const MAX_ATTEMPTS = 4;
+/**
+ * Backoff for transient push-service failures (5xx / timeout / network / 429). The last delay
+ * repeats while the job is still inside the 24 h push TTL window, so a push-service outage or a
+ * flaky server uplink no longer drops the notification after ~12 minutes.
+ */
+const BACKOFF_MS = [30_000, 120_000, 600_000, 1_800_000, 3_600_000, 6 * 60 * 60 * 1000];
+/** Stop retrying transient failures once the push service itself would have expired the hint. */
+const JOB_RETRY_WINDOW_MS = PUSH_TTL_SECONDS * 1000;
 const MAX_FAILURES_BEFORE_DISABLE = 10;
 
 interface DueJobRow {
@@ -416,6 +528,7 @@ interface DueJobRow {
 	message_seq: number | null;
 	subscription_id: string;
 	attempts: number;
+	created_at: number;
 	hint_json: string | null;
 	kind: MessageKind | null;
 	body: string | null;
@@ -535,18 +648,43 @@ async function processPushJob(job: DueJobRow): Promise<void> {
 				return;
 			}
 			const attempts = job.attempts + 1;
-			if (attempts >= MAX_ATTEMPTS) {
+			if (code === 'bad_request') {
+				// Malformed subscription/request (e.g. invalid keys): retrying won't help.
 				database
 					.prepare('UPDATE push_jobs SET status = ?, attempts = ?, last_error = ? WHERE id = ?')
 					.run('failed', attempts, code, job.job_id);
-			} else {
+				database
+					.prepare(
+						'UPDATE push_subscriptions SET failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?'
+					)
+					.run(done, job.subscription_id);
+				if (job.failure_count + 1 >= MAX_FAILURES_BEFORE_DISABLE) {
+					database
+						.prepare(
+							"UPDATE push_subscriptions SET disabled_at = ?, disabled_reason = 'too_many_failures' WHERE id = ?"
+						)
+						.run(done, job.subscription_id);
+				}
+				return;
+			}
+			// Transient push-service/network failure (5xx, timeout, network, 429): keep the job
+			// pending and retry with exponential backoff, without marking the subscription unhealthy
+			// or disabled — a temporary outage must not kill notifications until the app reopens.
+			const expired = done >= job.created_at + JOB_RETRY_WINDOW_MS;
+			if (!expired) {
 				const delay = BACKOFF_MS[Math.min(attempts - 1, BACKOFF_MS.length - 1)];
 				database
 					.prepare(
 						"UPDATE push_jobs SET attempts = ?, next_attempt_at = ?, last_error = ? WHERE id = ?"
 					)
 					.run(attempts, done + delay, code, job.job_id);
+				return;
 			}
+			// Still failing after the full 24 h window: give up on this job and count it against
+			// the subscription (10 such expired jobs disable it with 'too_many_failures').
+			database
+				.prepare('UPDATE push_jobs SET status = ?, attempts = ?, last_error = ? WHERE id = ?')
+				.run('failed', attempts, code, job.job_id);
 			database
 				.prepare(
 					'UPDATE push_subscriptions SET failure_count = failure_count + 1, last_failure_at = ? WHERE id = ?'
@@ -573,7 +711,7 @@ async function runPushJobsBatch(now: number): Promise<number> {
 	if (!config.pushEnabled) return 0;
 	const due = db()
 		.prepare(
-			`SELECT j.id AS job_id, j.message_seq, j.subscription_id, j.attempts, j.hint_json,
+			`SELECT j.id AS job_id, j.message_seq, j.subscription_id, j.attempts, j.created_at, j.hint_json,
 			        m.kind, m.body, m.preview, md.mime AS media_mime, u.display_name AS sender_name,
 			        s.user_id AS recipient_user_id, s.endpoint, s.p256dh, s.auth, s.failure_count
 			 FROM push_jobs j

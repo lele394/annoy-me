@@ -42,6 +42,17 @@
 		liveStop = null;
 	}
 
+	/**
+	 * Re-register this device's Web Push subscription when the app comes back to the foreground
+	 * (throttled). iOS silently removes subscriptions without firing pushsubscriptionchange; this
+	 * heals a missing/rotated/disabled subscription without needing a full relaunch.
+	 */
+	function syncPushIfEnabled(): void {
+		const config = session.me?.config;
+		if (!config || online.offline || !config.pushEnabled || !config.vapidPublicKey) return;
+		void syncPush(config.vapidPublicKey, { minIntervalMs: 30_000 });
+	}
+
 	// ---- Spicy auto-lock: a grace period instead of locking the instant the app is hidden (the
 	// camera picker leaves the app briefly!) or you hop to another tab. Chat is NOT auto-locked:
 	// it uses its own stored key and stays unlocked until manually locked or the vault key rotates.
@@ -200,12 +211,18 @@
 				startAwayTimer();
 				return;
 			}
+			// Returning to the app is the main chance to heal a push subscription iOS removed while
+			// the app was closed/backgrounded (no pushsubscriptionchange on iOS).
+			syncPushIfEnabled();
 			if (isSpicyPath(page.url.pathname)) {
 				if (awayExpired()) spicy.lock();
 				clearAwayTimer();
 			} else {
 				startAwayTimer();
 			}
+		};
+		const handlePushResume = () => {
+			if (document.visibilityState === 'visible') syncPushIfEnabled();
 		};
 		// Closing or reloading the app always locks right away (memory is going away anyway).
 		const handlePageHide = () => {
@@ -214,6 +231,8 @@
 		};
 		document.addEventListener('visibilitychange', handleVisibility);
 		window.addEventListener('pagehide', handlePageHide);
+		window.addEventListener('pageshow', handlePushResume);
+		window.addEventListener('online', handlePushResume);
 		window.addEventListener('am:reconnected', handleReconnected);
 		window.addEventListener('am:unauthorized', handleUnauthorized);
 		navigator.serviceWorker?.addEventListener('message', handleServiceWorkerMessage);
@@ -224,13 +243,19 @@
 		const buildPoller = createVisiblePoller(() => void checkServerBuild(), 60_000);
 		void checkServerBuild();
 		buildPoller.start();
+		// Safety-net push resync while the app stays open on screen (foreground resume handles most).
+		const pushPoller = createVisiblePoller(() => syncPushIfEnabled(), 15 * 60_000);
+		pushPoller.start();
 		return () => {
 			stopChatUnread();
 			stopLiveEvents();
 			buildPoller.stop();
+			pushPoller.stop();
 			clearAwayTimer();
 			document.removeEventListener('visibilitychange', handleVisibility);
 			window.removeEventListener('pagehide', handlePageHide);
+			window.removeEventListener('pageshow', handlePushResume);
+			window.removeEventListener('online', handlePushResume);
 			window.removeEventListener('am:reconnected', handleReconnected);
 			window.removeEventListener('am:unauthorized', handleUnauthorized);
 			navigator.serviceWorker?.removeEventListener('message', handleServiceWorkerMessage);
