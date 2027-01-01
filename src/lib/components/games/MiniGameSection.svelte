@@ -338,6 +338,18 @@
 		try {
 			const res = await gameStore.move(game.id, move);
 			if (res.game && (!sheetGame || sheetGame.id === res.game.id)) sheetGame = res.game;
+			// Drop a Chat move notice ("A played B2", "A fired at D4 — hit!", "A placed their fleet").
+			// Only the public last-move description travels; the board stays server-redacted per viewer.
+			const lastMove = res.game?.last_move;
+			if (res.game && lastMove) {
+				void queueGameChatNotice({
+					sender: myRole,
+					action: 'move',
+					gameType: res.game.gameId,
+					moveKind: lastMove.kind,
+					moveSummary: lastMove.description
+				});
+			}
 		} catch (err) {
 			actionError = errorMessage(err, 'Couldn’t make that move.');
 			void refresh();

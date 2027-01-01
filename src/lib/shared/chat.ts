@@ -3,7 +3,7 @@
 
 import { LIMITS, MESSAGE_KINDS } from './constants.ts';
 import { getGameModule } from './games/index.ts';
-import { GAME_IDS, type GameId } from './games/types.ts';
+import { GAME_IDS, type GameId, type GameLastMoveKind } from './games/types.ts';
 import { isVideoMime } from './media.ts';
 import type {
 	Likes,
@@ -73,32 +73,54 @@ export interface ChatReplyRef {
 }
 
 /**
- * Link card carried by a Chat message created for a mini-game event (new game challenge or switch
- * vote offer). It deliberately contains ONLY the action and game titles — never board cells,
- * fleets, hidden state or a game snapshot. Opening it goes through the server, which redacts each
- * viewer's snapshot separately (Battleship fleets stay private), so the other person can never see
- * the sender's board from Chat.
+ * Link card carried by a Chat message created for a mini-game event (new game challenge, switch
+ * vote offer, or a played move). It deliberately contains ONLY the action, game titles and — for
+ * moves — the public last-move description: never board cells, fleets, shots, hidden state or a
+ * game snapshot. Opening it goes through the server, which redacts each viewer's snapshot
+ * separately (Battleship fleets stay private), so the other person can never see the sender's board
+ * from Chat.
  */
-export type ChatGameLinkAction = 'challenge' | 'vote';
+export type ChatGameLinkAction = 'challenge' | 'vote' | 'move';
 
 export interface ChatGameLink {
 	action: ChatGameLinkAction;
-	/** Game that started (challenge) or the game currently running (vote). */
+	/** Game that started (challenge), is running (vote) or was played in (move). */
 	gameType: GameId;
 	gameTitle: string;
 	/** Vote only: the game being proposed. */
 	targetGameType?: GameId;
 	targetTitle?: string;
+	/** Move only: public kind of the move (controls the viewer-aware wording). */
+	moveKind?: GameLastMoveKind;
+	/** Move only: public last-move description (e.g. "B2", "Fleet ready", "D4 — hit!"). */
+	moveSummary?: string;
 }
 
-/** Build the chat link card + fallback text for a game challenge or vote offer. */
+/** Build the chat link card + fallback text for a game challenge, vote offer or played move. */
 export function buildChatGameLink(input: {
 	action: ChatGameLinkAction;
 	gameType: GameId;
 	targetGameType?: GameId;
+	moveKind?: GameLastMoveKind;
+	moveSummary?: string;
 }): { game: ChatGameLink; text: string } | null {
 	const module = getGameModule(input.gameType);
 	if (!module) return null;
+	if (input.action === 'move') {
+		if (!isGameLastMoveKind(input.moveKind)) return null;
+		const summary = clipChatGameMoveSummary(input.moveSummary);
+		if (!summary) return null;
+		return {
+			game: {
+				action: 'move',
+				gameType: module.id,
+				gameTitle: module.title,
+				moveKind: input.moveKind,
+				moveSummary: summary
+			},
+			text: `🎮 ${module.title} · ${summary}`
+		};
+	}
 	if (input.action === 'challenge') {
 		return {
 			game: { action: 'challenge', gameType: module.id, gameTitle: module.title },
@@ -123,15 +145,34 @@ export function buildChatGameLink(input: {
 }
 
 const CHAT_GAME_TITLE_MAX = 80;
+const CHAT_GAME_MOVE_MAX = 80;
 
 function isChatGameId(value: unknown): value is GameId {
 	return typeof value === 'string' && (GAME_IDS as readonly string[]).includes(value);
 }
 
+function isGameLastMoveKind(value: unknown): value is GameLastMoveKind {
+	return (
+		value === 'place' ||
+		value === 'move' ||
+		value === 'jump' ||
+		value === 'shot' ||
+		value === 'claim'
+	);
+}
+
+function clipChatGameMoveSummary(value: string | undefined): string | null {
+	const summary = value?.replace(/\s+/g, ' ').trim() ?? '';
+	if (!summary) return null;
+	return summary.length > CHAT_GAME_MOVE_MAX
+		? `${summary.slice(0, CHAT_GAME_MOVE_MAX - 1).trimEnd()}…`
+		: summary;
+}
+
 /** Strictly validate the optional game-link card of a Chat message. */
 export function parseChatGameLink(raw: unknown): ChatGameLink | null {
 	if (!isRecord(raw)) return null;
-	if (raw.action !== 'challenge' && raw.action !== 'vote') return null;
+	if (raw.action !== 'challenge' && raw.action !== 'vote' && raw.action !== 'move') return null;
 	if (!isChatGameId(raw.gameType)) return null;
 	if (
 		typeof raw.gameTitle !== 'string' ||
@@ -149,6 +190,9 @@ export function parseChatGameLink(raw: unknown): ChatGameLink | null {
 		) {
 			return null;
 		}
+		// Vote links never carry move details.
+		if (raw.moveKind !== undefined && raw.moveKind !== null) return null;
+		if (raw.moveSummary !== undefined && raw.moveSummary !== null) return null;
 		return {
 			action: 'vote',
 			gameType: raw.gameType,
@@ -157,9 +201,30 @@ export function parseChatGameLink(raw: unknown): ChatGameLink | null {
 			targetTitle: raw.targetTitle
 		};
 	}
-	// Challenge links never carry a target game.
+	if (raw.action === 'move') {
+		if (raw.targetGameType !== undefined && raw.targetGameType !== null) return null;
+		if (raw.targetTitle !== undefined && raw.targetTitle !== null) return null;
+		if (!isGameLastMoveKind(raw.moveKind)) return null;
+		if (
+			typeof raw.moveSummary !== 'string' ||
+			raw.moveSummary.trim().length === 0 ||
+			raw.moveSummary.length > CHAT_GAME_MOVE_MAX
+		) {
+			return null;
+		}
+		return {
+			action: 'move',
+			gameType: raw.gameType,
+			gameTitle: raw.gameTitle,
+			moveKind: raw.moveKind,
+			moveSummary: raw.moveSummary
+		};
+	}
+	// Challenge links never carry a target game or move details.
 	if (raw.targetGameType !== undefined && raw.targetGameType !== null) return null;
 	if (raw.targetTitle !== undefined && raw.targetTitle !== null) return null;
+	if (raw.moveKind !== undefined && raw.moveKind !== null) return null;
+	if (raw.moveSummary !== undefined && raw.moveSummary !== null) return null;
 	return { action: 'challenge', gameType: raw.gameType, gameTitle: raw.gameTitle };
 }
 

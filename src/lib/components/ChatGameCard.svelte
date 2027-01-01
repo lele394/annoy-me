@@ -1,7 +1,8 @@
 <script lang="ts">
-	// Link card inside a Chat bubble for a mini-game challenge or switch-vote notice. It stores no
-	// board state: the wording is viewer-aware (sender vs recipient) and opening it goes through
-	// Home + the server-redacted game snapshot, so each person only ever sees their own board.
+	// Link card inside a Chat bubble for a mini-game challenge, switch-vote or played-move notice.
+	// It stores no board state: the wording is viewer-aware (sender vs recipient) and opening it
+	// goes through Home + the server-redacted game snapshot, so each person only ever sees their own
+	// board.
 	import { getGameModule } from '#lib/shared/games/index.ts';
 	import type { ChatGameLink } from '#lib/shared/chat.ts';
 	import type { Role } from '#lib/shared/types.ts';
@@ -34,19 +35,32 @@
 				? `You challenged ${otherName} to ${game.gameTitle}`
 				: `${otherName} has challenged you to a game of ${game.gameTitle}`;
 		}
+		if (game.action === 'move') {
+			const summary = game.moveSummary ?? '';
+			if (game.moveKind === 'claim') {
+				return mine ? 'You placed your fleet' : `${otherName} placed their fleet`;
+			}
+			if (game.moveKind === 'shot') {
+				return mine ? `You fired at ${summary}` : `${otherName} fired at ${summary}`;
+			}
+			if (game.moveKind === 'jump') {
+				return mine ? `You jumped ${summary}` : `${otherName} jumped ${summary}`;
+			}
+			return mine ? `You played ${summary}` : `${otherName} played ${summary}`;
+		}
 		const target = game.targetTitle ?? 'a new game';
 		return mine
 			? `You offered to switch game to ${target}`
 			: `${otherName} has offered to switch game to ${target}`;
 	});
-	let subtitle = $derived(
-		game.action === 'challenge'
-			? 'Tap to open the game'
-			: mine
-				? 'Tap to open the game and see the vote'
-				: 'Tap to open the game and answer the vote'
-	);
-	let actionLabel = $derived(game.action === 'challenge' ? 'Open game' : 'Open vote');
+	let subtitle = $derived.by(() => {
+		if (game.action === 'move') return `${game.gameTitle} · Tap to open the game`;
+		if (game.action === 'challenge') return 'Tap to open the game';
+		return mine
+			? 'Tap to open the game and see the vote'
+			: 'Tap to open the game and answer the vote';
+	});
+	let actionLabel = $derived(game.action === 'vote' ? 'Open vote' : 'Open game');
 </script>
 
 <button
