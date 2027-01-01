@@ -43,11 +43,12 @@ Who gets a job is decided by **recipient = the other user** (`sender_id === usr_
 
 1. Client subscribes with `pushManager.subscribe({ userVisibleOnly: true, applicationServerKey })` → gets `endpoint` + `keys.p256dh` + `keys.auth`.
 2. `POST /api/v1/push/subscriptions` upserts by `endpoint` (reassigns to the current device, clears `disabled_at`/`failure_count`).
-3. Client re-POSTs on every launch and on `visibilitychange → visible` (cheap upsert; heals key rotation or missed `pushsubscriptionchange`).
-4. On `pushsubscriptionchange` the service worker re-subscribes and POSTs the new endpoint (best effort; not reliable on Safari).
+3. Client re-POSTs on every launch, on reconnect and whenever the app returns to the foreground (`visibilitychange → visible`, `pageshow`, `online`, throttled 30 s) plus a 15-minute visible safety poll (`syncPush`; cheap upsert that heals key rotation, missed events and server-side disabled rows without a relaunch).
+4. On `pushsubscriptionchange` the service worker re-subscribes, POSTs the new endpoint and best-effort DELETEs the rotated-out one. **iOS WebKit does not implement `pushsubscriptionchange`** — there the foreground/boot resync (step 3) is the only healer for a subscription removed by the OS/browser.
 5. On logout/unsubscribe: `DELETE /api/v1/push/subscriptions { endpoint }`.
-6. Server disables a subscription (`disabled_at`, `disabled_reason`) when the push service answers `404`/`410` (`gone`), or after 10 consecutive failed jobs (`too_many_failures`). The row stays for the device screen; the client can re-enable by re-registering the same or a new endpoint.
+6. Server disables a subscription (`disabled_at`, `disabled_reason`) when the push service answers `404`/`410` (`gone`), after 10 immediate `bad_request` failures (`too_many_failures`), or after 10 jobs that stayed transiently failing for the full 24 h window (`too_many_failures`). Transient push-service failures (5xx/timeouts/network/429) keep the job pending and do **not** mark the subscription unhealthy or disabled while retrying (v0.3.13). The row stays for the device screen; the client can re-enable by re-registering the same or a new endpoint.
 7. A device may hold several subscriptions (e.g., reinstalled PWA, multiple browser profiles); each non-disabled subscription gets its own job.
+8. `POST /push/subscriptions` returns `{ id, reactivated, previousDisabledReason }`. If the browser still hands back an endpoint the server had disabled with `gone`, the client unsubscribes it and requests a fresh browser subscription once (`registerSubscription()` in `client/push.ts`) instead of endlessly re-registering a dead endpoint.
 
 ### 2.3 Hint payload (≤ 4 KB, encrypted end-to-end by Web Push)
 
@@ -82,7 +83,9 @@ JSON payload:
 }
 ```
 
-Test payload: `{ "v": 1, "type": "test" }`.
+**Declarative Web Push envelope (v0.3.13):** every push payload is the legacy hint object above **plus** `web_push: 8030` and a `notification` object for Safari 18.4+ / iOS 18.4+ (`{ title, body, navigate: "<absolute same-origin URL>", tag, data }`; Chat adds `mutable: true` both top-level and inside `notification`, a generic `body: "New message"` and the full legacy hint in `notification.data` so the service worker can decrypt the preview and replace the proposed notification). Safari 18.4+ displays immutable declarative messages natively without starting the service worker (so it is not counted as a silent push and works even if the worker cannot run when the app is closed); Chat falls back to the generic proposed notification if the worker cannot run. Chrome/Firefox/older Safari ignore the declarative keys and handle the top-level legacy fields in the service worker exactly as before. Unknown top-level keys are ignored by the declarative parser. `navigate` is always resolved against `ORIGIN` and never cross-origin.
+
+Test payload: `{ "v": 1, "type": "test" }` + declarative envelope (`title: "Annoy Me"`, `body: "Test notification — it works! 🔔"`, `navigate: "<origin>/"`).
 
 Location-request payload (sent by `POST /telemetry/request` when someone taps **Request update!** on the Live map; goes to the **other person's** enabled subscriptions only, synchronously — not queued, not stored as a message):
 ```json
@@ -127,14 +130,14 @@ await webpush.sendNotification(
   2. For each: load subscription; if disabled → `cancelled`. Send via provider.
   3. On success → `status='sent', sent_at=now`; subscription `last_success_at=now, failure_count=0`.
   4. On `404`/`410` → job `failed` (`last_error='gone'`); subscription `disabled_at=now, disabled_reason='gone'`; future pending jobs for it become `cancelled` on next tick.
-  5. On `429`/`5xx`/timeout/network error → `attempts += 1`; if `attempts >= 4` → job `failed` (`last_error` code); else `next_attempt_at = now + backoff` with backoff **30 s, 2 min, 10 min** (three retries after the first attempt); subscription `failure_count += 1, last_failure_at=now`; if `failure_count >= 10` disable it with `too_many_failures`.
-  6. On `401`/`403` from the push service → treat as configuration problem: job `failed` (`last_error='unauthorized'`), do **not** disable the subscription, surface a banner in Settings ("Push credentials rejected — check VAPID keys").
+  5. On `429`/`5xx`/timeout/network error (transient, v0.3.13) → `attempts += 1`; the job stays **pending** with `next_attempt_at = now + backoff`, backoff **30 s, 2 min, 10 min, 30 min, 1 h, 6 h** (the 6 h step repeats) until it is older than the 24 h push TTL window (`created_at + 86_400_000 <= now`), only then does it become `failed` (`last_error` code). While retrying, the subscription is **not** counted unhealthy or disabled (`failure_count`/`disabled_at` untouched) — a push-service or uplink outage must not silence notifications until the app reopens. When a job finally expires, `failure_count += 1, last_failure_at = now`; 10 expired jobs disable the subscription with `too_many_failures`.
+  6. On `401`/`403` from the push service → treat as configuration problem: job `failed` (`last_error='unauthorized'`), do **not** disable the subscription, surface a banner in Settings ("Push credentials rejected — check VAPID keys"). On `400`/other `4xx` (`bad_request`, e.g. malformed subscription keys) → job `failed` immediately (no retry), `failure_count += 1`; 10 of those disable with `too_many_failures`.
 - Job states are exposed in `GET /devices` only as aggregate (`pushHealthy`, `pushLastError`), keeping the API small.
 - Test notifications bypass the queue: `POST /push/test` sends `{type:"test"}` synchronously to the caller's subscriptions with a 10 s timeout and returns `{sent, failed, errors}`.
 
 ### 2.6 Service worker handling
 
-See [05 §4](./05-pwa-client.md#42-events) for the handler shapes: `push` → `showNotification` with `{ body, tag, icon, badge, data:{url, seq, kind}, timestamp }` + `postMessage('push-received')` to open windows (or `{ type: 'location-request' }` for a location request); `notificationclick` → focus existing window and post `open-message` (or `location-request`) or `openWindow('/?m=<seq>')` / `openWindow('/')` (the worker's own fallbacks are `/?m=<seq>` / `/`; legacy `/inbox?m=` links still redirect to Home).
+See [05 §4](./05-pwa-client.md#42-events) for the handler shapes: `push` → `showNotification` with `{ body, tag, icon, badge, data:{url, seq, kind}, navigate, timestamp }` + `postMessage('push-received')` to open windows (or `{ type: 'location-request' }` for a location request); `notificationclick` → focus existing window and post `open-message` (or `location-request`) or `openWindow('/?m=<seq>')` / `openWindow('/')` (the worker's own fallbacks are `/?m=<seq>` / `/`; legacy `/inbox?m=` links still redirect to Home). The `push` handler accepts both payload shapes: classic/legacy JSON in `event.data` (all non-Apple browsers and Safari < 18.4) and a **mutable Declarative Web Push** event on Safari 18.4+ (`event.data === null`, proposed `Notification` in `event.notification`, legacy hint in `notification.data` — Chat decrypts its preview line and calls `showNotification` to replace the generic "New message" fallback). Every `showNotification` also passes Safari's `navigate` (absolute same-origin deep link) so tapping opens the target even when WebKit doesn't deliver `notificationclick`; other browsers ignore it.
 
 Unread app-icon badge: the page calls `navigator.setAppBadge?.(unreadCount)` (and `clearAppBadge()` at zero) whenever the unread count changes while the page is alive. The service worker does not set badges (no reliable unread count inside the SW).
 
@@ -142,7 +145,7 @@ Unread app-icon badge: the page calls `navigator.setAppBadge?.(unreadCount)` (an
 
 | Platform | Requirement / quirk |
 |---|---|
-| iOS 16.4+ Home Screen web app | Must be installed to the Home Screen; permission can only be requested from a user gesture; no push in a plain Safari tab; deleting the icon removes the subscription/storage (re-invite needed); Focus modes may delay notifications; payload support is basic (no actions/images) — our hint-only design fits |
+| iOS 16.4+ Home Screen web app | Must be installed to the Home Screen; permission can only be requested from a user gesture; no push in a plain Safari tab; deleting the icon removes the subscription/storage (re-invite needed); Focus modes may delay notifications; payload support is basic (no actions/images) — our hint-only design fits. **WebKit drops push subscriptions without firing `pushsubscriptionchange`** (silent-push rule after 3 pushes without a notification, OS updates, powered-off deliveries, known WebKit bugs); `getSubscription()` then returns `null` and only a page-side `syncPush()` can re-subscribe — done on every boot and every foreground/pageshow/online resume (v0.3.13). Declarative Web Push (iOS 18.4+) shows message/Spicy/location/test notifications natively without the service worker and is exempt from the silent-push penalty; Chat uses a mutable declarative fallback plus SW preview replacement. iOS ≤ 17.4 has a WebKit bug where notifications only arrive while the app is open — fixed in iOS 17.5, so update iOS if that's the device. |
 | Android Chrome | Works in browser tab or installed PWA; prompt through `Notification.requestPermission()`; if Chrome's notifications for the site were denied, only site settings can re-enable; OEM battery savers may delay background delivery (Settings → Apps → Battery → Unrestricted); re-installing the PWA yields a new subscription |
 | Desktop Chrome/Firefox/Edge | Works; handy for development and the test button |
 | Push services | Apple APNs (via Safari), Google FCM (via Chrome), Mozilla autopush (Firefox): the browser picks the endpoint; we never create a Firebase project |

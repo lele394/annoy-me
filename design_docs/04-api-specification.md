@@ -457,7 +457,7 @@ Request:
 { "endpoint": "https://fcm.googleapis.com/fcm/send/…", "keys": { "p256dh": "B…", "auth": "…" }, "platform": "android" }
 ```
 Validation: `endpoint` is `https:` URL ≤ 2048 chars; `p256dh` base64url ≤ 200 chars; `auth` base64url ≤ 64 chars. Upsert on `endpoint` (reassign to caller's current device, update keys, clear `disabled_at`/`failure_count`).
-`201 { "id": "ps_…" }`.
+`201 { "id": "ps_…", "reactivated": false, "previousDisabledReason": null }`. `reactivated` is true when the stored row had been disabled (e.g. `gone` after a 404/410 from the push service, or `too_many_failures`); `previousDisabledReason` carries that old reason. The client uses `previousDisabledReason === "gone"` as the signal that the browser is still handing out a dead endpoint, and unsubscribes/resubscribes once to get a fresh one (v0.3.13).
 
 ### 4.11 `DELETE /push/subscriptions`
 Request: `{ "endpoint": "…" }`. Only deletes a subscription belonging to the caller. `204` (also `204` if already gone).
