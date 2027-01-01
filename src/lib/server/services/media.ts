@@ -43,10 +43,28 @@ interface MediaRow {
 }
 
 /**
- * Stored thumbnail/poster size. New rows store it at upload time; legacy rows get it from the
- * file on disk once and are updated in place (voice rows have no thumbnail → 0).
+ * Columns needed to serialise a media row for the API. `MessageRow` selects these through a
+ * LEFT JOIN so listing messages never needs a second query per message.
  */
-function thumbSizeBytes(row: MediaRow): number {
+export type MediaApiSource = Pick<
+	MediaRow,
+	| 'id'
+	| 'mime'
+	| 'width'
+	| 'height'
+	| 'size_bytes'
+	| 'sha256'
+	| 'storage_key'
+	| 'duration_ms'
+	| 'thumb_size_bytes'
+>;
+
+/**
+ * Stored thumbnail/poster size. New rows store it at upload time; legacy rows (NULL, backfilled
+ * by the `2027-01-01-media-thumb-sizes` data migration) get it from the file on disk once and are
+ * updated in place (voice rows have no thumbnail → 0).
+ */
+function thumbSizeBytes(row: MediaApiSource): number {
 	if (row.thumb_size_bytes !== null && row.thumb_size_bytes !== undefined) return row.thumb_size_bytes;
 	let bytes = 0;
 	try {
@@ -64,7 +82,7 @@ function thumbSizeBytes(row: MediaRow): number {
 	return bytes;
 }
 
-function mediaToApi(row: MediaRow): MessageMedia {
+function mediaToApi(row: MediaApiSource): MessageMedia {
 	const thumbBytes = thumbSizeBytes(row);
 	return {
 		id: row.id,
@@ -612,6 +630,11 @@ export function getMediaApi(id: string): MessageMedia | null {
 }
 
 export function mediaApiFromRow(row: MediaRow): MessageMedia {
+	return mediaToApi(row);
+}
+
+/** Serialise media columns that were selected through a join (no additional query needed). */
+export function mediaApiFromSource(row: MediaApiSource): MessageMedia {
 	return mediaToApi(row);
 }
 

@@ -1,7 +1,9 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
 	isTripStorageKey,
+	mediaStoragePaths,
 	pruneEmptyDirs,
 	relocateStoredMedia,
 	removeDerivativeCacheFiles,
@@ -17,6 +19,7 @@ import {
  */
 
 export const TRIP_MEDIA_FOLDERS_MIGRATION = '2026-12-29-trip-media-folders';
+export const MEDIA_THUMB_SIZES_MIGRATION = '2027-01-01-media-thumb-sizes';
 
 export interface TripMediaMigrationResult {
 	/** Media rows whose files were moved into `DATA_DIR/trips/<tripId>/`. */
@@ -116,8 +119,44 @@ function migrateTripMediaFolders(database: DatabaseSync, dirs: MediaStorageDirs)
 	return { moved: updates.length, alreadyInPlace, missingFiles };
 }
 
+/**
+ * Backfill `media.thumb_size_bytes` for legacy rows (the column used to be NULL until first read).
+ * Reads each stored thumbnail/poster size once (voice rows and missing files → 0) so that
+ * serialising a media row never has to hit the filesystem or UPDATE during a GET. Idempotent:
+ * only rows that are still NULL are touched.
+ */
+function migrateMediaThumbSizes(database: DatabaseSync, dirs: MediaStorageDirs): DataMigrationResult {
+	const rows = database
+		.prepare('SELECT id, mime, storage_key FROM media WHERE thumb_size_bytes IS NULL')
+		.all() as Array<{ id: string; mime: string; storage_key: string }>;
+	if (rows.length === 0) return { filled: 0, missing: 0 };
+	let missing = 0;
+	const update = database.prepare(
+		'UPDATE media SET thumb_size_bytes = ? WHERE id = ? AND thumb_size_bytes IS NULL'
+	);
+	database.exec('BEGIN IMMEDIATE');
+	try {
+		for (const row of rows) {
+			let bytes = 0;
+			try {
+				bytes = fs.statSync(mediaStoragePaths(row.storage_key, row.mime, dirs).thumb).size;
+			} catch {
+				bytes = 0;
+				if (!row.mime.startsWith('audio/')) missing += 1;
+			}
+			update.run(bytes, row.id);
+		}
+		database.exec('COMMIT');
+	} catch (err) {
+		database.exec('ROLLBACK');
+		throw new Error(`Media thumbnail size backfill failed: ${(err as Error).message}`);
+	}
+	return { filled: rows.length, missing };
+}
+
 const DATA_MIGRATIONS: DataMigration[] = [
-	{ name: TRIP_MEDIA_FOLDERS_MIGRATION, run: migrateTripMediaFolders }
+	{ name: TRIP_MEDIA_FOLDERS_MIGRATION, run: migrateTripMediaFolders },
+	{ name: MEDIA_THUMB_SIZES_MIGRATION, run: migrateMediaThumbSizes }
 ];
 
 export interface AppliedDataMigration {

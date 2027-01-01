@@ -13,7 +13,7 @@ import type {
 	Role
 } from '#lib/shared/types.ts';
 import type { AuthContext } from './auth.ts';
-import { deleteMediaIfUnreferenced, getMediaRow, mediaApiFromRow } from './media.ts';
+import { deleteMediaIfUnreferenced, getMediaRow, mediaApiFromSource } from './media.ts';
 import { publishLiveEvent } from './live-events.ts';
 import { enqueuePushJobs, notifyPushQueued } from './push.ts';
 
@@ -59,14 +59,32 @@ interface MessageRow {
 	photo_lon: number | null;
 	photo_accuracy_m: number | null;
 	photo_location_source: PhotoLocationSource | null;
+	// Media columns joined from `media` (NULL when the message has no media row).
+	md_id: string | null;
+	md_mime: string | null;
+	md_width: number | null;
+	md_height: number | null;
+	md_size_bytes: number | null;
+	md_sha256: string | null;
+	md_storage_key: string | null;
+	md_duration_ms: number | null;
+	md_thumb_size_bytes: number | null;
 }
 
+// One query per page: media columns are joined so serialising a message never triggers a
+// per-message `SELECT * FROM media` (the old N+1).
 const SELECT_MESSAGE = `
 	SELECT m.seq, m.client_id, m.sender_id, u.role AS sender_role, m.kind, m.body,
 	       m.media_id, m.preview, m.created_at, m.read_at, m.favorited_at,
 	       m.owner_favorited_at, m.partner_favorited_at,
-	       m.photo_lat, m.photo_lon, m.photo_accuracy_m, m.photo_location_source
-	FROM messages m JOIN users u ON u.id = m.sender_id`;
+	       m.photo_lat, m.photo_lon, m.photo_accuracy_m, m.photo_location_source,
+	       md.id AS md_id, md.mime AS md_mime, md.width AS md_width, md.height AS md_height,
+	       md.size_bytes AS md_size_bytes, md.sha256 AS md_sha256,
+	       md.storage_key AS md_storage_key, md.duration_ms AS md_duration_ms,
+	       md.thumb_size_bytes AS md_thumb_size_bytes
+	FROM messages m
+	JOIN users u ON u.id = m.sender_id
+	LEFT JOIN media md ON md.id = m.media_id`;
 
 /** Like timestamp column for a role. */
 export function messageLikeColumn(role: Role): 'owner_favorited_at' | 'partner_favorited_at' {
@@ -92,9 +110,18 @@ function rowToLocation(row: MessageRow): PhotoLocation | null {
 
 function rowToMessage(row: MessageRow, viewerRole: Role): Message {
 	let media = null;
-	if (row.media_id) {
-		const mediaRow = getMediaRow(row.media_id);
-		if (mediaRow) media = mediaApiFromRow(mediaRow);
+	if (row.md_id) {
+		media = mediaApiFromSource({
+			id: row.md_id,
+			mime: row.md_mime ?? 'image/jpeg',
+			width: row.md_width ?? 0,
+			height: row.md_height ?? 0,
+			size_bytes: row.md_size_bytes ?? 0,
+			sha256: row.md_sha256 ?? '',
+			storage_key: row.md_storage_key ?? '',
+			duration_ms: row.md_duration_ms,
+			thumb_size_bytes: row.md_thumb_size_bytes
+		});
 	}
 	const likes = messageLikes(row);
 	return {
