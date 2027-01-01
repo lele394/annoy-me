@@ -19,6 +19,8 @@
 	let { game, sender, viewerRole, otherName, onopen }: Props = $props();
 
 	let mine = $derived(sender === viewerRole);
+	// Reminders may be resent by the other person: move wording follows who actually moved.
+	let moveIsMine = $derived((game.action === 'move' ? (game.moveRole ?? sender) : sender) === viewerRole);
 	let gameModule = $derived(getGameModule(game.gameType));
 	let targetModule = $derived(game.targetGameType ? getGameModule(game.targetGameType) : null);
 	let icon = $derived(
@@ -38,15 +40,15 @@
 		if (game.action === 'move') {
 			const summary = game.moveSummary ?? '';
 			if (game.moveKind === 'claim') {
-				return mine ? 'You placed your fleet' : `${otherName} placed their fleet`;
+				return moveIsMine ? 'You placed your fleet' : `${otherName} placed their fleet`;
 			}
 			if (game.moveKind === 'shot') {
-				return mine ? `You fired at ${summary}` : `${otherName} fired at ${summary}`;
+				return moveIsMine ? `You fired at ${summary}` : `${otherName} fired at ${summary}`;
 			}
 			if (game.moveKind === 'jump') {
-				return mine ? `You jumped ${summary}` : `${otherName} jumped ${summary}`;
+				return moveIsMine ? `You jumped ${summary}` : `${otherName} jumped ${summary}`;
 			}
-			return mine ? `You played ${summary}` : `${otherName} played ${summary}`;
+			return moveIsMine ? `You played ${summary}` : `${otherName} played ${summary}`;
 		}
 		const target = game.targetTitle ?? 'a new game';
 		return mine

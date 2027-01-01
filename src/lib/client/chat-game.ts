@@ -23,6 +23,7 @@ export interface GameChatNoticeInput {
 	targetGameType?: GameId;
 	moveKind?: GameLastMoveKind;
 	moveSummary?: string;
+	moveRole?: Role;
 }
 
 /**
@@ -40,7 +41,8 @@ async function enqueueGameChatNotice(input: GameChatNoticeInput): Promise<boolea
 			gameType: input.gameType,
 			...(input.targetGameType ? { targetGameType: input.targetGameType } : {}),
 			...(input.moveKind ? { moveKind: input.moveKind } : {}),
-			...(input.moveSummary ? { moveSummary: input.moveSummary } : {})
+			...(input.moveSummary ? { moveSummary: input.moveSummary } : {}),
+			...(input.moveRole ? { moveRole: input.moveRole } : {})
 		});
 		if (!built) return false;
 		// Keep the notice after the newest local Chat message even if the device clock is behind.

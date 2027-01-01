@@ -94,6 +94,8 @@ export interface ChatGameLink {
 	moveKind?: GameLastMoveKind;
 	/** Move only: public last-move description (e.g. "B2", "Fleet ready", "D4 — hit!"). */
 	moveSummary?: string;
+	/** Move only: who actually made the move (reminders may be resent by the other person). */
+	moveRole?: Role;
 }
 
 /** Build the chat link card + fallback text for a game challenge, vote offer or played move. */
@@ -103,6 +105,7 @@ export function buildChatGameLink(input: {
 	targetGameType?: GameId;
 	moveKind?: GameLastMoveKind;
 	moveSummary?: string;
+	moveRole?: Role;
 }): { game: ChatGameLink; text: string } | null {
 	const module = getGameModule(input.gameType);
 	if (!module) return null;
@@ -110,13 +113,17 @@ export function buildChatGameLink(input: {
 		if (!isGameLastMoveKind(input.moveKind)) return null;
 		const summary = clipChatGameMoveSummary(input.moveSummary);
 		if (!summary) return null;
+		if (input.moveRole !== undefined && input.moveRole !== 'owner' && input.moveRole !== 'partner') {
+			return null;
+		}
 		return {
 			game: {
 				action: 'move',
 				gameType: module.id,
 				gameTitle: module.title,
 				moveKind: input.moveKind,
-				moveSummary: summary
+				moveSummary: summary,
+				...(input.moveRole ? { moveRole: input.moveRole } : {})
 			},
 			text: `🎮 ${module.title} · ${summary}`
 		};
@@ -193,6 +200,7 @@ export function parseChatGameLink(raw: unknown): ChatGameLink | null {
 		// Vote links never carry move details.
 		if (raw.moveKind !== undefined && raw.moveKind !== null) return null;
 		if (raw.moveSummary !== undefined && raw.moveSummary !== null) return null;
+		if (raw.moveRole !== undefined && raw.moveRole !== null) return null;
 		return {
 			action: 'vote',
 			gameType: raw.gameType,
@@ -212,12 +220,21 @@ export function parseChatGameLink(raw: unknown): ChatGameLink | null {
 		) {
 			return null;
 		}
+		if (
+			raw.moveRole !== undefined &&
+			raw.moveRole !== null &&
+			raw.moveRole !== 'owner' &&
+			raw.moveRole !== 'partner'
+		) {
+			return null;
+		}
 		return {
 			action: 'move',
 			gameType: raw.gameType,
 			gameTitle: raw.gameTitle,
 			moveKind: raw.moveKind,
-			moveSummary: raw.moveSummary
+			moveSummary: raw.moveSummary,
+			...(raw.moveRole === 'owner' || raw.moveRole === 'partner' ? { moveRole: raw.moveRole } : {})
 		};
 	}
 	// Challenge links never carry a target game or move details.
@@ -225,6 +242,7 @@ export function parseChatGameLink(raw: unknown): ChatGameLink | null {
 	if (raw.targetTitle !== undefined && raw.targetTitle !== null) return null;
 	if (raw.moveKind !== undefined && raw.moveKind !== null) return null;
 	if (raw.moveSummary !== undefined && raw.moveSummary !== null) return null;
+	if (raw.moveRole !== undefined && raw.moveRole !== null) return null;
 	return { action: 'challenge', gameType: raw.gameType, gameTitle: raw.gameTitle };
 }
 

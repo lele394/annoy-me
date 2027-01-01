@@ -6,6 +6,7 @@
 	import { errorMessage } from '#lib/client/api.ts';
 	import { queueGameChatNotice } from '#lib/client/chat-game.ts';
 	import { gameStore } from '#lib/client/game.svelte.ts';
+	import { toasts } from '#lib/client/toast.svelte.ts';
 	import { waitForSheetHistory } from '#lib/client/sheet-history.ts';
 	import {
 		GAME_LIST,
@@ -40,6 +41,7 @@
 	let actionError = $state<string | null>(null);
 	let libraryBusy = $state(false);
 	let libraryError = $state<string | null>(null);
+	let sendMoveBusy = $state(false);
 
 	let colors = $derived<Record<Role, string>>({
 		owner: myRole === 'owner' ? myColor : otherColor,
@@ -92,6 +94,22 @@
 
 	let activeLastMove = $derived<LastMoveDisplay | null>(
 		activeGame && activeModule ? activeModule.display_last_move(activeGame.state as never) : null
+	);
+
+	/** Latest move of the running game — the public data a "Send to Chat" reminder resends. */
+	let resendableMove = $derived.by(() => {
+		const last = activeGame?.last_move;
+		if (!activeGame || !last || !last.description.trim()) return null;
+		return {
+			gameId: activeGame.gameId,
+			kind: last.kind,
+			summary: last.description,
+			role: last.role
+		};
+	});
+
+	let sendMoveLabel = $derived(
+		resendableMove ? 'Send last move to Chat' : 'Send last move to Chat (no move yet)'
 	);
 
 	let lastFinishedText = $derived.by(() => {
@@ -347,7 +365,8 @@
 					action: 'move',
 					gameType: res.game.gameId,
 					moveKind: lastMove.kind,
-					moveSummary: lastMove.description
+					moveSummary: lastMove.description,
+					moveRole: lastMove.role
 				});
 			}
 		} catch (err) {
@@ -370,6 +389,29 @@
 			actionError = errorMessage(err, 'Couldn’t end that game.');
 		} finally {
 			busy = false;
+		}
+	}
+
+	/** Resend the latest move into Chat as a reminder card (same public data as the move notice). */
+	async function sendLastMoveToChat(): Promise<void> {
+		const move = resendableMove;
+		if (!move || offline || sendMoveBusy) return;
+		sendMoveBusy = true;
+		try {
+			const ok = await queueGameChatNotice({
+				sender: myRole,
+				action: 'move',
+				gameType: move.gameId,
+				moveKind: move.kind,
+				moveSummary: move.summary,
+				moveRole: move.role
+			});
+			toasts.show(
+				ok ? 'Last move sent to Chat' : 'Chat isn’t ready — unlock it to send a reminder.',
+				ok ? 'success' : 'error'
+			);
+		} finally {
+			sendMoveBusy = false;
 		}
 	}
 
@@ -422,6 +464,17 @@
 		</span>
 	{/snippet}
 	{#snippet actions()}
+		<button
+			type="button"
+			class="icon-btn !h-9 !w-9 disabled:cursor-default disabled:opacity-40"
+			aria-label={sendMoveLabel}
+			title={resendableMove ? 'Send last move to Chat' : 'No move to send yet'}
+			data-mini-game-send-move
+			disabled={!resendableMove || offline || sendMoveBusy}
+			onclick={() => void sendLastMoveToChat()}
+		>
+			<Icon name="send" size={17} />
+		</button>
 		<button
 			type="button"
 			class="icon-btn !h-9 !w-9"

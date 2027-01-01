@@ -44,6 +44,38 @@ describe('Chat game link cards', () => {
 			},
 			text: '🎮 Battleship · Fleet ready'
 		});
+		const resentMove = buildChatGameLink({
+			action: 'move',
+			gameType: 'tic-tac-toe',
+			moveKind: 'place',
+			moveSummary: 'B2',
+			moveRole: 'partner'
+		})!;
+		expect(resentMove.game).toEqual({
+			action: 'move',
+			gameType: 'tic-tac-toe',
+			gameTitle: 'Tic-Tac-Toe',
+			moveKind: 'place',
+			moveSummary: 'B2',
+			moveRole: 'partner'
+		});
+		expect(Object.keys(resentMove.game).sort()).toEqual([
+			'action',
+			'gameTitle',
+			'gameType',
+			'moveKind',
+			'moveRole',
+			'moveSummary'
+		]);
+		expect(
+			buildChatGameLink({
+				action: 'move',
+				gameType: 'tic-tac-toe',
+				moveKind: 'place',
+				moveSummary: 'B2',
+				moveRole: 'hack' as never
+			})
+		).toBeNull();
 		const clippedMove = buildChatGameLink({
 			action: 'move',
 			gameType: 'battleship',
@@ -127,7 +159,8 @@ describe('Chat game link cards', () => {
 			action: 'move',
 			gameType: 'checkers',
 			moveKind: 'jump',
-			moveSummary: 'c5 × e7'
+			moveSummary: 'c5 × e7',
+			moveRole: 'owner'
 		})!;
 		const id = crypto.randomUUID();
 		const createdAt = 1_800_000_000_000;
@@ -270,10 +303,15 @@ describe('Chat game link cards', () => {
 		expect(parseChatGameLink({ ...move, moveSummary: 'z'.repeat(81) })).toBeNull();
 		expect(parseChatGameLink({ ...move, targetGameType: 'power-4' })).toBeNull();
 		expect(parseChatGameLink({ ...move, targetTitle: 'Power 4' })).toBeNull();
+		expect(parseChatGameLink({ ...move, moveRole: 'owner' }).moveRole).toBe('owner');
+		expect(parseChatGameLink({ ...move, moveRole: 'hack' })).toBeNull();
+		expect(parseChatGameLink({ ...vote, moveRole: 'owner' })).toBeNull();
+		expect(parseChatGameLink({ ...challenge, moveRole: 'owner' })).toBeNull();
 
 		expect(parseChatPayload({ ...base, game: { ...challenge, action: 'hack' } })).toBeNull();
 		expect(parseChatPayload({ ...base, game: { ...vote, targetTitle: '' } })).toBeNull();
 		expect(parseChatPayload({ ...base, game: { ...move, moveSummary: '' } })).toBeNull();
+		expect(parseChatPayload({ ...base, game: { ...move, moveRole: 'hack' } })).toBeNull();
 	});
 
 	it('clears a game link when the message is deleted (tombstone) and keeps it across edits', () => {
