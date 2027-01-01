@@ -404,3 +404,16 @@ Two supported deployment shapes (details in [10](./10-operations-deployment.md))
 - **Chat key separation:** Spicy CEK stays protected by the 6-digit-code-wrapped device cache; Chat's derived key is one-way and non-extractable, stored locally for auto-unlock; Chat manual lock/drop/key-rotation is a client concern; server never sees any key.
 - **No new external services or dependencies** were added for Chat/videos/storage; chat relay uses the same SQLite + filesystem deployment (`DATA_DIR/chat`).
 - **Sync updates:** Chat relay cleans up hourly in `jobs.ts`; no push for Spicy edits/likes/ratings; Chat push only for message envelopes with preview and respects recipient Chat-open presence.
+
+## Addendum — hardening pass (2027-01-01, v0.3.23–v0.3.30)
+
+> Fine-grained notes live in `design_docs/changes/2027-01-01-*.md`; this summarizes the structural changes.
+
+- **Verification:** `tests/routes.test.ts` (table-driven auth coverage over every API handler, validation/envelope, access control, upload limits, SSE), `tests/hooks.test.ts` (CSRF/origin guard, security headers, session resolution/sliding cookie), `tests/client-idb.test.ts` (IndexedDB stores via `fake-indexeddb`), `tests/chat-client-logic.test.ts`, `tests/query-efficiency.test.ts`, `tests/confirm.test.ts` — 491 tests in 50 files.
+- **Tooling:** Biome (`biome.json`, `npm run lint` in CI) for TS/MJS sources; `noUnusedLocals` / `noUnusedParameters` enabled in `tsconfig.json`; dead exports removed. (`noUncheckedIndexedAccess` measured at ~192 errors and deferred.)
+- **Upload limits:** `assertDeclaredBodyFits` (Content-Length pre-check) on every multipart route; the media route sniffs a 64-byte head and applies the per-kind byte cap before copying the file into memory; trip notes capped at 20,000 chars; `LIMITS.multipartOverheadBytes = 1 MiB`.
+- **Chat client logic modules:** `client/chat-window.ts` (sliding window + scroll edges), `client/chat-upload.ts` (upload estimate/compression budget), `client/chat-gesture.ts` (swipe/long-press/double-tap rules), extracted from `ChatPanel.svelte` and unit-tested.
+- **Message queries:** `SELECT_MESSAGE` LEFT JOINs `media` (no per-message media SELECT); data migration `2027-01-01-media-thumb-sizes` backfills legacy `media.thumb_size_bytes` at boot so serialising never writes.
+- **Live stream:** one SSE stream per tab — `/api/v1/events` also carries Chat typing as named `event: typing` frames (client re-dispatches `am:chat-typing`); `MAX_LIVE_STREAMS_PER_USER = 16` with oldest-stream eviction; game/flight pollers are 5 min and the Chat-unread poll is 60 s fallbacks (SSE refreshes immediately).
+- **Confirm UI:** `client/confirm.ts` + `ConfirmHost.svelte` (mounted in the root layout, driven by `confirmAction()`) replace every native `window.confirm`.
+- **Ops docs & hygiene:** scheduled-backup examples, rate-limit/proxy note, accurate `/health` fields, aligned backup/reset/install table-count lists, unused `NTFY_*` keys removed from `.env.example`.

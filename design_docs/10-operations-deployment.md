@@ -32,7 +32,7 @@ npm run setup               # creates .env (with VAPID keys), data/app.db, two e
 npm run dev                 # http://localhost:5173 → "You're first. This is your account." → user one + 24 h invite link for user two
 ```
 
-Other scripts: `npm run check` (svelte-check), `npm test` (Vitest, 101 tests), `npm run build`, `npm start` (`node --env-file-if-exists=.env build`), `npm run backup`, `npm run reset -- --yes` (move the data dir to `backups/reset-<stamp>/` and start fresh), `npm run push:reset`, `npm run map:style`, `npm run hooks:install` (enable the pre-commit version-bump hook; `npm install` does it via `prepare`), `npm run update:app` (same as `./update.sh`, see §8), `node scripts/make-icons.mjs` (regenerate icons).
+Other scripts: `npm run check` (svelte-check), `npm run lint` (Biome), `npm test` (Vitest, 491 tests), `npm run build`, `npm start` (`node --env-file-if-exists=.env build`), `npm run backup`, `npm run reset -- --yes` (move the data dir to `backups/reset-<stamp>/` and start fresh), `npm run push:reset`, `npm run map:style`, `npm run hooks:install` (enable the pre-commit version-bump hook; `npm install` does it via `prepare`), `npm run update:app` (same as `./update.sh`, see §8), `node scripts/make-icons.mjs` (regenerate icons).
 
 **Production (on a server):** `./install.sh --origin https://annoy.example.com` — checks Node, runs `npm ci`, creates `.env` from `.env.example` (VAPID keys, `ORIGIN`, `PORT`, `HOST`, `BODY_SIZE_LIMIT=100M`), seeds the database, builds and registers + starts the service. See §5.1.
 
@@ -218,6 +218,7 @@ CMD ["node", "build"]
 - Caching: default (Cloudflare does not cache HTML/JSON); add a Cache Rule **Bypass cache** for `/api/*` (and `/service-worker.js` so updates are picked up promptly). Do **not** enable "Cache Everything".
 - No WebSockets/Argo needed. The 524/read-timeout concern from the chat does not apply: every request is short.
 - Optional: a rate-limiting rule on `/api/v1/auth/redeem` as a second layer; avoid Bot Fight Mode challenges on `/api/*` (the app's own rate limits apply).
+- **App rate limits are in-process** (single Node process, fixed windows in memory): signed-in actions use the user id, while anonymous endpoints (`/auth/redeem`, `/auth/invite`, `/auth/state`, `/auth/first-account`) key by client IP. Through the local loopback Cloudflare Tunnel the real `CF-Connecting-IP` is used; behind a **remote** reverse proxy every client shares the proxy's IP bucket for those anonymous endpoints (fine for a two-person install; add a Cloudflare rate-limit rule if the endpoint is public). Limits reset on restart.
 - `ntfy` (future) uses its own record `push.example.com`, not proxied by the app's rules.
 
 ---
@@ -314,6 +315,21 @@ backup-20261226-033000/
 
 The script is not a daemon: schedule it with a systemd timer or cron (e.g. 03:30 daily) and keep `BACKUP_DIR` outside `DATA_DIR`. It prunes to the newest **14** backup sets automatically. Copy backups off the machine (rsync/scp to another device) — a backup on the same disk is not a backup.
 
+```cron
+# crontab -u annoy -e  (03:30 daily; adjust the checkout path)
+30 3 * * * cd /home/annoy/annoy-me && /usr/bin/node scripts/backup.mjs >> /var/log/annoy-backup.log 2>&1
+```
+
+```ini
+# or a systemd timer: /etc/systemd/system/annoy-backup.timer
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+# annoy-backup.service: Type=oneshot, WorkingDirectory=<checkout>, ExecStart=/usr/bin/node scripts/backup.mjs
+```
+
 **Reset install (backup first, then start fresh):** two equivalent ways —
 
 - **In the app (owner / user one):** Settings → Data & backups → **Reset install…** → type `RESET` → **Reset install**. Safe while the server runs: the route checkpoints + closes its DB handle, moves the whole `DATA_DIR` into `${BACKUP_DIR}/reset-<stamp>/data/` (`app.db`, uploads and anything else in it), writes `manifest.json` (old row counts + media files), creates a fresh DB (migrations + two unclaimed placeholder accounts + default sharing) and rolls the move back if that fails. The response clears the cookie and the browser stops telemetry, wipes its local cache and lands on `/join` → "You're first. This is your account.". Other devices get `401` on their next call and are sent to `/join` too.
@@ -332,7 +348,7 @@ Both leave `.env` (VAPID keys, ORIGIN, retention settings) untouched; browser pu
 
 ## 7. Monitoring & logs
 
-- `GET /api/v1/health` → `200 {status:"ok",time,version}`; point an uptime checker (or Cloudflare health check) at it. It does not expose DB state; use logs/disk checks for deeper monitoring.
+- `GET /api/v1/health` → `200 {status:"ok",time,version,commit,buildId}` (public on purpose: the open app polls it every 60 s to detect a new deployment); point an uptime checker (or Cloudflare health check) at it. It does not expose DB state; the build/commit fields are a minor, accepted fingerprint — use logs/disk checks for deeper monitoring.
 - Logs: single-line JSON from the built-in logger to stdout → journald/Docker logs. Fields: `t`, `level`, `msg` (`api`, `maintenance`, `push_job_failed`, `unhandled_api_error`, …), plus method, path (no query string), status, ms, role, sanitised error code. **Never** tokens, cookies, message text, coordinates, invite codes or push endpoints — call sites only pass explicit safe fields.
 - Disk: watch `${DATA_DIR}` (pictures dominate), `${BACKUP_DIR}` and journald size. Settings → Data explains retention/backups.
 - Push health: Settings → Devices & notifications shows "Notifications on" / "No push here" / "Push failing: <last_error>"; worker failures log `push_job_failed` with job id, message seq, code and attempt.

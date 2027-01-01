@@ -17,7 +17,19 @@ loadEnv();
 
 const args = process.argv.slice(2);
 const assumeYes = args.includes('--yes') || args.includes('-y');
-const COUNT_TABLES = ['users', 'devices', 'messages', 'media', 'location_samples', 'heart_rate_samples'];
+// Same table list as scripts/backup.mjs and the in-app reset manifest (install.ts COUNT_TABLES).
+const COUNT_TABLES = [
+	'users',
+	'devices',
+	'messages',
+	'media',
+	'location_samples',
+	'heart_rate_samples',
+	'countdown',
+	'spicy_key',
+	'spicy_items',
+	'spicy_notes'
+];
 
 const dataDir = dataDirFromEnv();
 const dbPath = path.join(dataDir, 'app.db');

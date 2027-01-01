@@ -33,6 +33,7 @@ const target = path.join(setDir, 'app.db');
 const source = new DatabaseSync(dbPath, { readOnly: true });
 const pages = await backup(source, target);
 const counts = {};
+// Same table list as scripts/reset.mjs and the in-app reset manifest (install.ts COUNT_TABLES).
 for (const table of [
 	'users',
 	'devices',

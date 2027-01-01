@@ -12,6 +12,7 @@ import type { InstallState } from '#lib/shared/types.ts';
 export const PLACEHOLDER_OWNER_NAME = 'Me';
 export const PLACEHOLDER_PARTNER_NAME = 'Partner';
 
+/** Tables counted in the reset manifest — same list as `scripts/backup.mjs` / `scripts/reset.mjs`. */
 const COUNT_TABLES = [
 	'users',
 	'devices',
@@ -19,6 +20,8 @@ const COUNT_TABLES = [
 	'media',
 	'location_samples',
 	'heart_rate_samples',
+	'countdown',
+	'spicy_key',
 	'spicy_items',
 	'spicy_notes'
 ];
