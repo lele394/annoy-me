@@ -1,4 +1,4 @@
-import { api, json, ApiError, parseMultipartForm } from '#lib/server/http.ts';
+import { api, json, ApiError, assertDeclaredBodyFits, parseMultipartForm } from '#lib/server/http.ts';
 import { requireAuth } from '#lib/server/guards.ts';
 import { checkRateLimit } from '#lib/server/rate-limit.ts';
 import { createChatBlob } from '#lib/server/services/chat.ts';
@@ -12,6 +12,12 @@ import { LIMITS } from '#lib/shared/constants.ts';
 export const POST = api(async (event) => {
 	const auth = requireAuth(event);
 	checkRateLimit(`chat:blob:${auth.user.id}`, 300, 60 * 60 * 1000);
+	const maxMb = Math.round(LIMITS.chatMaxBlobBytes / (1024 * 1024));
+	assertDeclaredBodyFits(
+		event.request,
+		LIMITS.chatMaxBlobBytes + LIMITS.multipartOverheadBytes,
+		`That encrypted chat file is too large (max ${maxMb} MB).`
+	);
 	const form = await parseMultipartForm(
 		event.request,
 		'Send the encrypted file as multipart/form-data in a field named "file".'

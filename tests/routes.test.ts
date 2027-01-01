@@ -4,6 +4,7 @@ import type { RequestEvent } from '@sveltejs/kit';
 import { db } from '../src/lib/server/db/index.ts';
 import { publishLiveEvent } from '../src/lib/server/services/live-events.ts';
 import { resetRateLimits } from '../src/lib/server/rate-limit.ts';
+import { LIMITS } from '../src/lib/shared/constants.ts';
 import { authFor, seedPair } from './helpers.ts';
 import { callRoute, errorBody, makeEvent } from './http-helpers.ts';
 
@@ -302,6 +303,122 @@ describe('API access control (route level)', () => {
 		});
 		expect(res.status).toBe(400);
 		expect(errorBody(res.body).code).toBe('validation_error');
+	});
+});
+
+describe('upload limits + bounded free-form input', () => {
+	let owner: ReturnType<typeof authFor>;
+
+	beforeAll(() => {
+		seedPair();
+		owner = authFor('owner');
+		resetRateLimits();
+	});
+
+	const mediaRoute = () => modules['../src/routes/api/v1/media/+server.ts']!;
+	const chatBlobRoute = () => modules['../src/routes/api/v1/chat/blobs/+server.ts']!;
+	const tripsRoute = () => modules['../src/routes/api/v1/trips/+server.ts']!;
+
+	it('rejects an upload from its declared Content-Length before reading the body', async () => {
+		const tooBig = String(LIMITS.maxVideoUploadBytes + LIMITS.videoPosterMaxBytes + 10 * 1024 * 1024);
+		const res = await callRoute(mediaRoute().POST!, {
+			method: 'POST',
+			path: '/api/v1/media',
+			auth: owner,
+			rawBody: 'x',
+			headers: { 'content-type': 'multipart/form-data; boundary=xyz', 'content-length': tooBig },
+			ip: '10.3.0.1'
+		});
+		expect(res.status).toBe(413);
+		const err = errorBody(res.body);
+		expect(err.code).toBe('payload_too_large');
+		expect(err.message).toMatch(/too large/);
+		expect((err.details as { limitBytes: number }).limitBytes).toBe(
+			LIMITS.maxVideoUploadBytes + LIMITS.videoPosterMaxBytes + LIMITS.multipartOverheadBytes
+		);
+	});
+
+	it('rejects an encrypted chat blob from Content-Length and a sticker upload path the same way', async () => {
+		const blob = await callRoute(chatBlobRoute().POST!, {
+			method: 'POST',
+			path: '/api/v1/chat/blobs',
+			auth: owner,
+			rawBody: 'x',
+			headers: {
+				'content-type': 'multipart/form-data; boundary=xyz',
+				'content-length': String(LIMITS.chatMaxBlobBytes + LIMITS.multipartOverheadBytes + 1)
+			},
+			ip: '10.3.0.2'
+		});
+		expect(blob.status).toBe(413);
+		expect(errorBody(blob.body).code).toBe('payload_too_large');
+
+		const sticker = await callRoute(modules['../src/routes/api/v1/stickers/+server.ts']!.POST!, {
+			method: 'POST',
+			path: '/api/v1/stickers',
+			auth: owner,
+			rawBody: 'x',
+			headers: {
+				'content-type': 'multipart/form-data; boundary=xyz',
+				'content-length': String(LIMITS.stickerMaxUploadBytes + LIMITS.multipartOverheadBytes + 1)
+			},
+			ip: '10.3.0.3'
+		});
+		expect(sticker.status).toBe(413);
+		expect(errorBody(sticker.body).code).toBe('payload_too_large');
+	});
+
+	it('rejects an oversized image upload as an image (not as a video) without copying it', async () => {
+		const form = new FormData();
+		const bytes = new Uint8Array(LIMITS.maxUploadBytes + 1);
+		bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		form.set('file', new File([bytes], 'big.png', { type: 'image/png' }));
+		const res = await callRoute(mediaRoute().POST!, {
+			method: 'POST',
+			path: '/api/v1/media',
+			auth: owner,
+			form,
+			ip: '10.3.0.4'
+		});
+		expect(res.status).toBe(413);
+		const err = errorBody(res.body);
+		expect(err.code).toBe('payload_too_large');
+		expect(err.message).toBe('That image is too large.');
+	});
+
+	it('caps trip notes length on create and update while allowing notes at the limit', async () => {
+		const tooLong = 'x'.repeat(LIMITS.tripNotesMaxLength + 1);
+
+		const created = await callRoute(tripsRoute().POST!, {
+			method: 'POST',
+			path: '/api/v1/trips',
+			auth: owner,
+			json: { title: 'Notes cap', kind: 'personal', notes: tooLong },
+			ip: '10.3.0.5'
+		});
+		expect(created.status).toBe(400);
+		expect(errorBody(created.body).code).toBe('validation_error');
+
+		const atLimit = await callRoute(tripsRoute().POST!, {
+			method: 'POST',
+			path: '/api/v1/trips',
+			auth: owner,
+			json: { title: 'Notes at limit', kind: 'personal', notes: 'x'.repeat(LIMITS.tripNotesMaxLength) },
+			ip: '10.3.0.6'
+		});
+		expect(atLimit.status).toBe(201);
+		const tripId = (atLimit.body as { trip: { id: string } }).trip.id;
+
+		const patched = await callRoute(modules['../src/routes/api/v1/trips/[id]/+server.ts']!.PATCH!, {
+			method: 'PATCH',
+			path: `/api/v1/trips/${tripId}`,
+			auth: owner,
+			params: { id: tripId },
+			json: { notes: tooLong },
+			ip: '10.3.0.7'
+		});
+		expect(patched.status).toBe(400);
+		expect(errorBody(patched.body).code).toBe('validation_error');
 	});
 });
 

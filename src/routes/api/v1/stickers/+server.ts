@@ -1,4 +1,4 @@
-import { api, json, ApiError, parseMultipartForm } from '#lib/server/http.ts';
+import { api, json, ApiError, assertDeclaredBodyFits, parseMultipartForm } from '#lib/server/http.ts';
 import { requireAuth } from '#lib/server/guards.ts';
 import { checkRateLimit } from '#lib/server/rate-limit.ts';
 import { createSticker, listStickers } from '#lib/server/services/stickers.ts';
@@ -22,6 +22,11 @@ export const GET = api(async (event) => {
 export const POST = api(async (event) => {
 	const auth = requireAuth(event);
 	checkRateLimit(`stickers:upload:${auth.user.id}`, LIMITS.stickerUploadsPerHour, 60 * 60 * 1000);
+	assertDeclaredBodyFits(
+		event.request,
+		LIMITS.stickerMaxUploadBytes + LIMITS.multipartOverheadBytes,
+		'That sticker image is too large.'
+	);
 	const form = await parseMultipartForm(
 		event.request,
 		'Send the sticker as multipart/form-data in a field named "file".'

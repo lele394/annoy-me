@@ -34,6 +34,8 @@ export const LIMITS = {
 	/** Client-generated poster frame (JPEG) sent with a video; re-encoded to WebP ≤ this long edge. */
 	videoPosterLongEdge: 1280,
 	videoPosterMaxBytes: 4 * 1024 * 1024,
+	/** Slack on top of the summed file limits for multipart framing + small text fields. */
+	multipartOverheadBytes: 1024 * 1024,
 	maxSourcePixels: 25_000_000,
 	/** Stored picture long edge (the good-quality JPEG kept on the server) and JPEG quality. */
 	mediaLongEdge: 2560,
@@ -62,6 +64,8 @@ export const LIMITS = {
 	mediaCacheTtlDaysDefault: 5,
 	messagePageDefault: 50,
 	messagePageMax: 100,
+	/** Trip free-form notes: generous, but finite (the request body cap is not a DB storage budget). */
+	tripNotesMaxLength: 20_000,
 	telemetryBatchMax: 500,
 	deviceNameMax: 60,
 	displayNameMax: 40,

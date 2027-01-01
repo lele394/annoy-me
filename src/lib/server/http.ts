@@ -40,6 +40,20 @@ export function errorResponse(err: ApiError): Response {
 }
 
 /**
+ * Cheap pre-parse guard for upload routes: reject an obviously oversized request from its declared
+ * `Content-Length` before `request.formData()` buffers the whole body into memory. Requests without
+ * a usable Content-Length fall through to the parser and adapter-node's `BODY_SIZE_LIMIT`.
+ */
+export function assertDeclaredBodyFits(request: Request, maxBytes: number, message: string): void {
+	const raw = request.headers.get('content-length');
+	if (!raw) return;
+	const length = Number(raw);
+	if (Number.isFinite(length) && length > maxBytes) {
+		throw new ApiError(413, 'payload_too_large', message, { limitBytes: maxBytes });
+	}
+}
+
+/**
  * Parse multipart/form-data, turning adapter-node's body-size rejections (SvelteKit 413 stream
  * error when Content-Length / received bytes exceed `BODY_SIZE_LIMIT`) into a clear ApiError with
  * the limit attached. Other parse failures keep the route's "send the file as multipart" message.

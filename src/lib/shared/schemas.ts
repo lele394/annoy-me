@@ -241,15 +241,14 @@ export const TripKindSchema = z.enum(['personal', 'duo']);
 export const TripCreateSchema = z.object({
 	title: trimmed(1, 80),
 	kind: TripKindSchema,
-	/** Free-form trip notes — deliberately unlimited. */
-	notes: z.string().optional()
+	/** Free-form trip notes (generous length cap so one request can't dump megabytes into the DB). */
+	notes: z.string().max(LIMITS.tripNotesMaxLength).optional()
 });
 
 export const TripPatchSchema = z
 	.object({
 		title: trimmed(1, 80).optional(),
-		/** Free-form trip notes — deliberately unlimited. */
-		notes: z.string().optional()
+		notes: z.string().max(LIMITS.tripNotesMaxLength).optional()
 	})
 	.refine((value) => value.title !== undefined || value.notes !== undefined, {
 		message: 'Provide a title or notes to update'

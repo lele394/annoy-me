@@ -1,4 +1,4 @@
-import { api, json, ApiError, parseMultipartForm } from '#lib/server/http.ts';
+import { api, json, ApiError, assertDeclaredBodyFits, parseMultipartForm } from '#lib/server/http.ts';
 import { requireAuth } from '#lib/server/guards.ts';
 import { checkRateLimit } from '#lib/server/rate-limit.ts';
 import {
@@ -9,6 +9,20 @@ import {
 } from '#lib/server/services/media.ts';
 import { assertCanUploadToTrip } from '#lib/server/services/trips.ts';
 import { LIMITS } from '#lib/shared/constants.ts';
+
+/**
+ * Largest body this endpoint can legitimately receive: the biggest video + its poster + multipart
+ * framing/slack. Anything larger is refused from Content-Length before it is buffered in memory.
+ */
+const MAX_MEDIA_REQUEST_BYTES =
+	LIMITS.maxVideoUploadBytes + LIMITS.videoPosterMaxBytes + LIMITS.multipartOverheadBytes;
+const VIDEO_MAX_MB = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
+const VOICE_MAX_MB = Math.round(LIMITS.maxVoiceBytes / (1024 * 1024));
+
+/** Just enough leading bytes for the magic-byte sniffers (WebM DocType sits within the first 64). */
+async function readHead(file: File): Promise<Uint8Array> {
+	return new Uint8Array(await file.slice(0, 64).arrayBuffer());
+}
 
 /**
  * Upload media as multipart/form-data:
@@ -34,6 +48,11 @@ export const POST = api(async (event) => {
 	const auth = requireAuth(event);
 	// Generous enough for adding a batch of trip photos/videos at once; still bounded per hour.
 	checkRateLimit(`media:${auth.user.id}`, 120, 60 * 60 * 1000);
+	assertDeclaredBodyFits(
+		event.request,
+		MAX_MEDIA_REQUEST_BYTES,
+		`That upload is too large (max ${VIDEO_MAX_MB} MB for videos).`
+	);
 	const form = await parseMultipartForm(
 		event.request,
 		'Send the file as multipart/form-data in a field named "file".'
@@ -43,8 +62,7 @@ export const POST = api(async (event) => {
 		throw new ApiError(400, 'validation_error', 'No file was uploaded.');
 	}
 	if (file.size > LIMITS.maxVideoUploadBytes + LIMITS.videoPosterMaxBytes) {
-		const mb = Math.round(LIMITS.maxVideoUploadBytes / (1024 * 1024));
-		throw new ApiError(413, 'payload_too_large', `That file is too large (max ${mb} MB for videos).`);
+		throw new ApiError(413, 'payload_too_large', `That file is too large (max ${VIDEO_MAX_MB} MB for videos).`);
 	}
 	const tripRaw = form.get('tripId');
 	let tripId: string | undefined;
@@ -58,20 +76,29 @@ export const POST = api(async (event) => {
 			tripId = trimmed;
 		}
 	}
-	const buffer = Buffer.from(await file.arrayBuffer());
+	// Sniff the container from the first bytes, then apply the matching byte cap BEFORE copying the
+	// file into memory (a 100 MB non-video must never be buffered as a video-sized upload).
+	const head = await readHead(file);
 	if (form.get('kind') === 'voice') {
 		if (tripId) {
 			throw new ApiError(400, 'validation_error', 'Voice messages cannot be added to a trip.');
+		}
+		if (file.size > LIMITS.maxVoiceBytes) {
+			throw new ApiError(413, 'payload_too_large', `That voice message is too large (max ${VOICE_MAX_MB} MB).`);
 		}
 		const durationRaw = form.get('durationMs');
 		const durationMs = typeof durationRaw === 'string' && durationRaw.trim() !== '' ? Number(durationRaw) : Number.NaN;
 		if (!Number.isFinite(durationMs)) {
 			throw new ApiError(400, 'validation_error', 'A voice message needs its recording duration (durationMs).');
 		}
+		const buffer = Buffer.from(await file.arrayBuffer());
 		const media = await createVoiceMediaFromUpload(buffer, durationMs, auth.user.id);
 		return json({ media }, 201);
 	}
-	if (sniffVideo(buffer)) {
+	if (sniffVideo(head)) {
+		if (file.size > LIMITS.maxVideoUploadBytes) {
+			throw new ApiError(413, 'payload_too_large', `That video is too large (max ${VIDEO_MAX_MB} MB).`);
+		}
 		const poster = form.get('poster');
 		if (!(poster instanceof File)) {
 			throw new ApiError(400, 'validation_error', 'A poster image is required with a video.');
@@ -79,6 +106,7 @@ export const POST = api(async (event) => {
 		if (poster.size > LIMITS.videoPosterMaxBytes) {
 			throw new ApiError(413, 'payload_too_large', 'That video poster is too large.');
 		}
+		const buffer = Buffer.from(await file.arrayBuffer());
 		const posterBuffer = Buffer.from(await poster.arrayBuffer());
 		const media = await createVideoMediaFromUpload(buffer, posterBuffer, auth.user.id, { tripId });
 		return json({ media }, 201);
@@ -90,6 +118,7 @@ export const POST = api(async (event) => {
 	if (presetRaw !== null && presetRaw !== '' && presetRaw !== 'compact') {
 		throw new ApiError(400, 'validation_error', 'Unknown upload preset.');
 	}
+	const buffer = Buffer.from(await file.arrayBuffer());
 	const media = await createMediaFromUpload(buffer, auth.user.id, {
 		compact: presetRaw === 'compact',
 		tripId
