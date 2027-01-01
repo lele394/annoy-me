@@ -14,6 +14,7 @@
 	import { telemetry } from '#lib/client/telemetry.svelte.ts';
 	import { unread } from '#lib/client/unread.svelte.ts';
 	import { chatUnread, startChatUnreadWatcher } from '#lib/client/chat-unread.svelte.ts';
+	import { gameStore } from '#lib/client/game.svelte.ts';
 	import { dispatchLiveEvent, startLiveEvents } from '#lib/client/live-events.ts';
 	import { update } from '#lib/client/update.svelte.ts';
 	import { syncPush } from '#lib/client/push.ts';
@@ -322,6 +323,7 @@
 			clearAwayTimer();
 			spicy.resetState();
 			chatUnread.reset();
+			gameStore.reset();
 			stopLiveEvents();
 		}
 	});

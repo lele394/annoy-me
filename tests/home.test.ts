@@ -84,6 +84,7 @@ describe('Home shared helpers', () => {
 	it('lists the widgets in the required order (modular registry)', () => {
 		expect(home.HOME_WIDGETS.map((widget) => widget.id)).toEqual([
 			'last-media',
+			'mini-game',
 			'status-map',
 			'countdown',
 			'messages'

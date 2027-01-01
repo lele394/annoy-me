@@ -82,7 +82,18 @@
 		stop: '<rect x="6" y="6" width="12" height="12" rx="2.5"/>',
 		chat: '<path d="M4 5h16a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 20 17H10l-4.5 3.5V17H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 5z"/><path d="M8 9.5h8M8 13h5"/>',
 		smile:
-			'<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.2 1.7 3.5 1.7 3.5-1.7 3.5-1.7"/><path d="M9 9.5h.01M15 9.5h.01"/>'
+			'<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.2 1.7 3.5 1.7 3.5-1.7 3.5-1.7"/><path d="M9 9.5h.01M15 9.5h.01"/>',
+		gamepad:
+			'<rect x="3" y="7" width="18" height="11" rx="4"/><path d="M8 10v4M6 12h4"/><circle cx="15" cy="11" r=".8"/><circle cx="17.5" cy="13.5" r=".8"/>',
+		grid: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18M15 3v18M3 9h18M3 15h18"/>',
+		four: '<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8.5" cy="8.5" r="2"/><circle cx="15.5" cy="8.5" r="2"/><circle cx="8.5" cy="15.5" r="2"/><circle cx="15.5" cy="15.5" r="2"/>',
+		crown:
+			'<path d="M4 17l-1-9 5 4 4-7 4 7 5-4-1 9z"/><path d="M4 20h16"/>',
+		anchor:
+			'<circle cx="12" cy="5" r="2.2"/><path d="M12 7.2V21M5 14a7 7 0 0 0 14 0M8 10h8"/>',
+		rotate:
+			'<path d="M4 12a8 8 0 0 1 13.7-5.7L20 8M20 4v4h-4M20 12a8 8 0 0 1-13.7 5.7L4 16M4 20v-4h4"/>',
+		undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>'
 	};
 
 	interface Props {

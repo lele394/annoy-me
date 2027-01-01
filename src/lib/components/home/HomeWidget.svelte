@@ -20,6 +20,8 @@
 		leading?: Snippet;
 		/** Minimal main info shown on the right of the compact line. */
 		summary?: Snippet;
+		/** Optional action buttons shown on the right of the header row (outside the toggle button). */
+		actions?: Snippet;
 		/** Expanded, detailed content. */
 		children: Snippet;
 		/** Open state (bindable; defaults to collapsed). */
@@ -33,6 +35,7 @@
 		tone = 'bg-[var(--sunken)] text-[var(--ink)]',
 		leading,
 		summary,
+		actions,
 		children,
 		expanded = $bindable(false)
 	}: Props = $props();
@@ -47,28 +50,33 @@
 	data-home-widget={id}
 	data-expanded={expanded ? 'true' : 'false'}
 >
-	<button
-		type="button"
-		class="home-widget-head"
-		aria-expanded={expanded}
-		aria-controls={bodyId}
-		onclick={() => (expanded = !expanded)}
-	>
-		<span class="home-widget-chip {tone}" aria-hidden="true">
-			{#if leading}
-				{@render leading()}
-			{:else}
-				<Icon name={icon} size={17} />
+	<div class="home-widget-head-row">
+		<button
+			type="button"
+			class="home-widget-head"
+			aria-expanded={expanded}
+			aria-controls={bodyId}
+			onclick={() => (expanded = !expanded)}
+		>
+			<span class="home-widget-chip {tone}" aria-hidden="true">
+				{#if leading}
+					{@render leading()}
+				{:else}
+					<Icon name={icon} size={17} />
+				{/if}
+			</span>
+			<span id={titleId} class="home-widget-title">{label}</span>
+			{#if summary}
+				<span class="home-widget-summary">{@render summary()}</span>
 			{/if}
-		</span>
-		<span id={titleId} class="home-widget-title">{label}</span>
-		{#if summary}
-			<span class="home-widget-summary">{@render summary()}</span>
+			<span class="home-widget-chevron {expanded ? 'is-open' : ''}" aria-hidden="true">
+				<Icon name="chevron-down" size={18} />
+			</span>
+		</button>
+		{#if actions}
+			<div class="home-widget-actions">{@render actions()}</div>
 		{/if}
-		<span class="home-widget-chevron {expanded ? 'is-open' : ''}" aria-hidden="true">
-			<Icon name="chevron-down" size={18} />
-		</span>
-	</button>
+	</div>
 	{#if expanded}
 		<div id={bodyId} class="home-widget-body">
 			{@render children()}
@@ -77,9 +85,15 @@
 </section>
 
 <style>
+	.home-widget-head-row {
+		display: flex;
+		align-items: stretch;
+	}
+
 	.home-widget-head {
 		display: flex;
-		width: 100%;
+		flex: 1 1 auto;
+		min-width: 0;
 		min-height: 54px;
 		align-items: center;
 		gap: 10px;
@@ -104,6 +118,14 @@
 		outline: 3px solid var(--sky);
 		outline-offset: -3px;
 		border-radius: 17px;
+	}
+
+	.home-widget-actions {
+		display: flex;
+		flex: 0 0 auto;
+		align-items: center;
+		gap: 4px;
+		padding-right: 10px;
 	}
 
 	.home-widget-chip {

@@ -5,7 +5,7 @@ import type { Message } from './types.ts';
 /** Home's Messages widget shows at most this many of the newest interactions. */
 export const HOME_MESSAGE_LIMIT = 20;
 
-export type HomeWidgetId = 'last-media' | 'status-map' | 'countdown' | 'messages';
+export type HomeWidgetId = 'last-media' | 'mini-game' | 'status-map' | 'countdown' | 'messages';
 
 export interface HomeWidgetDefinition {
 	id: HomeWidgetId;
@@ -21,6 +21,7 @@ export interface HomeWidgetDefinition {
  */
 export const HOME_WIDGETS: readonly HomeWidgetDefinition[] = [
 	{ id: 'last-media', title: 'Last media' },
+	{ id: 'mini-game', title: 'Mini-game' },
 	{ id: 'status-map', title: 'Status & map' },
 	{ id: 'countdown', title: 'Countdown' },
 	{ id: 'messages', title: 'Messages' }

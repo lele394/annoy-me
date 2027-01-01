@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { LIMITS } from './constants.ts';
 import { SPICY_KDF, SPICY_MIN_CIPHER_BYTES, isValidBase64Within } from './spicy-crypto.ts';
 import { isAllowedPushEndpoint } from './push-endpoints.ts';
+import { GAME_IDS } from './games/types.ts';
 
 const trimmed = (min: number, max: number) =>
 	z
@@ -340,3 +341,9 @@ export const HeartRateCreateSchema = z.object({
 });
 
 
+
+/** Mini-games: start a game from the library (`gameId` must be a registered game). */
+export const GameCreateSchema = z.object({ gameId: z.enum(GAME_IDS) });
+
+/** Mini-games: one move; each game module validates the move's shape and rules. */
+export const GameMoveSchema = z.object({ move: z.unknown() });

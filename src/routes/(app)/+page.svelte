@@ -26,6 +26,7 @@
 	} from '#lib/shared/home.ts';
 	import CountdownWidget from '#lib/components/home/CountdownWidget.svelte';
 	import LastMediaWidget from '#lib/components/home/LastMediaWidget.svelte';
+	import MiniGameSection from '#lib/components/games/MiniGameSection.svelte';
 	import MessagesWidget from '#lib/components/home/MessagesWidget.svelte';
 	import StatusMapWidget from '#lib/components/home/StatusMapWidget.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -781,7 +782,7 @@
 
 	<!--
 		Home widgets in display order (see HOME_WIDGETS in src/lib/shared/home.ts):
-		last media → status & map → countdown → messages (last 20 interactions).
+		last media → mini-game → status & map → countdown → messages (last 20 interactions).
 		Each widget is one compact line when collapsed and expands on tap; buttons inside it keep
 		their own click. Add new widgets under src/lib/components/home/ and list them there.
 	-->
@@ -797,6 +798,8 @@
 					offline={showOffline}
 					onopen={openMessage}
 				/>
+			{:else if widget.id === 'mini-game'}
+				<MiniGameSection {myRole} {otherName} {myColor} {otherColor} offline={showOffline} />
 			{:else if widget.id === 'status-map'}
 				<StatusMapWidget
 					{status}
